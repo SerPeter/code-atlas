@@ -316,6 +316,41 @@ class TestCorpusResolution:
         assert "no-commit" in corpus.label()
 
 
+class TestBackendOverride:
+    """`atlas bench` picks its own backend, whatever the repository it runs in declares."""
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            "",
+            "[backend.graph.memgraph]\nport = 1\n[backend.queue.valkey]\nport = 1\n",
+            "[backend.graph.sqlite]\n[backend.queue.sqlite]\n",
+            "[backend.graph.memgraph]\nport = 1\n[backend.queue.postgres]\n",
+        ],
+        ids=["undeclared", "memgraph-valkey", "sqlite", "memgraph-postgres"],
+    )
+    @pytest.mark.parametrize(("backend", "queue"), [("sqlite", "sqlite"), ("memgraph", "valkey")])
+    def test_the_requested_backend_is_the_only_one(self, tmp_path, config, backend, queue):
+        import shutil
+
+        from code_atlas.cli import _bench_corpus, _load_settings
+
+        (tmp_path / ".git").mkdir()
+        (tmp_path / "atlas.toml").write_text(config, encoding="utf-8")
+
+        _target, _root, scratch, overrides = _bench_corpus(path=str(tmp_path), repo="", ref="", backend=backend)
+        try:
+            settings = _load_settings(**overrides)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+
+        assert (settings.backend.graph_choice, settings.backend.queue_choice) == (backend, queue)
+        if backend == "sqlite":
+            assert settings.backend.sqlite_data_dir == scratch, "a benchmark must not write into the real index"
+        elif "memgraph" in config:
+            assert settings.memgraph.port == 1, "the configured address must survive the override"
+
+
 class TestCorpusProfile:
     def test_a_missing_required_shape_is_named(self):
         from code_atlas.bench import CorpusProfile

@@ -1711,6 +1711,21 @@ async def _mine_and_write_git_signals(
 # ---------------------------------------------------------------------------
 
 
+def _only_backend(graph: str, queue: str) -> dict[str, object]:
+    """A ``backend`` override that selects exactly these two, whatever the project's config declares.
+
+    Overrides merge per key over ``atlas.toml``, so naming one backend leaves a configured other
+    one declared beside it, and two is an error. ``False`` un-declares. Read off the models rather
+    than listed, so a backend added later is turned off here too.
+    """
+    from code_atlas.settings import GraphBackendSettings, QueueBackendSettings
+
+    return {
+        "graph": {**dict.fromkeys(GraphBackendSettings.model_fields, False), graph: {}},
+        "queue": {**dict.fromkeys(QueueBackendSettings.model_fields, False), queue: {}},
+    }
+
+
 def _bench_corpus(*, path: str, repo: str, ref: str, backend: str) -> tuple[Any, Any, Any, dict[str, object]]:
     """Resolve the corpus and build the settings overrides for one bench run.
 
@@ -1736,7 +1751,7 @@ def _bench_corpus(*, path: str, repo: str, ref: str, backend: str) -> tuple[Any,
         # than left on "auto": auto probes Memgraph first and falls back only if it is
         # unreachable, so on a machine where it is up a benchmark would quietly write
         # into the index someone actually queries.
-        overrides["backend"] = {"graph": {"sqlite": {}}, "queue": {"sqlite": {}}, "sqlite_data_dir": str(scratch)}
+        overrides["backend"] = {**_only_backend("sqlite", "sqlite"), "sqlite_data_dir": str(scratch)}
     elif backend == "memgraph":
         # The same guarantee, which this branch did not have: it took no overrides at
         # all, so `atlas bench --backend memgraph` wrote a bench project straight into
@@ -1748,7 +1763,7 @@ def _bench_corpus(*, path: str, repo: str, ref: str, backend: str) -> tuple[Any,
         # project name (already the case) plus a refusal to run against the configured
         # instance unless the caller says so. `ATLAS_BACKEND__GRAPH__MEMGRAPH__PORT` aims it
         # at a test instance, and that is a deliberate act rather than a default.
-        overrides["backend"] = {"graph": {"memgraph": {}}, "queue": {"valkey": {}}}
+        overrides["backend"] = _only_backend("memgraph", "valkey")
     else:
         raise typer.BadParameter("--backend must be 'sqlite' or 'memgraph'")
     return target, root, scratch, overrides
