@@ -9,7 +9,8 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.graph.client import GraphClient, QueryTimeoutError
@@ -62,12 +63,14 @@ from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, fi
 
 
 class _FakeRequestContext:
+    request = None  # stdio: no HTTP request behind the call
+
     def __init__(self, app_ctx: AppContext) -> None:
         self.lifespan_context = app_ctx
 
 
 class _FakeCtx:
-    """Minimal stand-in for mcp.server.fastmcp.Context."""
+    """Minimal stand-in for mcp.server.mcpserver.Context."""
 
     def __init__(self, app_ctx: AppContext) -> None:
         self.request_context = _FakeRequestContext(app_ctx)
@@ -78,7 +81,7 @@ _NO_CTX_TOOLS = frozenset({"schema_info", "get_usage_guide", "plan_search_strate
 
 async def _invoke_tool(app_ctx: AppContext, tool_name: str, **kwargs: Any) -> dict[str, Any]:
     """Invoke an MCP tool function directly, bypassing the MCP transport layer."""
-    server = FastMCP(name="test")
+    server = MCPServer(name="test")
     _register_node_tools(server)
     _register_query_tools(server)
     _register_search_tools(server)
@@ -1196,6 +1199,7 @@ class TestMaybeUpdateRoot:
             bus=AsyncMock(), graph=mock_graph, settings=settings, embed=embed, roots_checked=True, limiter=unpaced()
         )
         ctx = MagicMock()
+        ctx.request_context.request = None  # stdio
         await _maybe_update_root(app, ctx)
         # Should not have touched session at all
         ctx.session.list_roots.assert_not_called() if hasattr(ctx.session, "list_roots") else None
@@ -1207,6 +1211,7 @@ class TestMaybeUpdateRoot:
         mock_graph = AsyncMock()
         app = AppContext(bus=AsyncMock(), graph=mock_graph, settings=settings, embed=embed, limiter=unpaced())
         ctx = MagicMock()
+        ctx.request_context.request = None  # stdio
         # Simulate a timeout on list_roots
         ctx.session.list_roots = AsyncMock(side_effect=TimeoutError)
         await _maybe_update_root(app, ctx)
@@ -1241,6 +1246,7 @@ class TestMaybeUpdateRoot:
         mock_result.roots = [mock_root]
 
         ctx = MagicMock()
+        ctx.request_context.request = None  # stdio
         ctx.session.list_roots = AsyncMock(return_value=mock_result)
 
         # Mock the new DaemonManager that _switch_root creates
@@ -1253,6 +1259,15 @@ class TestMaybeUpdateRoot:
         old_daemon.stop.assert_awaited_once()
         assert app.settings.project_root == new_root
         assert app.resolved_root == new_root
+
+    async def test_one_http_client_does_not_move_the_others(self, settings):
+        """Over HTTP every client shares one AppContext, so roots are never asked for."""
+        app = AppContext(bus=AsyncMock(), graph=AsyncMock(), settings=settings, embed=None, limiter=unpaced())
+        ctx = MagicMock()
+        ctx.session.list_roots = AsyncMock()
+        await _maybe_update_root(app, ctx)
+        ctx.session.list_roots.assert_not_called()
+        assert app.settings is settings
 
     async def test_ignores_non_project_root(self, tmp_path, settings):
         """A probed root that is not an Atlas project (no atlas.toml, not a git root)
@@ -1280,6 +1295,7 @@ class TestMaybeUpdateRoot:
         mock_result.roots = [mock_root]
 
         ctx = MagicMock()
+        ctx.request_context.request = None  # stdio
         ctx.session.list_roots = AsyncMock(return_value=mock_result)
 
         await _maybe_update_root(app, ctx)
@@ -2035,7 +2051,8 @@ class TestToolTracing:
             raise RuntimeError("kaboom")
 
         tool = next(iter(server._tool_manager._tools.values()))
-        with pytest.raises(RuntimeError):
+        # A ToolError, whose text the SDK passes on; the span still records the original.
+        with pytest.raises(ToolError, match="kaboom"):
             await tool.fn()
 
         span = tracer.spans[0]
@@ -2065,12 +2082,12 @@ class TestToolTracing:
         assert latencies[0][0] >= 0
 
     async def test_tracing_and_stamping_compose_without_eating_the_schema(self):
-        """Two wrappers now sit between FastMCP and each tool. FastMCP builds schemas by
+        """Two wrappers now sit between MCPServer and each tool. MCPServer builds schemas by
         inspecting the function, so a wrapper that dropped __wrapped__ would publish
         every tool as taking no arguments -- silently, and only visible to a client."""
         server = self._server()
         tools = {t.name: t for t in await server.list_tools()}
-        params = set((tools["get_node"].inputSchema or {}).get("properties", {}))
+        params = set((tools["get_node"].input_schema or {}).get("properties", {}))
         assert {"name", "label", "limit", "offset", "detail"} <= params
 
 
@@ -2103,12 +2120,12 @@ class TestBackendStamp:
         assert unwrapped == [], f"tools registered without the backend stamp: {unwrapped}"
 
     async def test_the_stamp_is_transparent_to_the_schema(self):
-        """The wrapper must not eat the parameters — FastMCP builds each tool's schema
+        """The wrapper must not eat the parameters — MCPServer builds each tool's schema
         by inspecting the function, and a bare *args/**kwargs wrapper would publish
         every tool as taking nothing."""
         server = self._server()
         tools = {t.name: t for t in await server.list_tools()}
-        params = set((tools["get_node"].inputSchema or {}).get("properties", {}))
+        params = set((tools["get_node"].input_schema or {}).get("properties", {}))
         assert {"name", "label", "limit"} <= params
 
     async def test_a_healthy_backend_says_nothing(self, monkeypatch):

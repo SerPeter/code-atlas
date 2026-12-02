@@ -14,16 +14,22 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import warnings
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import orjson
 from loguru import logger
-from mcp.server.fastmcp import Context, FastMCP
+from mcp import MCPDeprecationWarning, MCPError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import NoBackChannelError
+from mcp_types import NotificationParams
 from pydantic import Field
 
+from code_atlas import __version__
 from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
@@ -218,18 +224,26 @@ def _file_uri_to_path(uri: str) -> Path:
 async def _try_list_roots(ctx: Context) -> Path | None:
     """Attempt to get the first root from the MCP client, with timeout.
 
-    Returns ``None`` on any failure (timeout, no roots, no session).
+    Returns ``None`` on any failure (timeout, no roots, no session) -- and always on protocol
+    2026-07-28, which has no server-to-client requests to ask with. Only clients on an older
+    protocol answer this.
     """
     try:
-        session = ctx.session
-        result = await asyncio.wait_for(session.list_roots(), timeout=_ROOTS_TIMEOUT)
+        # The warning fires on the call, not the await, so this never holds the (process-wide)
+        # filter across a suspension point.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            request = ctx.session.list_roots()
+        result = await asyncio.wait_for(request, timeout=_ROOTS_TIMEOUT)
         roots = result.roots if hasattr(result, "roots") else result
         if roots:
             uri = str(roots[0].uri)
             if uri.startswith("file://"):
                 return _file_uri_to_path(uri)
-    except Exception:
-        pass
+    except NoBackChannelError:
+        logger.debug("Client protocol has no roots/list")
+    except Exception as exc:
+        logger.debug("roots/list failed: {!r}", exc)
     return None
 
 
@@ -416,10 +430,15 @@ async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
     """On first tool call, try MCP roots.  Restart daemon if root changed.
 
     Short-circuits immediately after first check via ``roots_checked`` flag.
+
+    Never over HTTP: one ``AppContext`` serves every HTTP client, so following one client's
+    root would move the project out from under the others.
     """
     if app.roots_checked:
         return
     app.roots_checked = True
+    if ctx.request_context.request is not None:
+        return
 
     root = await _try_list_roots(ctx)
     if root is None:
@@ -452,7 +471,7 @@ async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
 
 def _get_app_ctx(ctx: Context) -> AppContext:
     """Extract AppContext from the MCP request context."""
-    return ctx.request_context.lifespan_context
+    return cast("AppContext", ctx.request_context.lifespan_context)
 
 
 _INDEX_READY_TIMEOUT_S = 600.0  # bounded wait for first-index catch-up before failing loudly
@@ -472,7 +491,7 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     forever. *require_index=False* (health_check, index_status) skips the wait so a
     caller can still see why other tools are blocked.
     """
-    app: AppContext = ctx.request_context.lifespan_context
+    app = _get_app_ctx(ctx)
     try:
         followed = await _follow_session_cwd(app)
     except Exception:
@@ -913,11 +932,9 @@ def create_mcp_server(  # noqa: PLR0915
     settings: AtlasSettings,
     *,
     strict: bool = False,
-    host: str = "127.0.0.1",
-    port: int = 8000,
     catchup: bool = True,
     auto_index: bool = True,
-) -> FastMCP:
+) -> MCPServer:
     """Create and configure the Code Atlas MCP server.
 
     *catchup* (default True) runs one blocking delta index pass at startup so
@@ -931,7 +948,7 @@ def create_mcp_server(  # noqa: PLR0915
     """
 
     @asynccontextmanager
-    async def app_lifespan(server: FastMCP) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
+    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
         init_telemetry(settings.observability, role="mcp", project=derive_project_name(settings.project_root))
 
         # Declared type stays GraphClient (the network backend) — SqliteGraphClient
@@ -971,7 +988,7 @@ def create_mcp_server(  # noqa: PLR0915
         # backend it's not just non-functional, it's unreachable. Drop it from tools/list
         # entirely rather than leaving it listed with a guaranteed-error response. Adding
         # those two portable backend methods removes this branch and the analysis.py guard.
-        # Safe to remove here: FastMCP's lifespan setup fully completes (Server.run enters the
+        # Safe to remove here: MCPServer's lifespan setup fully completes (Server.run enters the
         # lifespan context before creating the ServerSession) before any client request —
         # including tools/list — is processed, so there's no race with a caller listing tools
         # mid-startup.
@@ -1041,19 +1058,17 @@ def create_mcp_server(  # noqa: PLR0915
             auto_index=auto_index,
         )
 
-        # Register handler for roots/list_changed notification so we re-probe
-        # on next tool call.  _mcp_server.notification_handlers is private API
-        # in FastMCP — the only way to register notification handlers today.
-        try:
-            raw = server._mcp_server  # noqa: SLF001
+        # Re-probe roots on the next tool call when a client says they changed (protocol
+        # 2025-11-25 and older; the notification is gone from 2026-07-28). `_lowlevel_server` is
+        # private, and the only way to register a notification handler on an MCPServer. Not
+        # guarded: an SDK that moves it must fail loudly, not quietly stop following roots.
+        async def _on_roots_changed(_ctx: object, _params: NotificationParams) -> None:
+            app_ctx.roots_checked = False
+            logger.debug("Received roots/list_changed — will re-probe on next tool call")
 
-            async def _on_roots_changed(*_args: object, **_kwargs: object) -> None:
-                app_ctx.roots_checked = False
-                logger.debug("Received roots/list_changed — will re-probe on next tool call")
-
-            raw.notification_handlers["notifications/roots/list_changed"] = _on_roots_changed  # ty: ignore[invalid-assignment]
-        except Exception:
-            logger.debug("Could not register roots/list_changed handler — root updates via notification disabled")
+        server._lowlevel_server.add_notification_handler(  # noqa: SLF001
+            "notifications/roots/list_changed", NotificationParams, _on_roots_changed
+        )
 
         # Auto-start watcher + pipeline if Valkey is reachable. catchup runs one
         # blocking delta index pass before consumers start — on a repo that's
@@ -1095,7 +1110,7 @@ def create_mcp_server(  # noqa: PLR0915
             shutdown_telemetry()
             logger.info("MCP server shut down")
 
-    mcp = FastMCP(
+    mcp = MCPServer(
         name="code-atlas",
         instructions=(
             "Code Atlas — graph-powered code intelligence. "
@@ -1109,8 +1124,7 @@ def create_mcp_server(  # noqa: PLR0915
             "The search tools cannot count matches they did not fetch, so there `total` and `cut` are "
             "null with `has_more: true`: more exist, quantity unknown. Treat null as unknown, not zero."
         ),
-        host=host,
-        port=port,
+        version=__version__,
         lifespan=app_lifespan,
     )
 
@@ -1138,7 +1152,7 @@ def _keep_node_row(row: dict[str, Any], patterns: list[str]) -> bool:
     return not matches_test_pattern(node.get("file_path") or "", node.get("name") or "", patterns)
 
 
-def _register_node_tools(mcp: FastMCP) -> None:
+def _register_node_tools(mcp: MCPServer) -> None:
     """Register the get_node tool (separated for statement-count limits)."""
 
     @mcp.tool(
@@ -1306,7 +1320,7 @@ def _spawn_indexing(
     return task
 
 
-def _install_tool_tracing(mcp: FastMCP) -> None:
+def _install_tool_tracing(mcp: MCPServer) -> None:
     """Wrap tool registration so every MCP call opens a span and records a metric.
 
     `_tracer` has existed in this module since telemetry was added and was never
@@ -1324,6 +1338,10 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
     gets `record_exception` + ERROR status; a returned `{"error": ...}` payload (how
     most tools here report failure) would otherwise look like a clean span, so the
     status is set from the payload too.
+
+    A raised exception leaves here as a `ToolError`: the SDK sends only that type's text to
+    the client and reduces anything else to "Error executing tool X", which tells an agent
+    nothing about, say, an unreachable graph. The traceback is logged here in its place.
     """
     register = mcp.tool
 
@@ -1343,7 +1361,10 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
                     except Exception as exc:
                         status = "exception"
                         mark_span_error(span, exc)
-                        raise
+                        if isinstance(exc, (ToolError, MCPError)):
+                            raise
+                        logger.exception("Tool {} raised", tool_name)
+                        raise ToolError(str(exc) or type(exc).__name__) from exc
                     else:
                         if isinstance(result, dict):
                             _annotate_tool_span(span, result)
@@ -1359,7 +1380,7 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
                         get_metrics().tool_latency.record(elapsed, {"tool": tool_name})
 
             # functools.wraps sets __wrapped__, which inspect.signature follows, so
-            # FastMCP still builds the schema from the real parameters.
+            # MCPServer still builds the schema from the real parameters.
             return decorate(traced)
 
         return wrap
@@ -1379,7 +1400,7 @@ def _annotate_tool_span(span: Any, result: dict[str, Any]) -> None:
             span.set_attribute(f"mcp.{key}", value)
 
 
-def _install_backend_stamp(mcp: FastMCP) -> None:
+def _install_backend_stamp(mcp: MCPServer) -> None:
     """Wrap tool registration so every dict answer carries the backend note.
 
     One interception instead of 23 edits. `_backend_note` had a single caller, and only
@@ -1406,7 +1427,7 @@ def _install_backend_stamp(mcp: FastMCP) -> None:
                 return {**result, **_BACKEND_NOTE}
 
             # functools.wraps sets __wrapped__, which inspect.signature follows, so
-            # FastMCP still builds the schema from the real parameters.
+            # MCPServer still builds the schema from the real parameters.
             return decorate(stamped)
 
         return wrap
@@ -1414,7 +1435,7 @@ def _install_backend_stamp(mcp: FastMCP) -> None:
     mcp.tool = stamping_tool  # ty: ignore[invalid-assignment]
 
 
-def _register_query_tools(mcp: FastMCP) -> None:
+def _register_query_tools(mcp: MCPServer) -> None:
     """Register cypher_query and get_context tools."""
 
     @mcp.tool(
@@ -1530,7 +1551,7 @@ def _register_query_tools(mcp: FastMCP) -> None:
         return await _with_staleness(app, result)
 
 
-def _register_search_tools(mcp: FastMCP) -> None:
+def _register_search_tools(mcp: MCPServer) -> None:
     """Register text_search and vector_search tools."""
 
     @mcp.tool(
@@ -1743,7 +1764,7 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> str | None:
     return ",".join(expanded)
 
 
-def _register_hybrid_tool(mcp: FastMCP) -> None:
+def _register_hybrid_tool(mcp: MCPServer) -> None:
     """Register the hybrid_search tool."""
 
     @mcp.tool(
@@ -1918,7 +1939,7 @@ def _register_hybrid_tool(mcp: FastMCP) -> None:
         )
 
 
-def _register_info_tools(mcp: FastMCP) -> None:
+def _register_info_tools(mcp: MCPServer) -> None:
     """Register index_status and schema_info tools."""
 
     @mcp.tool(
@@ -2113,7 +2134,7 @@ def _register_info_tools(mcp: FastMCP) -> None:
         }
 
 
-def _register_knowledge_tools(mcp: FastMCP) -> None:
+def _register_knowledge_tools(mcp: MCPServer) -> None:
     """Register knowledge_health (dream-mode deterministic lint report)."""
 
     @mcp.tool(
@@ -2153,7 +2174,7 @@ def _register_knowledge_tools(mcp: FastMCP) -> None:
         return {**report_to_dict(report), "query_ms": round(elapsed, 1)}
 
 
-def _register_subagent_tools(mcp: FastMCP) -> None:
+def _register_subagent_tools(mcp: MCPServer) -> None:
     """Register subagent guidance tools: validate_cypher, get_usage_guide, plan_search_strategy."""
 
     @mcp.tool(
@@ -2226,7 +2247,7 @@ def _register_subagent_tools(mcp: FastMCP) -> None:
         return plan_strategy(question)
 
 
-def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
+def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
     """Register repository analysis and diagram generation tools."""
 
     @mcp.tool(
@@ -2616,7 +2637,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
 
-def _register_traversal_tools(mcp: FastMCP) -> None:
+def _register_traversal_tools(mcp: MCPServer) -> None:
     """Register trace_path and blast_radius — information-retrieval family (ADR-0013).
 
     Unlike analyze_repo/generate_diagram's project+path+limit signature, these
