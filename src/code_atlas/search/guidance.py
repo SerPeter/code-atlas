@@ -278,6 +278,65 @@ _WRITE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Everything whose contents are not code. One alternation, so whichever opens first wins:
+# a quote inside a comment opens no string, and "//" inside a string opens no comment.
+_NON_CODE_RE = re.compile(
+    r"""(?P<text>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")|(?P<ident>`[^`]*`)|/\*.*?\*/|//[^\r\n]*""",
+    re.DOTALL,
+)
+_UNTERMINATED_RE = re.compile(r"""['"`]|/\*""")
+# "5SET" is two tokens to Cypher but one word to \b.
+_NUMBER_THEN_WORD_RE = re.compile(r"(?<!\w)(0x[0-9a-f]+|\d+(?:e[+-]?\d+)?)(?=[a-z_])", re.IGNORECASE)
+
+_READ_CLAUSE_RE = re.compile(r"\s*(MATCH|OPTIONAL|UNWIND|WITH|RETURN|CALL|USING|SHOW|EXPLAIN|PROFILE)\b", re.IGNORECASE)
+_LOAD_RE = re.compile(r"\bLOAD\s+(CSV|JSONL|PARQUET)\b", re.IGNORECASE)
+# The name after CALL; empty for a subquery, "CALL {...}" or "CALL (x) {...}".
+_CALL_RE = re.compile(r"\bCALL\b\s*(?:(?=[{(])|([^\s({]+))", re.IGNORECASE)
+
+# An allowlist because procedures write without any write keyword: mg.create_module_file
+# puts code on the server, and MAGE ships file exporters and arbitrary-Cypher runners.
+_READ_PROCEDURES = frozenset(
+    {
+        "betweenness_centrality.get",
+        "community_detection.get",
+        "leiden_community_detection.get",
+        "mg.functions",
+        "mg.procedures",
+        "pagerank.get",
+        "text_search.aggregate",
+        "text_search.regex_search",
+        "text_search.search",
+        "text_search.search_all",
+        "vector_search.search",
+        "vector_search.show_index_info",
+        "weakly_connected_components.get",
+    }
+)
+
+
+def find_write_operation(query: str) -> str | None:
+    """Why *query* is not a plain read, or ``None`` if it is one.
+
+    The only thing between an agent's Cypher and a read-write session, so anything it
+    does not recognise is refused.
+    """
+    code = _NON_CODE_RE.sub(lambda m: " _ " if m["ident"] else " ", query)
+    if _UNTERMINATED_RE.search(code):
+        return "Unterminated string, quoted identifier or comment."
+    code = _NUMBER_THEN_WORD_RE.sub(r"\1 ", code)
+
+    if _WRITE_KEYWORDS.search(code):
+        return "Write operations (CREATE/DELETE/SET/MERGE/REMOVE/DROP/DETACH) are not allowed via MCP."
+    if _LOAD_RE.search(code):
+        return "LOAD is not allowed via MCP: it reads files and URLs from the database server."
+    if not _READ_CLAUSE_RE.match(code):
+        return "Only read queries are allowed via MCP; start with MATCH, OPTIONAL MATCH, UNWIND, WITH, RETURN or CALL."
+    for match in _CALL_RE.finditer(code):
+        if match[1] and match[1] not in _READ_PROCEDURES:
+            return f"Procedure '{match[1]}' is not allowed via MCP. Allowed: {', '.join(sorted(_READ_PROCEDURES))}."
+    return None
+
+
 _RETURN_RE = re.compile(r"\bRETURN\b", re.IGNORECASE)
 _LIMIT_RE = re.compile(r"\bLIMIT\s+\d+", re.IGNORECASE)
 
@@ -349,7 +408,7 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
     """Validate a Cypher query statically without database access.
 
     Checks:
-    - Write keyword detection
+    - Anything cypher_query would refuse as not a plain read
     - Balanced parentheses, brackets, braces
     - RETURN clause present
     - Labels vs NodeLabel enum (with close-match suggestions)
@@ -358,14 +417,8 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
     """
     issues: list[ValidationIssue] = []
 
-    if _WRITE_KEYWORDS.search(query):
-        issues.append(
-            ValidationIssue(
-                "error",
-                "Query contains write operations (CREATE/DELETE/SET/MERGE/REMOVE/DROP/DETACH)"
-                " which are rejected by the MCP server.",
-            )
-        )
+    if reason := find_write_operation(query):
+        issues.append(ValidationIssue("error", reason))
 
     issues.extend(_check_balanced_brackets(query))
 
