@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Any, Self
 
 import aiosqlite
 
@@ -34,6 +34,7 @@ from code_atlas.telemetry import get_tracer
 _tracer = get_tracer(__name__)
 
 if TYPE_CHECKING:
+    import sqlite3
     from collections.abc import AsyncIterator
     from pathlib import Path
 
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_deliveries_message_group ON deliveries(message_id, topic, grp);
 CREATE INDEX IF NOT EXISTS ix_deliveries_consumer_pending ON deliveries(topic, grp, consumer, acked_at);
+CREATE INDEX IF NOT EXISTS ix_deliveries_group_message ON deliveries(topic, grp, message_id);
 
 CREATE TABLE IF NOT EXISTS groups (
     topic TEXT NOT NULL,
@@ -75,6 +77,24 @@ CREATE TABLE IF NOT EXISTS leases (
 """
 
 _POLL_INTERVAL_S = 0.1
+
+# What a group has not been handed yet: everything past its newest delivery. Nothing trims
+# the queue, so probing each message for a delivery row would cost more with every event
+# ever published.
+#
+# It is only correct while a group's deliveries have no hole behind the newest one, because
+# a message in a hole would never be delivered. Three things keep that true:
+#   * ids commit in order, also across processes: AUTOINCREMENT draws them under the
+#     file's one write lock, which is held to the commit, and never reuses a flushed one;
+#   * a claim takes the lowest undelivered ids, as one run, and records all or none;
+#   * a delivery row is never deleted on its own. Reclaim and ack update it, and ``flush``
+#     removes every message along with it.
+# Parameters: topic, topic, group.
+_UNDELIVERED = """
+    FROM messages m
+    WHERE m.topic = ?
+      AND m.id > COALESCE((SELECT MAX(d.message_id) FROM deliveries d WHERE d.topic = ? AND d.grp = ?), 0)
+"""
 
 
 def _parse_msg_id(msg_id: bytes) -> int:
@@ -120,6 +140,9 @@ class SqliteEventBus:
         its rollback would discard a row this one is about to report as published. It also
         makes select-then-write sequences atomic, so two claimers cannot take one message.
 
+        The lock covers this process. ``BEGIN IMMEDIATE`` covers the others, by taking the
+        file's write lock before the first read rather than at the first write.
+
         Rolls back on cancellation too, or the next writer's commit would save the leftovers.
         Never wait for anything but the database inside it: publishers queue behind it. The
         lock is not reentrant.
@@ -127,11 +150,24 @@ class SqliteEventBus:
         conn = await self._get_conn()
         async with self._write_lock:
             try:
+                await conn.execute("BEGIN IMMEDIATE")
                 yield conn
                 await conn.commit()
             except BaseException:
                 await conn.rollback()
                 raise
+
+    async def _read(self, sql: str, parameters: tuple[Any, ...]) -> list[sqlite3.Row]:
+        """Run a query to its end in one trip to the connection's thread.
+
+        For every SELECT. Executed and fetched in two trips, it leaves a half-read statement
+        on the connection in between, or for longer if its caller is cancelled there, and that
+        pins the snapshot it started from. If another process commits meanwhile, the next write
+        here fails at once with "database is locked" (``SQLITE_BUSY_SNAPSHOT``), which the busy
+        timeout does not wait out.
+        """
+        conn = await self._get_conn()
+        return list(await conn.execute_fetchall(sql, parameters))
 
     async def ping(self) -> bool:
         """Health check — returns True if the local database is reachable."""
@@ -169,39 +205,33 @@ class SqliteEventBus:
         ):
             async with self._write_transaction() as conn:
                 now = time.time()
-                ids: list[bytes] = []
-                for event in events:
-                    payload = encode_event(event)[b"data"]
-                    cur = await conn.execute(
-                        "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
-                        (topic.value, payload, now),
-                    )
-                    ids.append(f"{cur.lastrowid}-0".encode())
-                    await cur.close()
-                return ids
+                # One statement, because every other writer waits for the whole batch. A
+                # generator, so the encoding happens on the connection's thread.
+                await conn.executemany(
+                    "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
+                    ((topic.value, encode_event(event)[b"data"], now) for event in events),
+                )
+                # `executemany` reports no ids. They are the last ones in the table, in
+                # order, because this transaction has held the write lock since before the first.
+                last = (await self._read("SELECT MAX(id) FROM messages", ()))[0][0]
+                return [f"{rowid}-0".encode() for rowid in range(last - len(events) + 1, last + 1)]
 
     async def _claim_new_messages(
         self, topic: Topic, group: str, consumer: str, count: int
     ) -> list[tuple[bytes, dict[bytes, bytes]]]:
         """Atomically select undelivered messages for (topic, group) and record delivery."""
+        # Checked before claiming, not after: without it an unregistered group would be
+        # handed every message and recorded as its deliveries, a group no ensure_group made.
+        await self._require_group(topic, group)
+        # An idle reader gets here ten times a second. Looking first keeps it off the write
+        # lock, so it neither holds up a publish nor fails while another process is writing.
+        if not await self._read(f"SELECT 1 {_UNDELIVERED} LIMIT 1", (topic.value, topic.value, group)):
+            return []
         async with self._write_transaction() as conn:
-            # Checked before claiming, not after: without it an unregistered group would be
-            # handed every message and recorded as its deliveries, a group no ensure_group made.
-            await self._require_group(conn, topic, group)
-            cur = await conn.execute(
-                """
-                SELECT m.id, m.payload FROM messages m
-                WHERE m.topic = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.topic = ? AND d.grp = ?
-                  )
-                ORDER BY m.id
-                LIMIT ?
-                """,
+            rows = await self._read(
+                f"SELECT m.id, m.payload {_UNDELIVERED} ORDER BY m.id LIMIT ?",
                 (topic.value, topic.value, group, count),
             )
-            rows = await cur.fetchall()
-            await cur.close()
             if not rows:
                 return []
             now = time.time()
@@ -256,8 +286,7 @@ class SqliteEventBus:
         with _tracer.start_as_current_span(
             "eventbus.read_pending", attributes={"topic": topic.value, "group": group, "consumer": consumer}
         ):
-            conn = await self._get_conn()
-            cur = await conn.execute(
+            rows = await self._read(
                 """
                 SELECT m.id, m.payload FROM deliveries d
                 JOIN messages m ON m.id = d.message_id
@@ -267,23 +296,17 @@ class SqliteEventBus:
                 """,
                 (topic.value, group, consumer, count),
             )
-            rows = await cur.fetchall()
-            await cur.close()
             if not rows:
-                await self._require_group(conn, topic, group)
+                await self._require_group(topic, group)
             return [(f"{row[0]}-0".encode(), {b"data": row[1]}) for row in rows]
 
-    @staticmethod
-    async def _require_group(conn: aiosqlite.Connection, topic: Topic, group: str) -> None:
+    async def _require_group(self, topic: Topic, group: str) -> None:
         """Raise :class:`ConsumerGroupMissingError` unless *group* was registered by ``ensure_group``.
 
         The same answer Valkey gives (``NOGROUP``), because this bus has the same registry:
         the ``groups`` table.
         """
-        cur = await conn.execute("SELECT 1 FROM groups WHERE topic = ? AND grp = ?", (topic.value, group))
-        exists = await cur.fetchone()
-        await cur.close()
-        if exists is None:
+        if not await self._read("SELECT 1 FROM groups WHERE topic = ? AND grp = ?", (topic.value, group)):
             raise ConsumerGroupMissingError(topic, group)
 
     async def ack(self, topic: Topic, group: str, *msg_ids: bytes) -> int:
@@ -317,14 +340,12 @@ class SqliteEventBus:
         ):
             async with self._write_transaction() as conn:
                 cutoff = time.time() - (min_idle_ms / 1000.0)
-                cur = await conn.execute(
+                rows = await self._read(
                     "SELECT d.message_id, m.payload FROM deliveries d JOIN messages m ON m.id = d.message_id "
                     "WHERE d.topic = ? AND d.grp = ? AND d.acked_at IS NULL AND d.consumer <> ? "
                     "AND d.delivered_at <= ? ORDER BY d.message_id LIMIT ?",
                     (topic.value, group, consumer, cutoff, count),
                 )
-                rows = await cur.fetchall()
-                await cur.close()
                 if not rows:
                     return []
                 ids = [r[0] for r in rows]
@@ -342,14 +363,11 @@ class SqliteEventBus:
 
     async def consumer_registrations(self, topic: Topic, group: str) -> list[tuple[str, int, int]]:
         """``(name, pending, idle_ms)`` per consumer, derived from delivery rows."""
-        conn = await self._get_conn()
-        cur = await conn.execute(
+        rows = await self._read(
             "SELECT consumer, SUM(acked_at IS NULL), MAX(delivered_at) FROM deliveries "
             "WHERE topic = ? AND grp = ? GROUP BY consumer",
             (topic.value, group),
         )
-        rows = await cur.fetchall()
-        await cur.close()
         now = time.time()
         return [
             (str(name), int(pending or 0), int(max(0.0, now - (seen or now)) * 1000)) for name, pending, seen in rows
@@ -360,9 +378,9 @@ class SqliteEventBus:
 
         A consumer name here is a column on per-message delivery rows, not a standing
         registration, so it is bounded by the stream and disappears with it. Deleting
-        those rows would be actively wrong: ``_claim_new_messages`` treats a message with
-        no delivery row as undelivered, so pruning acked rows would redeliver every
-        message the consumer had already finished.
+        those rows would be actively wrong: ``_claim_new_messages`` starts after the group's
+        newest delivery, so pruning acked rows could move that point back and redeliver
+        messages the consumer had already finished.
         """
         _ = (topic, group, consumer)
         return 0
@@ -410,13 +428,10 @@ class SqliteEventBus:
             return changed > 0
 
     async def read_indexer_lease(self) -> str | None:
-        conn = await self._get_conn()
-        cur = await conn.execute(
+        rows = await self._read(
             "SELECT owner FROM leases WHERE name = ? AND expires_at > ?", (self._LEASE_NAME, time.time())
         )
-        row = await cur.fetchone()
-        await cur.close()
-        return row[0] if row else None
+        return rows[0][0] if rows else None
 
     # A yield request is a second row of the same table. See EventBus for what it is for.
     _YIELD_NAME = "indexer-yield"
@@ -437,13 +452,10 @@ class SqliteEventBus:
             return changed > 0
 
     async def read_indexer_yield(self) -> str | None:
-        conn = await self._get_conn()
-        cur = await conn.execute(
+        rows = await self._read(
             "SELECT owner FROM leases WHERE name = ? AND expires_at > ?", (self._YIELD_NAME, time.time())
         )
-        row = await cur.fetchone()
-        await cur.close()
-        return row[0] if row else None
+        return rows[0][0] if rows else None
 
     async def stream_group_info(self, topic: Topic, group: str) -> StreamGroupInfo:
         """Return pending + lag counts for a consumer group.
@@ -452,32 +464,17 @@ class SqliteEventBus:
         registered via ``ensure_group`` (a missing group genuinely has no
         backlog).
         """
-        conn = await self._get_conn()
-        cur = await conn.execute("SELECT 1 FROM groups WHERE topic = ? AND grp = ?", (topic.value, group))
-        exists = (await cur.fetchone()) is not None
-        await cur.close()
-        if not exists:
+        if not await self._read("SELECT 1 FROM groups WHERE topic = ? AND grp = ?", (topic.value, group)):
             return {"pending": 0, "lag": 0}
 
-        cur = await conn.execute(
+        rows = await self._read(
             "SELECT COUNT(*) FROM deliveries WHERE topic = ? AND grp = ? AND acked_at IS NULL",
             (topic.value, group),
         )
-        pending = await self._scalar(cur)
-        await cur.close()
+        pending = int(rows[0][0])
 
-        cur = await conn.execute(
-            """
-            SELECT COUNT(*) FROM messages m
-            WHERE m.topic = ?
-              AND NOT EXISTS (
-                  SELECT 1 FROM deliveries d WHERE d.message_id = m.id AND d.topic = ? AND d.grp = ?
-              )
-            """,
-            (topic.value, topic.value, group),
-        )
-        lag = await self._scalar(cur)
-        await cur.close()
+        rows = await self._read(f"SELECT COUNT(*) {_UNDELIVERED}", (topic.value, topic.value, group))
+        lag = int(rows[0][0])
         return {"pending": pending, "lag": lag}
 
     async def stream_group_info_multi(self, queries: list[tuple[Topic, str]]) -> list[StreamGroupInfo]:
@@ -524,18 +521,8 @@ class SqliteEventBus:
 
     async def _debug_pending_count(self, topic: Topic, group: str) -> int:
         """Test helper — count un-acked deliveries for (topic, group) across all consumers."""
-        conn = await self._get_conn()
-        cur = await conn.execute(
+        rows = await self._read(
             "SELECT COUNT(*) FROM deliveries WHERE topic = ? AND grp = ? AND acked_at IS NULL",
             (topic.value, group),
         )
-        count = await self._scalar(cur)
-        await cur.close()
-        return count
-
-    @staticmethod
-    async def _scalar(cur: aiosqlite.Cursor) -> int:
-        """Read a single ``COUNT(*)``-style integer from a cursor's first row."""
-        row = await cur.fetchone()
-        assert row is not None
-        return int(row[0])
+        return int(rows[0][0])
