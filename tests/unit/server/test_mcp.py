@@ -1015,6 +1015,20 @@ class TestWithStaleness:
             annotated = await _with_staleness(app, {"results": []}, scope="myproject")
             assert annotated["changed_files"] == files[:10]
 
+    async def test_a_shared_server_gives_every_client_the_details(self, settings):
+        """One AppContext serves them all: "listed in an earlier reply" may be another client's reply."""
+        from code_atlas.indexing.orchestrator import StalenessInfo
+        from code_atlas.server.mcp import _describe_staleness
+
+        app = AppContext(
+            bus=AsyncMock(), graph=AsyncMock(), settings=settings, embed=None, limiter=unpaced(), shared=True
+        )
+        info = StalenessInfo(stale=True, last_indexed_commit="abc", current_commit="def", changed_files=["a.py"])
+        for _client in range(2):
+            result: dict = {}
+            _describe_staleness(app, result, info)
+            assert result == {"stale_since": "abc", "changed_files": ["a.py"]}
+
     async def test_stale_details_shown_once_then_one_line(self, settings):
         """Details once per checkpoint/HEAD pair; repeats get a one-line note; a new pair or freshness resets."""
         from code_atlas.indexing.orchestrator import StalenessChecker, StalenessInfo
@@ -1264,7 +1278,6 @@ class TestMaybeUpdateRoot:
             bus=AsyncMock(), graph=mock_graph, settings=settings, embed=embed, roots_checked=True, limiter=unpaced()
         )
         ctx = MagicMock()
-        ctx.request_context.request = None  # stdio
         await _maybe_update_root(app, ctx)
         # Should not have touched session at all
         ctx.session.list_roots.assert_not_called() if hasattr(ctx.session, "list_roots") else None
@@ -1276,7 +1289,6 @@ class TestMaybeUpdateRoot:
         mock_graph = AsyncMock()
         app = AppContext(bus=AsyncMock(), graph=mock_graph, settings=settings, embed=embed, limiter=unpaced())
         ctx = MagicMock()
-        ctx.request_context.request = None  # stdio
         # Simulate a timeout on list_roots
         ctx.session.list_roots = AsyncMock(side_effect=TimeoutError)
         await _maybe_update_root(app, ctx)
@@ -1311,7 +1323,6 @@ class TestMaybeUpdateRoot:
         mock_result.roots = [mock_root]
 
         ctx = MagicMock()
-        ctx.request_context.request = None  # stdio
         ctx.session.list_roots = AsyncMock(return_value=mock_result)
 
         # Mock the new DaemonManager that _switch_root creates
@@ -1324,15 +1335,6 @@ class TestMaybeUpdateRoot:
         old_daemon.stop.assert_awaited_once()
         assert app.settings.project_root == new_root
         assert app.resolved_root == new_root
-
-    async def test_one_http_client_does_not_move_the_others(self, settings):
-        """Over HTTP every client shares one AppContext, so roots are never asked for."""
-        app = AppContext(bus=AsyncMock(), graph=AsyncMock(), settings=settings, embed=None, limiter=unpaced())
-        ctx = MagicMock()
-        ctx.session.list_roots = AsyncMock()
-        await _maybe_update_root(app, ctx)
-        ctx.session.list_roots.assert_not_called()
-        assert app.settings is settings
 
     async def test_ignores_non_project_root(self, tmp_path, settings):
         """A probed root that is not an Atlas project (no atlas.toml, not a git root)
@@ -1360,7 +1362,6 @@ class TestMaybeUpdateRoot:
         mock_result.roots = [mock_root]
 
         ctx = MagicMock()
-        ctx.request_context.request = None  # stdio
         ctx.session.list_roots = AsyncMock(return_value=mock_result)
 
         await _maybe_update_root(app, ctx)
@@ -1647,6 +1648,66 @@ class TestAppLifespanNeedsFirstIndex:
         async with lifespan(mcp) as app_ctx:
             assert app_ctx.needs_first_index is True
             assert app_ctx.first_index_ready.is_set() is False
+
+
+class TestEmbeddingServiceDownAtStartup:
+    """One HTTP server outlives many sessions, so a service that was down must be able to return."""
+
+    @pytest.fixture
+    def service(self, settings, monkeypatch):
+        from types import SimpleNamespace
+
+        from code_atlas.search.embeddings import EmbeddingError
+
+        state = SimpleNamespace(up=False)
+
+        async def embed_one(_self, _text):
+            if not state.up:
+                msg = "connection refused"
+                raise EmbeddingError(msg)
+            return [0.1] * 8
+
+        monkeypatch.setattr(EmbedClient, "embed_one", embed_one)
+        monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
+        graph = _FakeSchemaGraph(initial_version=SCHEMA_VERSION)
+        graph.vector_search = AsyncMock(return_value=[])  # ty: ignore[unresolved-attribute]
+        monkeypatch.setattr("code_atlas.server.mcp.assert_embedding_dimension_matches", AsyncMock())
+        _stub_backends(monkeypatch, graph)
+        return state
+
+    async def test_vector_search_names_the_service_and_recovers(self, settings, service):
+        from code_atlas.server.mcp import create_mcp_server
+
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp) as app:
+            app.staleness = None
+            down = await _invoke_tool(app, "vector_search", query="x", project="p")
+            assert down["code"] == "EMBED_ERROR", "a model mismatch would send the agent to --reset-embeddings"
+
+            service.up = True
+            assert (await _invoke_tool(app, "vector_search", query="x", project="p"))["results"] == []
+            assert app.embed_down is False
+
+    async def test_hybrid_search_gets_its_vectors_back(self, settings, service, monkeypatch):
+        from code_atlas.server.mcp import _hybrid_embed, create_mcp_server
+
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp) as app:
+            assert _hybrid_embed(app) is None
+            assert app.embed_probe is None, "the startup attempt counts: no probe until the cooldown is over"
+
+            app.embed_probe_after = 0.0
+            assert _hybrid_embed(app) is None
+            await app.embed_probe
+            assert app.embed_down is True
+
+            service.up = True
+            app.embed_probe_after = 0.0
+            assert _hybrid_embed(app) is None, "a search never waits for the probe"
+            await app.embed_probe
+            assert _hybrid_embed(app) is app.embed
 
 
 class TestFindCommunitiesBackendVisibility:

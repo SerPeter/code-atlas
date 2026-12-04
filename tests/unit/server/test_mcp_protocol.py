@@ -7,8 +7,9 @@ session still answers. These go through the handshake, on the embedded backend.
 
 from __future__ import annotations
 
+import asyncio
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from mcp import Client, MCPDeprecationWarning
@@ -42,7 +43,7 @@ def other(tmp_path) -> Path:
 
 
 @pytest.fixture
-def server(launch, monkeypatch):
+def make_server(launch, monkeypatch):
     for key in [k for k in os.environ if k.startswith("ATLAS_")]:
         monkeypatch.delenv(key)
     # Run from inside Claude Code, the hooks' record of that session would be found and followed.
@@ -52,7 +53,12 @@ def server(launch, monkeypatch):
         backend=BackendSettings.model_validate({"graph": {"sqlite": {}}, "queue": {"sqlite": {}}}),
         embeddings=EmbeddingSettings(enabled=False),
     )
-    return mcp_module.create_mcp_server(settings, catchup=False, auto_index=False)
+    return lambda **options: mcp_module.create_mcp_server(settings, catchup=False, auto_index=False, **options)
+
+
+@pytest.fixture
+def server(make_server):
+    return make_server()
 
 
 @pytest.fixture
@@ -151,3 +157,29 @@ async def test_a_crash_tells_the_agent_what_went_wrong(server, mode, monkeypatch
     assert result.is_error
     assert isinstance(result.content[0], TextContent)
     assert "localhost:7687" in result.content[0].text
+
+
+@pytest.mark.parametrize("mode", [MODERN, LEGACY])
+async def test_an_answer_that_is_not_json_says_so(server, mode):
+    """The SDK converts the answer after the tool returns, and masks a failure there too."""
+
+    @server.tool()
+    async def odd() -> dict[str, Any]:
+        return {"value": bytes([0xFF])}
+
+    async with Client(server, mode=mode) as client:
+        result = await client.call_tool("odd", {})
+    assert result.is_error
+    assert isinstance(result.content[0], TextContent)
+    assert "utf-8" in result.content[0].text
+
+
+async def test_a_shared_server_follows_nobody(make_server, served, launch, other, monkeypatch):
+    """Over HTTP one client's session or roots would move the project under the others."""
+    monkeypatch.setattr(mcp_module, "read_session_cwd", lambda **_: other)
+    monkeypatch.setattr(mcp_module, "_same_repository", lambda *_: True)
+    monkeypatch.setattr(mcp_module, "_FOLLOW_POLL_S", 0.01)
+    async with Client(make_server(shared=True), mode=LEGACY, list_roots_callback=_advertise(other)) as client:
+        await client.call_tool("index_status", {})
+        await asyncio.sleep(0.1)  # several polls, had there been a poller
+        assert served[-1].settings.project_root.resolve() == launch

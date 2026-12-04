@@ -701,7 +701,7 @@ def mcp(
         indexing=auto_index,
     )
     try:
-        server = create_mcp_server(settings, strict=strict, auto_index=auto_index)
+        server = create_mcp_server(settings, strict=strict, auto_index=auto_index, shared=transport != "stdio")
         logger.info(
             "Starting MCP server (transport={}, host={}, port={}, indexing={})",
             transport,

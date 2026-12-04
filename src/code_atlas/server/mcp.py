@@ -27,7 +27,9 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import NoBackChannelError
 from mcp_types import NotificationParams, ToolAnnotations
+from neo4j.graph import Path as GraphPath
 from pydantic import Field
+from pydantic_core import to_jsonable_python
 
 from code_atlas import __version__
 from code_atlas.backends import graph_backend_label, use_backends, use_queue
@@ -141,7 +143,16 @@ class AppContext:
     daemon: DaemonManager = field(default_factory=DaemonManager)
     resolved_root: Path | None = field(default=None, repr=False)
     roots_checked: bool = field(default=False, repr=False)
+    #: False when vectors cannot be compared at all: embeddings off, or another model's.
     vector_enabled: bool = field(default=True, repr=False)
+    #: The embedding service did not answer at startup and has not since. `embed` is kept:
+    #: one server outlives many sessions over HTTP, so the service must be able to come back.
+    embed_down: bool = field(default=False, repr=False)
+    embed_probe: asyncio.Task | None = field(default=None, repr=False)
+    embed_probe_after: float = field(default=0.0, repr=False)
+    #: One context serves every client (any transport but stdio), so nothing here may
+    #: follow, or remember having told, a single one of them.
+    shared: bool = field(default=False, repr=False)
     needs_first_index: bool = field(default=False, repr=False)
     first_index_ready: asyncio.Event = field(default_factory=_ready_event, repr=False)
     #: What the process started on: its checkout's settings, and the bus bound to that
@@ -178,6 +189,9 @@ _ROOTS_TIMEOUT = 2.0  # seconds — fast fail for broken/missing clients
 # unpatchable, and the two tests that exercise the timeout branch had no choice but to sit
 # through the real five seconds -- a third of that suite's runtime in two tests.
 _STALENESS_TIMEOUT_S = 5.0
+
+# How soon after a failed attempt a search may try an unreachable embedding service again.
+_EMBED_PROBE_COOLDOWN_S = 30.0
 
 # How many of the files changed since the index checkpoint an answer lists, before "+ N more files".
 _CHANGED_FILES_SHOWN = 10
@@ -398,15 +412,10 @@ async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
     """On first tool call, try MCP roots.  Restart daemon if root changed.
 
     Short-circuits immediately after first check via ``roots_checked`` flag.
-
-    Never over HTTP: one ``AppContext`` serves every HTTP client, so following one client's
-    root would move the project out from under the others.
     """
     if app.roots_checked:
         return
     app.roots_checked = True
-    if ctx.request_context.request is not None:
-        return
 
     root = await _try_list_roots(ctx)
     if root is None:
@@ -458,14 +467,18 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     ``_INDEX_READY_TIMEOUT_S`` so an unreachable queue fails fast instead of hanging
     forever. *require_index=False* (health_check, index_status) skips the wait so a
     caller can still see why other tools are blocked.
+
+    A shared server never moves: following one client's session or roots would change the
+    project under the others.
     """
     app = _get_app_ctx(ctx)
-    try:
-        followed = await _follow_session_cwd(app)
-    except Exception:
-        followed = True  # logged; answer from where this server already is
-    if not followed:
-        await _maybe_update_root(app, ctx)
+    if not app.shared:
+        try:
+            followed = await _follow_session_cwd(app)
+        except Exception:
+            followed = True  # logged; answer from where this server already is
+        if not followed:
+            await _maybe_update_root(app, ctx)
     if require_index and app.needs_first_index and not app.first_index_ready.is_set():
         try:
             await asyncio.wait_for(app.first_index_ready.wait(), timeout=_INDEX_READY_TIMEOUT_S)
@@ -478,11 +491,12 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     return app
 
 
-def _serialize_value(value: Any) -> Any:
+def _serialize_value(value: Any) -> Any:  # noqa: PLR0911
     """Recursively convert neo4j graph objects to plain JSON-serializable values.
 
-    Handles Node and Relationship objects, including when nested inside lists
-    (e.g. ``collect(n)`` results) — not just top-level record values.
+    Handles Node, Relationship and Path objects, including when nested inside lists
+    (e.g. ``collect(n)`` results) — not just top-level record values — and the driver's
+    own date/time types, which no JSON encoder knows.
     """
     if isinstance(value, list):
         return [_serialize_value(v) for v in value]
@@ -498,6 +512,13 @@ def _serialize_value(value: Any) -> Any:
         return {k: _serialize_value(v) for k, v in rel_dict.items()}
     if isinstance(value, dict):
         return {k: _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, GraphPath):
+        return {
+            "nodes": [_serialize_value(n) for n in value.nodes],
+            "relationships": [_serialize_value(r) for r in value.relationships],
+        }
+    if hasattr(value, "iso_format"):  # neo4j.time.*
+        return value.iso_format()
     return value
 
 
@@ -720,12 +741,15 @@ def _unverified_staleness(result: dict[str, Any], stale_mode: str) -> dict[str, 
 
 
 def _describe_staleness(app: AppContext, result: dict[str, Any], info: StalenessInfo) -> None:
-    """Add the stale details to *result* once per checkpoint/HEAD pair, then a one-line note."""
+    """Add the stale details to *result* once per checkpoint/HEAD pair, then a one-line note.
+
+    A shared server gives the details every time: it cannot tell which client has seen them.
+    """
     if not info.stale:
         app.stale_reported = None
         return
     pair = (info.last_indexed_commit, info.current_commit)
-    if info.last_indexed_commit is not None and app.stale_reported == pair:
+    if info.last_indexed_commit is not None and app.stale_reported == pair and not app.shared:
         # Already detailed once for this pair: repeating it on every answer is noise.
         result["stale_note"] = (
             f"index behind HEAD since {info.last_indexed_commit[:8]}, "
@@ -858,6 +882,29 @@ async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], 
             r["callees"] = st.callee_names
 
 
+async def _probe_embedding_service(app: AppContext, embed: EmbedClient) -> None:
+    if await embed.health_check():
+        app.embed_down = False
+        logger.info("Embedding service is back — vector search enabled")
+
+
+def _hybrid_embed(app: AppContext) -> EmbedClient | None:
+    """The client for hybrid search's vector channel, or ``None`` to search without it.
+
+    While the service is down this answers ``None`` at once and probes in the background:
+    a probe retries for seconds, and the other channels should not wait for it.
+    """
+    if not app.vector_enabled or app.embed is None:
+        return None
+    if not app.embed_down:
+        return app.embed
+    probing = app.embed_probe is not None and not app.embed_probe.done()
+    if not probing and time.monotonic() >= app.embed_probe_after:
+        app.embed_probe_after = time.monotonic() + _EMBED_PROBE_COOLDOWN_S
+        app.embed_probe = asyncio.get_running_loop().create_task(_probe_embedding_service(app, app.embed))
+    return None
+
+
 async def _default_scope_projects(app: AppContext) -> list[str]:
     """Default project scope: the current project, any monorepo sub-projects, and extra vaults.
 
@@ -902,6 +949,7 @@ def create_mcp_server(  # noqa: PLR0915
     strict: bool = False,
     catchup: bool = True,
     auto_index: bool = True,
+    shared: bool = False,
 ) -> MCPServer:
     """Create and configure the Code Atlas MCP server.
 
@@ -913,6 +961,9 @@ def create_mcp_server(  # noqa: PLR0915
     — the server only reads, and never takes over. Several sessions on one checkout
     do not need it: only the holder of the indexer lease indexes, and the others
     stand by (see ``DaemonManager.start``).
+
+    *shared* is for every transport but stdio: one process, and so one ``AppContext``,
+    serves all clients. It stays on the project it was started in.
     """
 
     @asynccontextmanager
@@ -966,6 +1017,7 @@ def create_mcp_server(  # noqa: PLR0915
         # Embedding setup — skipped entirely in lightweight mode
         vector_enabled = True
         embed: EmbedClient | None = None
+        embed_down = settings.embeddings.enabled
         if not settings.embeddings.enabled:
             vector_enabled = False
             logger.info("Lightweight mode: embeddings disabled, vector search unavailable")
@@ -989,17 +1041,12 @@ def create_mcp_server(  # noqa: PLR0915
                     )
                     vector_enabled = False
 
-            # Implicit degradation: probe TEI, fall back to lightweight if unreachable.
-            candidate = EmbedClient(settings.embeddings, limiter=backends.limiter)
-            tei_ok = False
+            # Implicit degradation: hybrid search skips the vector channel until it answers.
+            embed = EmbedClient(settings.embeddings, limiter=backends.limiter)
             with contextlib.suppress(Exception):
-                tei_ok = await candidate.health_check()
-            if tei_ok:
-                embed = candidate
-            else:
-                logger.warning("Embedding service unreachable — running in lightweight mode. Vector search disabled.")
-                embed = None
-                vector_enabled = False
+                embed_down = not await embed.health_check()
+            if embed_down:
+                logger.warning("Embedding service unreachable — searching without vectors until it answers.")
         staleness = StalenessChecker(settings.project_root)
         daemon = DaemonManager()
         # Decided here and fixed for the life of the process, so every tool can share
@@ -1016,6 +1063,9 @@ def create_mcp_server(  # noqa: PLR0915
             daemon=daemon,
             resolved_root=settings.project_root,
             vector_enabled=vector_enabled,
+            embed_down=embed_down,
+            embed_probe_after=time.monotonic() + _EMBED_PROBE_COOLDOWN_S,
+            shared=shared,
             needs_first_index=needs_first_index,
             first_index_ready=first_index_ready,
             launch_settings=settings,
@@ -1056,7 +1106,9 @@ def create_mcp_server(  # noqa: PLR0915
             first_index_ready=first_index_ready,
         )
 
-        follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
+        follower = None
+        if not shared:
+            follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
 
         try:
             yield app_ctx
@@ -1064,14 +1116,15 @@ def create_mcp_server(  # noqa: PLR0915
             # Indexing is cancelled first, before anything is awaited: a daemon start still
             # in flight that gets one more turn of the loop can open a SQLite connection the
             # teardown below never sees.
-            follower.cancel()
+            background = [t for t in (follower, app_ctx.embed_probe) if t is not None]
+            for task in background:
+                task.cancel()
             if app_ctx.indexing_task is not None:
                 app_ctx.indexing_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await app_ctx.indexing_task
             await app_ctx.daemon.stop()
-            with contextlib.suppress(asyncio.CancelledError):
-                await follower
+            await asyncio.gather(*background, return_exceptions=True)
             if app_ctx.root_queue is not None:
                 await app_ctx.root_queue.aclose()
             await stack.aclose()
@@ -1326,7 +1379,9 @@ def _install_tool_tracing(mcp: MCPServer) -> None:
                 status = "ok"
                 with _tracer.start_as_current_span(f"mcp.tool.{tool_name}", attributes={"mcp.tool": tool_name}) as span:
                     try:
-                        result = await fn(*args, **kwargs)
+                        # Made JSON-safe here rather than by the SDK, which masks a value it
+                        # cannot convert as a bare "Error executing tool X", outside this span.
+                        result = to_jsonable_python(await fn(*args, **kwargs))
                     except Exception as exc:
                         status = "exception"
                         mark_span_error(span, exc)
@@ -1654,6 +1709,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
             vector = await app.embed.embed_one(query)
         except EmbeddingError as exc:
             return _error(f"Embedding service unavailable: {exc}", code="EMBED_ERROR")
+        app.embed_down = False
 
         t0 = time.monotonic()
         try:
@@ -1840,7 +1896,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
         try:
             results = await _hybrid_search(
                 graph=app.graph,
-                embed=app.embed if app.vector_enabled else None,
+                embed=_hybrid_embed(app),
                 settings=app.settings.search,
                 query=query,
                 search_types=types,
