@@ -26,7 +26,7 @@ from mcp import MCPDeprecationWarning, MCPError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import NoBackChannelError
-from mcp_types import NotificationParams
+from mcp_types import NotificationParams, ToolAnnotations
 from pydantic import Field
 
 from code_atlas import __version__
@@ -68,6 +68,7 @@ from code_atlas.search.guidance import (
     _RELATIONSHIP_SUMMARY,
     CYPHER_EXAMPLES,
     ValidationIssue,
+    find_write_operation,
     get_guide,
     plan_strategy,
     validate_cypher_explain,
@@ -100,41 +101,8 @@ _tracer = get_tracer(__name__)
 # Application context
 # ---------------------------------------------------------------------------
 
-_WRITE_KEYWORDS = re.compile(
-    r"\b(CREATE|DELETE|SET|MERGE|REMOVE|DROP|DETACH)\b",
-    re.IGNORECASE,
-)
-
-
-def _strip_cypher_string_literals(query: str) -> str:
-    """Blank out the contents of single/double-quoted string literals.
-
-    Used before write-keyword scanning so a literal value equal to (or
-    containing) a write keyword — e.g. ``WHERE n.name = 'set'`` — doesn't
-    trigger a false-positive write rejection. Handles backslash-escaped
-    quotes inside literals.
-    """
-    out: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for ch in query:
-        if quote is None:
-            out.append(ch)
-            if ch in ("'", '"'):
-                quote = ch
-        elif escaped:
-            out.append(" ")
-            escaped = False
-        elif ch == "\\":
-            out.append(" ")
-            escaped = True
-        elif ch == quote:
-            out.append(ch)
-            quote = None
-        else:
-            out.append(" ")
-    return "".join(out)
-
+# Set per tool, not in the registration wrapper: a tool that writes must not inherit it.
+_READ_ONLY = ToolAnnotations(read_only_hint=True)
 
 _LIMIT_RE = re.compile(r"\bLIMIT\s+\d+", re.IGNORECASE)
 
@@ -1156,6 +1124,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
     """Register the get_node tool (separated for statement-count limits)."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Find code entities by name. "
             "Cascade: exact (uid + name) → partial (suffix > prefix > contains), filling any "
@@ -1439,6 +1408,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
     """Register cypher_query and get_context tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Execute read-only Cypher against the graph. "
             "LIMIT auto-applied; write operations rejected. "
@@ -1457,8 +1427,8 @@ def _register_query_tools(mcp: MCPServer) -> None:
             return _error(str(exc), code="INDEX_REQUIRED")
         clamped = _clamp_limit(limit)
 
-        if _WRITE_KEYWORDS.search(_strip_cypher_string_literals(query)):
-            return _error("Write operations are not allowed via MCP", code="WRITE_REJECTED")
+        if reason := find_write_operation(query):
+            return _error(reason, code="WRITE_REJECTED")
 
         # Deliberate exception (see graph/protocol.py, ADR-0015): arbitrary agent-authored
         # Cypher has no SQL translation, so this is the one place that still calls
@@ -1495,6 +1465,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
     _register_node_tools(mcp)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Expand a node into its neighborhood: parent, siblings, callers, callees, docs. "
             "Pass a uid from get_node or hybrid_search results. docs includes both DocSection "
@@ -1555,6 +1526,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
     """Register text_search and vector_search tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "BM25 keyword search across code entities. Supports quoted phrases, "
             "field-specific queries (name:X, docstring:Y), wildcards (get*User), "
@@ -1618,6 +1590,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
         )
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Semantic similarity search using vector embeddings. "
             "Finds code by meaning, not just name. "
@@ -1768,6 +1741,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
     """Register the hybrid_search tool."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Primary search tool — fuses graph name-matching, BM25 keyword, and vector semantic "
             "search via Reciprocal Rank Fusion (RRF). Auto-adjusts weights by query shape. "
@@ -1943,6 +1917,7 @@ def _register_info_tools(mcp: MCPServer) -> None:
     """Register index_status and schema_info tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Show indexed projects, entity counts, and schema version. "
             "Use this to understand what data is available before querying. "
@@ -1998,6 +1973,7 @@ def _register_info_tools(mcp: MCPServer) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "List all indexed projects with dependency relationships. "
             "Returns: {results: [{name, file_count, entity_count, last_indexed_at, "
@@ -2050,6 +2026,7 @@ def _register_info_tools(mcp: MCPServer) -> None:
         return _result(result_list, limit=len(result_list), query_ms=elapsed)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Graph schema reference: node labels, relationship types, kind discriminators, "
             "properties, and Cypher examples. "
@@ -2106,6 +2083,7 @@ def _register_info_tools(mcp: MCPServer) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Check infrastructure health: Memgraph, TEI, Valkey, schema, config, index, pipeline. "
             "Returns: {ok: bool, degraded: bool, checks: [{name, status, message, detail, suggestion}], "
@@ -2138,6 +2116,7 @@ def _register_knowledge_tools(mcp: MCPServer) -> None:
     """Register knowledge_health (dream-mode deterministic lint report)."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Deterministic dream-mode lint report for the knowledge vault: inbox digest, "
             "orphan notes (no LINKS_TO edges), dangling LINKS_TO/DERIVED_FROM/SUPERSEDES "
@@ -2178,6 +2157,7 @@ def _register_subagent_tools(mcp: MCPServer) -> None:
     """Register subagent guidance tools: validate_cypher, get_usage_guide, plan_search_strategy."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Check Cypher for errors before running it. "
             "Catches write ops, invalid labels/rels, missing RETURN/LIMIT, unbalanced syntax. "
@@ -2218,6 +2198,7 @@ def _register_subagent_tools(mcp: MCPServer) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "How to use Code Atlas tools effectively. Returns: {topic, guide (markdown text), related_topics}."
         ),
@@ -2236,6 +2217,7 @@ def _register_subagent_tools(mcp: MCPServer) -> None:
         return get_guide(topic)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Analyze a question and recommend which search tool + parameters to use. "
             "Returns: {question, recommended_tool, params, reasoning}."
@@ -2251,6 +2233,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
     """Register repository analysis and diagram generation tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Which indexed projects depend on an external package, and at which version. "
             "Omit `package` to list every package, or set `min_projects=2` for only those "
@@ -2310,6 +2293,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         )
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Analyze repository structure, centrality, dependencies, patterns, quality, dead code, "
             "complexity hotspots, communities, git-derived signals, or a whole-module skeleton. "
@@ -2386,6 +2370,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Diagram the codebase. Returns {type, format, node_count, query_ms} plus either "
             "`mermaid` (format='mermaid', small graphs — renders as a picture) or `outline` "
@@ -2433,6 +2418,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
     # analyze_repo with the analysis pre-set — no duplicated query logic.
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='dead_code'). Callables/TypeDefs with no incoming "
             "CALLS/USES_TYPE/IMPORTS/INHERITS/IMPLEMENTS/OVERRIDES edge and no call into their members, "
@@ -2472,6 +2458,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='complexity'). Top Callables by LOC-span "
             "(line_end - line_start) — a crude proxy, not true cyclomatic complexity. "
@@ -2505,6 +2492,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='communities'). Answers 'what subsystems does this "
             "codebase have?' — clusters MODULES, not individual callables: the callable-level CALLS "
@@ -2552,6 +2540,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='git_signals'). Commit-count hotspots, bus-factor risks "
             "(files with <=1 distinct author), and top co-change pairs (files frequently committed together) "
@@ -2588,6 +2577,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='module_summary'). Dense text skeleton of an entire "
             "module or package in one call — read this instead of opening the files. For every entity "
@@ -2645,6 +2635,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
     """
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Find the shortest path between two entities, bounded by max_depth hops. "
             "Traverses CALLS|IMPORTS|USES_TYPE edges by default (override with edge_types). "
@@ -2679,6 +2670,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Depth-limited transitive closure of callers/callees/both from an entity — "
             "'what would be affected if I change this'. Traverses the dependency edges by "

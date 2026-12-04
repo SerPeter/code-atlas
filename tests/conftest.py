@@ -410,6 +410,9 @@ async def graph_client(settings) -> AsyncIterator[GraphClient]:
         for stmt in generate_drop_text_index_ddl():
             with contextlib.suppress(Exception):
                 await client.execute_write(stmt)
+        # Deleted nodes stay until Memgraph collects them, and CREATE VECTOR INDEX still checks
+        # their vectors: one left by a test at another dimension fails this test's ensure_schema.
+        await client.execute_write("FREE MEMORY")
 
         yield client
 
