@@ -542,6 +542,10 @@ def stub_provider(dimension: int) -> Iterator[StubStats]:
     Arity is the property worth guarding: exactly one vector per input text. The
     `AsyncMock` this replaces returned a single vector for any batch size, which would
     hide a fan-out bug rather than expose one.
+
+    Vectors are stamped with a model name no real run uses. The dedup lookup copies vectors
+    between projects by text hash and model, so under the real name a benchmark on a shared
+    graph would hand its stub vectors to real projects.
     """
     from types import SimpleNamespace  # noqa: PLC0415
 
@@ -550,6 +554,7 @@ def stub_provider(dimension: int) -> Iterator[StubStats]:
     from code_atlas.search.embeddings import EmbedClient  # noqa: PLC0415
 
     stats = StubStats()
+    real_init = EmbedClient.__init__
     real = EmbedClient._embed_call  # noqa: SLF001 - substituting the network boundary is the point
     real_encode = litellm.encode
 
@@ -563,11 +568,17 @@ def stub_provider(dimension: int) -> Iterator[StubStats]:
         stats.texts += len(texts)
         return SimpleNamespace(data=[{"embedding": _deterministic_vector(t, dimension)} for t in texts])
 
+    def _stub_init(self: EmbedClient, *args: Any, **kwargs: Any) -> None:
+        real_init(self, *args, **kwargs)
+        self.configured_model = f"bench-stub:{self.configured_model}"
+
+    EmbedClient.__init__ = _stub_init
     EmbedClient._embed_call = _stub  # ty: ignore[invalid-assignment]  # noqa: SLF001 - substituting the network boundary is the point
     litellm.encode = _counting_encode
     try:
         yield stats
     finally:
+        EmbedClient.__init__ = real_init
         EmbedClient._embed_call = real  # noqa: SLF001 - substituting the network boundary is the point
         litellm.encode = real_encode
 

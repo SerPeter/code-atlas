@@ -330,10 +330,14 @@ class TestBackendOverride:
         ids=["undeclared", "memgraph-valkey", "sqlite", "memgraph-postgres"],
     )
     @pytest.mark.parametrize(("backend", "queue"), [("sqlite", "sqlite"), ("memgraph", "valkey")])
-    def test_the_requested_backend_is_the_only_one(self, tmp_path, config, backend, queue):
+    def test_the_requested_backend_is_the_only_one(self, tmp_path, monkeypatch, config, backend, queue):
+        import os
         import shutil
 
         from code_atlas.cli import _bench_corpus, _load_settings
+
+        for key in [k for k in os.environ if k.startswith("ATLAS_")]:
+            monkeypatch.delenv(key)
 
         (tmp_path / ".git").mkdir()
         (tmp_path / "atlas.toml").write_text(config, encoding="utf-8")
@@ -349,6 +353,20 @@ class TestBackendOverride:
             assert settings.backend.sqlite_data_dir == scratch, "a benchmark must not write into the real index"
         elif "memgraph" in config:
             assert settings.memgraph.port == 1, "the configured address must survive the override"
+
+
+class TestStubProvider:
+    def test_stub_vectors_cannot_pass_for_real_ones(self):
+        """The dedup lookup copies vectors between projects by text hash and model name."""
+        from code_atlas.bench import stub_provider
+        from code_atlas.search.embeddings import EmbedClient
+        from code_atlas.search.ratelimit import unpaced
+        from code_atlas.settings import EmbeddingSettings
+
+        embeddings = EmbeddingSettings(model="a-real-model")
+        with stub_provider(8):
+            assert EmbedClient(embeddings, limiter=unpaced()).configured_model != "a-real-model"
+        assert EmbedClient(embeddings, limiter=unpaced()).configured_model == "a-real-model"
 
 
 class TestCorpusProfile:

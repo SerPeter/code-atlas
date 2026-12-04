@@ -1760,9 +1760,8 @@ def _bench_corpus(*, path: str, repo: str, ref: str, backend: str) -> tuple[Any,
         # is, rather than left to whatever "auto" probes.
         #
         # There is no throwaway Memgraph to point at, so the isolation is a distinct
-        # project name (already the case) plus a refusal to run against the configured
-        # instance unless the caller says so. `ATLAS_BACKEND__GRAPH__MEMGRAPH__PORT` aims it
-        # at a test instance, and that is a deliberate act rather than a default.
+        # project name, for the graph and for the queue. `_bench_announce_memgraph` says
+        # where it writes; `ATLAS_BACKEND__GRAPH__MEMGRAPH__PORT` aims it at a test instance.
         overrides["backend"] = _only_backend("memgraph", "valkey")
     else:
         raise typer.BadParameter("--backend must be 'sqlite' or 'memgraph'")
@@ -1873,9 +1872,30 @@ async def _bench_announce_memgraph(settings: Any, *, backend: str, project_name:
     if backend != "memgraph":
         return
     _echo(
-        f"bench project '{project_name}' -> Memgraph at {settings.memgraph.host}:{settings.memgraph.port} "
-        "(removed when the run ends; set ATLAS_BACKEND__GRAPH__MEMGRAPH__PORT to aim at a test instance)"
+        f"bench project '{project_name}' -> Memgraph at {settings.memgraph.host}:{settings.memgraph.port}, "
+        f"Valkey at {settings.redis.host}:{settings.redis.port} (removed when the run ends; set "
+        "ATLAS_BACKEND__GRAPH__MEMGRAPH__PORT and ATLAS_BACKEND__QUEUE__VALKEY__PORT to aim at a test instance)"
     )
+
+
+async def _bench_refuse_other_dimension(graph: Any, *, backend: str, dimension: int) -> None:
+    """Stop before a shared Memgraph's vector indices are rebuilt at the benchmark's size.
+
+    Every project in the database shares them, and ``ensure_schema`` rebuilds them at the
+    running process's size whenever it migrates.
+    """
+    if backend != "memgraph":
+        return
+    stored = await graph.get_embedding_config()
+    if stored is not None and stored[1] != dimension:
+        logger.error(
+            "This Memgraph holds {}-dimension vectors and the benchmark would use {}. Set "
+            "ATLAS_EMBEDDINGS__DIMENSION={} or aim the benchmark at a test instance.",
+            stored[1],
+            dimension,
+            stored[1],
+        )
+        raise typer.Exit(code=1)
 
 
 async def _bench_release_memgraph(settings: Any, *, backend: str, project_name: str) -> None:
@@ -1890,8 +1910,10 @@ async def _bench_release_memgraph(settings: Any, *, backend: str, project_name: 
     from code_atlas.backends import connected
 
     try:
-        async with connected(settings, with_bus=False) as cleanup:
+        async with connected(settings, with_bus=True, project_name=project_name) as cleanup:
             await cleanup.graph.delete_project_data(project_name)
+            assert cleanup.bus is not None  # with_bus=True
+            await cleanup.bus.delete_project_queue()
     except Exception:
         logger.opt(exception=True).warning(
             "Could not remove bench project '{}' — delete it with `atlas project rm`", project_name
@@ -1976,8 +1998,13 @@ async def _run_bench(
         await _bench_announce_memgraph(settings, backend=backend, project_name=project_name)
 
         try:
-            async with connected(settings, with_bus=True, on_unreachable=_unreachable_backend) as backends:
+            # Named, or the bus is the real project's: its consumers would take that project's
+            # events, and a live daemon would take the benchmark's.
+            async with connected(
+                settings, with_bus=True, project_name=project_name, on_unreachable=_unreachable_backend
+            ) as backends:
                 bus = backends.bus
+                await _bench_refuse_other_dimension(backends.graph, backend=backend, dimension=dimension)
                 # `index_project` does not create the schema — only `_run_index` did, so
                 # a bench run had no text or vector indices and every FTS/vec write was
                 # skipped as "no such index". That understates write cost and leaves both
