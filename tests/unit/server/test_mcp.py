@@ -768,6 +768,56 @@ class TestCypherQueryWriteKeywordGuard:
         assert result["code"] == "WRITE_REJECTED"
         graph.execute.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) /* ' */ SET n.x = 1 RETURN n",
+            "MATCH (n) // it's\n SET n.x = 1 RETURN n",
+            "MATCH (n) WITH n AS `it's` SET `it's`.x = 1 RETURN 1",
+            "MATCH (n) WHERE n.x = 5SET n.y = 1 RETURN n",
+            "MATCH (n) RETURN n /* ' SET n.x = 1",
+            "CALL mg.create_module_file('a.py', 'x') YIELD path RETURN path",
+            "CALL `mg`.`create_module_file`('a.py', 'x') YIELD path RETURN path",
+            "CALL/**/mg.create_module_file('a.py', 'x') YIELD path RETURN path",
+            "MATCH (n) CALL { CALL mg.load_all() RETURN 1 AS x } RETURN x",
+            "LOAD CSV FROM 'http://example.test/x.csv' NO HEADER AS row RETURN row",
+            "MATCH (n) LOAD CSV FROM '/etc/passwd' NO HEADER AS row RETURN row",
+            "STORAGE MODE IN_MEMORY_ANALYTICAL // LIMIT 1",
+            "TERMINATE TRANSACTIONS '1' // LIMIT 1",
+        ],
+    )
+    async def test_neither_tool_accepts_a_disguised_write(self, settings, query):
+        graph = AsyncMock(spec=GraphClient)
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+
+        result = await _invoke_tool(app, "cypher_query", query=query)
+        assert result.get("code") == "WRITE_REJECTED"
+        graph.execute.assert_not_awaited()
+        assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is False
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) WHERE n.name = 'set' RETURN n",
+            "MATCH (n) WHERE n.name = 'it\\'s // set' RETURN n",
+            "MATCH (n) /* don't SET anything */ RETURN n",
+            "// who calls it?\nMATCH (n) RETURN n",
+            "MATCH (n) RETURN n.x AS `set`",
+            "MATCH (a)-[:CALLS*1..3]->(b) RETURN b",
+            "MATCH (n) CALL { WITH n RETURN n.name AS x } RETURN x",
+            "CALL vector_search.show_index_info() YIELD * RETURN *",
+        ],
+    )
+    async def test_both_tools_accept_a_read(self, settings, query):
+        graph = AsyncMock(spec=GraphClient)
+        graph.execute = AsyncMock(return_value=[])
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+
+        assert "error" not in await _invoke_tool(app, "cypher_query", query=query)
+        assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is True
+
 
 # ---------------------------------------------------------------------------
 # cypher_query/validate_cypher on the sqlite backend — deliberate exception
@@ -2101,6 +2151,13 @@ class TestBackendStamp:
 
         unwrapped = [t.name for t in server._tool_manager._tools.values() if not hasattr(t.fn, "__wrapped__")]
         assert unwrapped == [], f"tools registered without the backend stamp: {unwrapped}"
+
+    async def test_every_tool_advertises_read_only(self):
+        """Clients use the hint to decide whether a call needs confirmation. A tool that
+        writes should fail here and be exempted by name."""
+        tools = await self._server().list_tools()
+        unmarked = [t.name for t in tools if t.annotations is None or t.annotations.readOnlyHint is not True]
+        assert unmarked == []
 
     async def test_the_stamp_is_transparent_to_the_schema(self):
         """The wrapper must not eat the parameters — FastMCP builds each tool's schema
