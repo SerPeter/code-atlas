@@ -107,8 +107,7 @@ Token counts measured from the registered MCP tool definitions (tiktoken `cl100k
 
 - **Python 3.14+** (`requires-python = ">=3.14"`). A hard floor, not a soft one: the codebase uses
   [PEP 758](https://peps.python.org/pep-0758/) unparenthesized `except` tuples, which are a **syntax
-  error** before 3.14 — it will not even import. `litellm` is also held below 1.92, because newer
-  releases dropped prebuilt Windows/3.14 wheels.
+  error** before 3.14 — it will not even import.
 - [Docker](https://docs.docker.com/get-docker/) and Docker Compose — for Memgraph and Valkey.
 - [uv](https://docs.astral.sh/uv/) (Python package manager). `uvx` fetches a matching interpreter for
   you, so you do not need 3.14 already on your PATH.
