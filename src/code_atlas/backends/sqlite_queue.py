@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Self
 
 import aiosqlite
@@ -33,6 +34,7 @@ from code_atlas.telemetry import get_tracer
 _tracer = get_tracer(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
     from pathlib import Path
 
 _SCHEMA = """
@@ -92,10 +94,8 @@ class SqliteEventBus:
         self._db_path = db_path
         self._conn: aiosqlite.Connection | None = None
         self._connect_lock = asyncio.Lock()
-        # Guards the claim critical section in read_batch/_claim_new_messages:
-        # SELECT-undelivered then INSERT-delivery must be atomic per (topic,
-        # group) or two concurrent claimers could both grab the same message.
-        self._claim_lock = asyncio.Lock()
+        # Held by every writer, through `_write_transaction`.
+        self._write_lock = asyncio.Lock()
 
     async def _get_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
@@ -111,6 +111,28 @@ class SqliteEventBus:
         assert self._conn is not None
         return self._conn
 
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[aiosqlite.Connection]:
+        """Give one writer the connection's only transaction: commit at the end, or roll back.
+
+        Exclusive even for a lone statement, because commit and rollback act on the
+        connection: another coroutine's commit would save this one's half-written rows, and
+        its rollback would discard a row this one is about to report as published. It also
+        makes select-then-write sequences atomic, so two claimers cannot take one message.
+
+        Rolls back on cancellation too, or the next writer's commit would save the leftovers.
+        Never wait for anything but the database inside it: publishers queue behind it. The
+        lock is not reentrant.
+        """
+        conn = await self._get_conn()
+        async with self._write_lock:
+            try:
+                yield conn
+                await conn.commit()
+            except BaseException:
+                await conn.rollback()
+                raise
+
     async def ping(self) -> bool:
         """Health check — returns True if the local database is reachable."""
         conn = await self._get_conn()
@@ -119,26 +141,24 @@ class SqliteEventBus:
 
     async def ensure_group(self, topic: Topic, group: str) -> None:
         """Idempotently register a consumer group."""
-        conn = await self._get_conn()
-        await conn.execute(
-            "INSERT OR IGNORE INTO groups (topic, grp, created_at) VALUES (?, ?, ?)",
-            (topic.value, group, time.time()),
-        )
-        await conn.commit()
+        async with self._write_transaction() as conn:
+            await conn.execute(
+                "INSERT OR IGNORE INTO groups (topic, grp, created_at) VALUES (?, ?, ?)",
+                (topic.value, group, time.time()),
+            )
 
     async def publish(self, topic: Topic, event: Event) -> bytes:
         """Publish an event. Returns the message ID (``b"<rowid>-0"``)."""
         with _tracer.start_as_current_span("eventbus.publish", attributes={"topic": topic.value}):
-            conn = await self._get_conn()
-            payload = encode_event(event)[b"data"]
-            cur = await conn.execute(
-                "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
-                (topic.value, payload, time.time()),
-            )
-            await conn.commit()
-            rowid = cur.lastrowid
-            await cur.close()
-            return f"{rowid}-0".encode()
+            async with self._write_transaction() as conn:
+                payload = encode_event(event)[b"data"]
+                cur = await conn.execute(
+                    "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
+                    (topic.value, payload, time.time()),
+                )
+                rowid = cur.lastrowid
+                await cur.close()
+                return f"{rowid}-0".encode()
 
     async def publish_many(self, topic: Topic, events: list[Event]) -> list[bytes]:
         """Publish multiple events in a single transaction."""
@@ -147,26 +167,24 @@ class SqliteEventBus:
         with _tracer.start_as_current_span(
             "eventbus.publish_many", attributes={"topic": topic.value, "count": len(events)}
         ):
-            conn = await self._get_conn()
-            now = time.time()
-            ids: list[bytes] = []
-            for event in events:
-                payload = encode_event(event)[b"data"]
-                cur = await conn.execute(
-                    "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
-                    (topic.value, payload, now),
-                )
-                ids.append(f"{cur.lastrowid}-0".encode())
-                await cur.close()
-            await conn.commit()
-            return ids
+            async with self._write_transaction() as conn:
+                now = time.time()
+                ids: list[bytes] = []
+                for event in events:
+                    payload = encode_event(event)[b"data"]
+                    cur = await conn.execute(
+                        "INSERT INTO messages (topic, payload, created_at) VALUES (?, ?, ?)",
+                        (topic.value, payload, now),
+                    )
+                    ids.append(f"{cur.lastrowid}-0".encode())
+                    await cur.close()
+                return ids
 
     async def _claim_new_messages(
         self, topic: Topic, group: str, consumer: str, count: int
     ) -> list[tuple[bytes, dict[bytes, bytes]]]:
         """Atomically select undelivered messages for (topic, group) and record delivery."""
-        conn = await self._get_conn()
-        async with self._claim_lock:
+        async with self._write_transaction() as conn:
             # Checked before claiming, not after: without it an unregistered group would be
             # handed every message and recorded as its deliveries, a group no ensure_group made.
             await self._require_group(conn, topic, group)
@@ -192,7 +210,6 @@ class SqliteEventBus:
                 "VALUES (?, ?, ?, ?, ?, NULL)",
                 [(row[0], topic.value, group, consumer, now) for row in rows],
             )
-            await conn.commit()
         return [(f"{row[0]}-0".encode(), {b"data": row[1]}) for row in rows]
 
     async def read_batch(
@@ -273,18 +290,17 @@ class SqliteEventBus:
         """Acknowledge messages after successful processing. Returns the count acked."""
         if not msg_ids:
             return 0
-        conn = await self._get_conn()
-        rowids = [_parse_msg_id(mid) for mid in msg_ids]
-        placeholders = ",".join("?" * len(rowids))
-        cur = await conn.execute(
-            f"UPDATE deliveries SET acked_at = ? WHERE topic = ? AND grp = ? "
-            f"AND acked_at IS NULL AND message_id IN ({placeholders})",
-            (time.time(), topic.value, group, *rowids),
-        )
-        await conn.commit()
-        count = cur.rowcount
-        await cur.close()
-        return count
+        async with self._write_transaction() as conn:
+            rowids = [_parse_msg_id(mid) for mid in msg_ids]
+            placeholders = ",".join("?" * len(rowids))
+            cur = await conn.execute(
+                f"UPDATE deliveries SET acked_at = ? WHERE topic = ? AND grp = ? "
+                f"AND acked_at IS NULL AND message_id IN ({placeholders})",
+                (time.time(), topic.value, group, *rowids),
+            )
+            count = cur.rowcount
+            await cur.close()
+            return count
 
     async def reclaim_abandoned(
         self,
@@ -299,27 +315,26 @@ class SqliteEventBus:
         with _tracer.start_as_current_span(
             "eventbus.reclaim_abandoned", attributes={"topic": topic.value, "group": group, "consumer": consumer}
         ):
-            conn = await self._get_conn()
-            cutoff = time.time() - (min_idle_ms / 1000.0)
-            cur = await conn.execute(
-                "SELECT d.message_id, m.payload FROM deliveries d JOIN messages m ON m.id = d.message_id "
-                "WHERE d.topic = ? AND d.grp = ? AND d.acked_at IS NULL AND d.consumer <> ? "
-                "AND d.delivered_at <= ? ORDER BY d.message_id LIMIT ?",
-                (topic.value, group, consumer, cutoff, count),
-            )
-            rows = await cur.fetchall()
-            await cur.close()
-            if not rows:
-                return []
-            ids = [r[0] for r in rows]
-            placeholders = ",".join("?" * len(ids))
-            await conn.execute(
-                f"UPDATE deliveries SET consumer = ?, delivered_at = ? WHERE topic = ? AND grp = ? "
-                f"AND message_id IN ({placeholders})",
-                (consumer, time.time(), topic.value, group, *ids),
-            )
-            await conn.commit()
-            return [(f"{r[0]}-0".encode(), {b"data": r[1]}) for r in rows]
+            async with self._write_transaction() as conn:
+                cutoff = time.time() - (min_idle_ms / 1000.0)
+                cur = await conn.execute(
+                    "SELECT d.message_id, m.payload FROM deliveries d JOIN messages m ON m.id = d.message_id "
+                    "WHERE d.topic = ? AND d.grp = ? AND d.acked_at IS NULL AND d.consumer <> ? "
+                    "AND d.delivered_at <= ? ORDER BY d.message_id LIMIT ?",
+                    (topic.value, group, consumer, cutoff, count),
+                )
+                rows = await cur.fetchall()
+                await cur.close()
+                if not rows:
+                    return []
+                ids = [r[0] for r in rows]
+                placeholders = ",".join("?" * len(ids))
+                await conn.execute(
+                    f"UPDATE deliveries SET consumer = ?, delivered_at = ? WHERE topic = ? AND grp = ? "
+                    f"AND message_id IN ({placeholders})",
+                    (consumer, time.time(), topic.value, group, *ids),
+                )
+                return [(f"{r[0]}-0".encode(), {b"data": r[1]}) for r in rows]
 
     # -- Indexer lease ---------------------------------------------------------
 
@@ -354,49 +369,45 @@ class SqliteEventBus:
 
     async def acquire_indexer_lease(self, owner: str, ttl_ms: int) -> bool:
         """Take the indexer lease, or return False if a live one is held."""
-        conn = await self._get_conn()
-        now = time.time()
-        await conn.execute("DELETE FROM leases WHERE name = ? AND expires_at <= ?", (self._LEASE_NAME, now))
-        try:
-            await conn.execute(
-                "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?)",
-                (self._LEASE_NAME, owner, now + ttl_ms / 1000.0),
-            )
-        except aiosqlite.IntegrityError:
-            await conn.rollback()
-            return False
-        await conn.commit()
-        return True
+        async with self._write_transaction() as conn:
+            now = time.time()
+            await conn.execute("DELETE FROM leases WHERE name = ? AND expires_at <= ?", (self._LEASE_NAME, now))
+            try:
+                await conn.execute(
+                    "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?)",
+                    (self._LEASE_NAME, owner, now + ttl_ms / 1000.0),
+                )
+            except aiosqlite.IntegrityError:
+                await conn.rollback()
+                return False
+            return True
 
     async def force_acquire_indexer_lease(self, owner: str, ttl_ms: int) -> bool:
         """Take the lease out from under whoever holds it. See EventBus for why."""
-        conn = await self._get_conn()
-        await conn.execute(
-            "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at",
-            (self._LEASE_NAME, owner, time.time() + ttl_ms / 1000.0),
-        )
-        await conn.commit()
-        return True
+        async with self._write_transaction() as conn:
+            await conn.execute(
+                "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at",
+                (self._LEASE_NAME, owner, time.time() + ttl_ms / 1000.0),
+            )
+            return True
 
     async def renew_indexer_lease(self, owner: str, ttl_ms: int) -> bool:
-        conn = await self._get_conn()
-        cur = await conn.execute(
-            "UPDATE leases SET expires_at = ? WHERE name = ? AND owner = ?",
-            (time.time() + ttl_ms / 1000.0, self._LEASE_NAME, owner),
-        )
-        await conn.commit()
-        changed = cur.rowcount
-        await cur.close()
-        return changed > 0
+        async with self._write_transaction() as conn:
+            cur = await conn.execute(
+                "UPDATE leases SET expires_at = ? WHERE name = ? AND owner = ?",
+                (time.time() + ttl_ms / 1000.0, self._LEASE_NAME, owner),
+            )
+            changed = cur.rowcount
+            await cur.close()
+            return changed > 0
 
     async def release_indexer_lease(self, owner: str) -> bool:
-        conn = await self._get_conn()
-        cur = await conn.execute("DELETE FROM leases WHERE name = ? AND owner = ?", (self._LEASE_NAME, owner))
-        await conn.commit()
-        changed = cur.rowcount
-        await cur.close()
-        return changed > 0
+        async with self._write_transaction() as conn:
+            cur = await conn.execute("DELETE FROM leases WHERE name = ? AND owner = ?", (self._LEASE_NAME, owner))
+            changed = cur.rowcount
+            await cur.close()
+            return changed > 0
 
     async def read_indexer_lease(self) -> str | None:
         conn = await self._get_conn()
@@ -411,21 +422,19 @@ class SqliteEventBus:
     _YIELD_NAME = "indexer-yield"
 
     async def request_indexer_yield(self, requester: str, ttl_ms: int) -> None:
-        conn = await self._get_conn()
-        await conn.execute(
-            "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?) "
-            "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at",
-            (self._YIELD_NAME, requester, time.time() + ttl_ms / 1000.0),
-        )
-        await conn.commit()
+        async with self._write_transaction() as conn:
+            await conn.execute(
+                "INSERT INTO leases(name, owner, expires_at) VALUES (?, ?, ?) "
+                "ON CONFLICT(name) DO UPDATE SET owner = excluded.owner, expires_at = excluded.expires_at",
+                (self._YIELD_NAME, requester, time.time() + ttl_ms / 1000.0),
+            )
 
     async def clear_indexer_yield(self, requester: str) -> bool:
-        conn = await self._get_conn()
-        cur = await conn.execute("DELETE FROM leases WHERE name = ? AND owner = ?", (self._YIELD_NAME, requester))
-        await conn.commit()
-        changed = cur.rowcount
-        await cur.close()
-        return changed > 0
+        async with self._write_transaction() as conn:
+            cur = await conn.execute("DELETE FROM leases WHERE name = ? AND owner = ?", (self._YIELD_NAME, requester))
+            changed = cur.rowcount
+            await cur.close()
+            return changed > 0
 
     async def read_indexer_yield(self) -> str | None:
         conn = await self._get_conn()
@@ -477,10 +486,9 @@ class SqliteEventBus:
 
     async def flush(self) -> None:
         """Clear all messages and deliveries for a full reindex. Consumer group registrations survive."""
-        conn = await self._get_conn()
-        await conn.execute("DELETE FROM deliveries")
-        await conn.execute("DELETE FROM messages")
-        await conn.commit()
+        async with self._write_transaction() as conn:
+            await conn.execute("DELETE FROM deliveries")
+            await conn.execute("DELETE FROM messages")
 
     async def delete_project_queue(self) -> int | None:
         """Leave the queue untouched and return ``None``: this file cannot be split by project.
