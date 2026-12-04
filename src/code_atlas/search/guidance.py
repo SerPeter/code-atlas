@@ -278,6 +278,112 @@ _WRITE_KEYWORDS = re.compile(
     re.IGNORECASE,
 )
 
+# Everything whose contents are not code. One alternation, so whichever opens first wins:
+# a quote inside a comment opens no string, and "//" inside a string opens no comment.
+# Adjacent backticked parts are one name to Memgraph.
+_NON_CODE_RE = re.compile(
+    r"""'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|(?P<ident>(?:`[^`]*`)+)|/\*.*?\*/|//[^\r\n]*""",
+    re.DOTALL,
+)
+_UNTERMINATED_RE = re.compile(r"""['"`]|/\*""")
+_BARE_CR_RE = re.compile(r"\r(?!\n)")
+# "5SET" is two tokens to Cypher but one word to \b.
+_NUMBER_THEN_WORD_RE = re.compile(r"(?<!\w)(0x[0-9a-f]+|\d+(?:e[+-]?\d+)?)(?=[a-z_])", re.IGNORECASE)
+
+_READ_CLAUSE_RE = re.compile(r"\s*(MATCH|OPTIONAL|UNWIND|WITH|RETURN|CALL|USING|SHOW|EXPLAIN|PROFILE)\b", re.IGNORECASE)
+_LOAD_RE = re.compile(r"\bLOAD\s+(CSV|JSONL|PARQUET)\b", re.IGNORECASE)
+# Every query-module procedure and function is called as a dotted name and "(".
+_MODULE_CALL_RE = re.compile(r"(\w+(?:\s*\.\s*\w+)+)\s*\(")
+# CALL `mg.load_all`() works too: one quoted name with the dot inside, blanked to "_".
+_QUOTED_CALL_RE = re.compile(r"\bCALL\s+_\s*\(", re.IGNORECASE)
+
+# An allowlist because query modules have side effects without any write keyword:
+# mg.create_module_file puts code on the server, and the functions xml_module.parse and
+# llm.complete read server files and call URLs from a plain RETURN.
+_READ_PROCEDURES = frozenset(
+    {
+        "betweenness_centrality.get",
+        "community_detection.get",
+        "leiden_community_detection.get",
+        "mg.functions",
+        "mg.procedures",
+        "pagerank.get",
+        "text_search.aggregate",
+        "text_search.regex_search",
+        "text_search.search",
+        "text_search.search_all",
+        "vector_search.search",
+        "vector_search.show_index_info",
+        "weakly_connected_components.get",
+    }
+)
+_READ_FUNCTIONS = frozenset(
+    {
+        "collections.avg",
+        "collections.contains",
+        "collections.contains_all",
+        "collections.flatten",
+        "collections.frequencies_as_map",
+        "collections.intersection",
+        "collections.max",
+        "collections.min",
+        "collections.pairs",
+        "collections.sort",
+        "collections.sum",
+        "collections.to_set",
+        "collections.union",
+        "label.exists",
+        "map.from_lists",
+        "map.from_pairs",
+        "node.degree_in",
+        "node.degree_out",
+        "path.elements",
+        "point.distance",
+        "point.withinbbox",
+        "text.distance",
+        "text.indexof",
+        "text.replace",
+        "vector_search.cosine_similarity",
+    }
+)
+
+
+def find_write_operation(query: str) -> str | None:  # noqa: PLR0911
+    """Why *query* is not a plain read, or ``None`` if it is one.
+
+    The only thing between an agent's Cypher and a read-write session, so anything it
+    does not recognise is refused. Memgraph does not enforce the driver's read access mode.
+    """
+    # To Memgraph a "//" line ending in a bare CR is not a comment, so its text is live code;
+    # some such queries crash 3.12.0 outright.
+    if _BARE_CR_RE.search(query):
+        return "A carriage return must be followed by a newline."
+    code = _NON_CODE_RE.sub(lambda m: " _ " if m["ident"] else " ", query)
+    if _UNTERMINATED_RE.search(code):
+        return "Unterminated string, quoted identifier or comment."
+    # Memgraph's whitespace and letters are not Python's: U+180E separates tokens there, not in \s.
+    if not code.isascii():
+        return "Non-ASCII characters are only allowed in strings, comments and `quoted` names."
+    code = _NUMBER_THEN_WORD_RE.sub(r"\1 ", code)
+
+    if _WRITE_KEYWORDS.search(code):
+        return "Write operations (CREATE/DELETE/SET/MERGE/REMOVE/DROP/DETACH) are not allowed via MCP."
+    if _LOAD_RE.search(code):
+        return "LOAD is not allowed via MCP: it reads files and URLs from the database server."
+    if not _READ_CLAUSE_RE.match(code):
+        return "Only read queries are allowed via MCP; start with MATCH, OPTIONAL MATCH, UNWIND, WITH, RETURN or CALL."
+    if _QUOTED_CALL_RE.search(code):
+        return "Procedure names must not be quoted."
+    for match in _MODULE_CALL_RE.finditer(code):
+        name = "".join(match[1].split())
+        if name.lower() not in _READ_PROCEDURES | _READ_FUNCTIONS:
+            return (
+                f"'{name}' is not on the list of read-only procedures and functions allowed via MCP. "
+                f"Procedures: {', '.join(sorted(_READ_PROCEDURES))}."
+            )
+    return None
+
+
 _RETURN_RE = re.compile(r"\bRETURN\b", re.IGNORECASE)
 _LIMIT_RE = re.compile(r"\bLIMIT\s+\d+", re.IGNORECASE)
 
@@ -349,7 +455,7 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
     """Validate a Cypher query statically without database access.
 
     Checks:
-    - Write keyword detection
+    - Anything cypher_query would refuse as not a plain read
     - Balanced parentheses, brackets, braces
     - RETURN clause present
     - Labels vs NodeLabel enum (with close-match suggestions)
@@ -358,14 +464,8 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
     """
     issues: list[ValidationIssue] = []
 
-    if _WRITE_KEYWORDS.search(query):
-        issues.append(
-            ValidationIssue(
-                "error",
-                "Query contains write operations (CREATE/DELETE/SET/MERGE/REMOVE/DROP/DETACH)"
-                " which are rejected by the MCP server.",
-            )
-        )
+    if reason := find_write_operation(query):
+        issues.append(ValidationIssue("error", reason))
 
     issues.extend(_check_balanced_brackets(query))
 
@@ -407,8 +507,11 @@ async def validate_cypher_explain(graph: GraphClient, query: str) -> ValidationI
     """Run EXPLAIN on a query to catch syntax errors the static check misses.
 
     Returns a ValidationIssue on failure, or None if the query is valid.
-    Gracefully returns None if the DB is unreachable.
+    Gracefully returns None if the DB is unreachable, and never sends a query
+    ``validate_cypher_static`` refuses: parsing alone can crash Memgraph.
     """
+    if find_write_operation(query):
+        return None
     try:
         await graph.execute(f"EXPLAIN {query}")
     except Exception as exc:
