@@ -784,6 +784,15 @@ class TestCypherQueryWriteKeywordGuard:
             "MATCH (n) LOAD CSV FROM '/etc/passwd' NO HEADER AS row RETURN row",
             "STORAGE MODE IN_MEMORY_ANALYTICAL // LIMIT 1",
             "TERMINATE TRANSACTIONS '1' // LIMIT 1",
+            # To Memgraph this "//" is a division and an empty comment, because of the bare CR.
+            "MATCH (n) WHERE 1 //**/ 1 = 1 SET n.x = 1 RETURN n \r LIMIT 5",
+            "RETURN 1 AS o //x\r",
+            "WITH 1 AS c LOAD\u180eCSV FROM '/etc/passwd' NO HEADER AS row RETURN row",
+            "RETURN xml_module.parse('', false, '/tmp/x.xml') AS r",
+            "RETURN llm . complete ('hi', {api_base: 'http://example.test'}) AS r",
+            "CALL mg.`create_module``_file`('a.py', 'x') YIELD path RETURN path",
+            "CALL `mg.create_module_file`('a.py', 'x') YIELD path RETURN path",
+            "MATCH (n) CALL/**/`create.set_property`(n, 'x', 1) YIELD node RETURN node",
         ],
     )
     async def test_neither_tool_accepts_a_disguised_write(self, settings, query):
@@ -793,8 +802,8 @@ class TestCypherQueryWriteKeywordGuard:
 
         result = await _invoke_tool(app, "cypher_query", query=query)
         assert result.get("code") == "WRITE_REJECTED"
-        graph.execute.assert_not_awaited()
         assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is False
+        graph.execute.assert_not_awaited()  # not even as EXPLAIN
 
     @pytest.mark.parametrize(
         "query",
@@ -807,6 +816,12 @@ class TestCypherQueryWriteKeywordGuard:
             "MATCH (a)-[:CALLS*1..3]->(b) RETURN b",
             "MATCH (n) CALL { WITH n RETURN n.name AS x } RETURN x",
             "CALL vector_search.show_index_info() YIELD * RETURN *",
+            "MATCH (a)-[call:CALLS]->(b) RETURN a.name, call",
+            "MATCH (n) RETURN count(n) AS call ORDER BY call DESC",
+            "MATCH (n) WHERE n.name IN ['größe'] // größe\r\nRETURN n",
+            "RETURN text.indexOf('abc', 'b') AS i",
+            "MATCH (n) CALL (n) { RETURN n.name AS x } RETURN x",
+            "USING INDEX :`Callable`(name) MATCH (n:Callable) WHERE n.name = 'a' RETURN n",
         ],
     )
     async def test_both_tools_accept_a_read(self, settings, query):
