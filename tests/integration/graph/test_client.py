@@ -246,6 +246,40 @@ async def test_migration_with_embeddings_disabled_proceeds_on_an_unembedded_grap
     assert await graph_client.get_schema_version() == SCHEMA_VERSION
 
 
+@pytest.mark.parametrize("path", ["rebuild", "create"])
+async def test_vector_indices_change_dimension_right_after_a_delete(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch, path: str
+):
+    """``--reset`` onto a model of another size deletes the project, then rebuilds the indices.
+
+    Memgraph keeps deleted nodes until its garbage collector runs, and CREATE VECTOR INDEX
+    still checks their vectors. Both paths must get past that on the first attempt: the
+    retry outlasts the collector only sometimes.
+    """
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.execute_write(
+        "UNWIND range(1, 50) AS i CREATE (:Callable:Entity {uid: 'test:c' + toString(i), project_name: 'test', "
+        "name: 'f', qualified_name: 'c', file_path: 'a.py', kind: 'function', content_hash: 'h', embedding: $v})",
+        {"v": [0.1] * old},
+    )
+    await graph_client.delete_project_data("test")
+
+    async def _no_retry() -> None:
+        pytest.fail("the first attempt was refused")
+
+    if path == "rebuild":
+        monkeypatch.setattr(graph_client, "_drop_all_vector_indices", _no_retry)
+        await graph_client.rebuild_vector_indices(old * 2)
+    else:
+        await graph_client._drop_all_vector_indices()
+        monkeypatch.setattr(graph_client, "_drop_all_vector_indices", _no_retry)
+        graph_client._dimension = old * 2
+        await graph_client._create_vector_indices()
+
+    assert {r["dimension"] for r in await graph_client.get_vector_index_info()} == {old * 2}
+
+
 async def test_migration_v3_opens_enumeration_without_touching_the_file_hashes(graph_client: GraphClient):
     """Migrating from v2 clears Project.git_hash — and deliberately leaves file_hash alone.
 

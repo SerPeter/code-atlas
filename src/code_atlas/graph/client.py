@@ -5446,10 +5446,9 @@ class GraphClient:
         """Drop and recreate vector indices at the specified dimension."""
         for stmt in generate_drop_vector_index_ddl():
             await self._exec_ddl(stmt)
-        if self._embeddings_enabled:
-            for stmt in generate_vector_index_ddl(dimension):
-                await self._exec_ddl(stmt)
         self._dimension = dimension
+        if self._embeddings_enabled:
+            await self._create_vector_indices()
 
     async def get_vector_index_info(self) -> list[dict[str, Any]]:
         """Query Memgraph for vector index metadata.
@@ -7925,10 +7924,7 @@ class GraphClient:
     async def _drop_all_vector_indices(self) -> None:
         """Drop every vector index, waiting until Memgraph confirms removal.
 
-        Memgraph's ``DROP VECTOR INDEX`` returns success before internal
-        state is fully cleaned up.  A subsequent ``CREATE VECTOR INDEX`` at
-        a different dimension will fail unless we verify that the catalogue
-        is actually empty.  Poll with short delays to handle this.
+        Polls the catalogue with short delays and drops again whatever is still listed.
         """
         for drop_stmt in generate_drop_vector_index_ddl():
             try:
@@ -7965,20 +7961,21 @@ class GraphClient:
             await asyncio.sleep(0.3)
 
     async def _create_vector_indices(self) -> None:
-        """Create all vector indices, retrying if Memgraph's async DROP hasn't settled.
+        """Create all vector indices, collecting deleted nodes first.
 
-        Memgraph's ``DROP VECTOR INDEX`` returns success before internal state
-        is fully cleaned.  A ``CREATE`` at a different dimension will fail
-        with a 'dimensions' error.  This method retries the entire batch of
-        CREATE statements with backoff until Memgraph accepts them.
+        Memgraph keeps deleted nodes until its garbage collector runs, and ``CREATE VECTOR
+        INDEX`` still checks their vectors: one left over at another size fails it with a
+        'dimensions' error. ``FREE MEMORY`` collects them now. It cannot collect what an
+        open transaction may still read, so the whole batch is also retried with backoff.
         """
         stmts = generate_vector_index_ddl(self._dimension)
         max_retries = 10
         for attempt in range(max_retries):
             failed = False
+            await self._execute_write_patient("FREE MEMORY")
             for stmt in stmts:
                 try:
-                    await self.execute_write(stmt)
+                    await self._execute_write_patient(stmt)
                 except Exception as exc:
                     msg = str(exc).lower()
                     if "already exists" in msg:
@@ -7989,9 +7986,10 @@ class GraphClient:
                     raise
             if not failed:
                 return
-            # Dimension mismatch — old internal state not yet cleared
+            # Dimension mismatch — an old vector is still there. The failed CREATE also left its
+            # index name registered, which breaks every later CREATE on that label until dropped.
             logger.debug(
-                "Vector index CREATE blocked by stale dimension (attempt {}/{}), waiting…",
+                "Vector index CREATE blocked by a vector of another dimension (attempt {}/{}), waiting…",
                 attempt + 1,
                 max_retries,
             )
