@@ -10,6 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
+from neo4j.exceptions import TransientError
 
 from code_atlas.graph.client import (
     _HASHED_ENTITY_LABELS,
@@ -246,38 +247,109 @@ async def test_migration_with_embeddings_disabled_proceeds_on_an_unembedded_grap
     assert await graph_client.get_schema_version() == SCHEMA_VERSION
 
 
-@pytest.mark.parametrize("path", ["rebuild", "create"])
+async def _embed_nodes(client: GraphClient, dimension: int, *, count: int = 3, uid: str = "test:c") -> None:
+    await client.execute_write(
+        "UNWIND range(1, $n) AS i CREATE (:Callable:Entity {uid: $uid + toString(i), project_name: 'test', "
+        "name: 'f', qualified_name: 'c', file_path: 'a.py', kind: 'function', content_hash: 'h', "
+        "embedding: $v, embed_hash: 'h', embed_model: 'm'})",
+        {"n": count, "uid": uid, "v": [0.1] * dimension},
+    )
+
+
+async def _vector_dimensions(client: GraphClient) -> set[int]:
+    return {r["dimension"] for r in await client.get_vector_index_info()}
+
+
 async def test_vector_indices_change_dimension_right_after_a_delete(
-    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch, path: str
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
 ):
-    """``--reset`` onto a model of another size deletes the project, then rebuilds the indices.
+    """Switching model just after a project was deleted, by `atlas project rm` for one.
 
     Memgraph keeps deleted nodes until its garbage collector runs, and CREATE VECTOR INDEX
-    still checks their vectors. Both paths must get past that on the first attempt: the
-    retry outlasts the collector only sometimes.
+    still checks their vectors. The first attempt must get past that: the retry outlasts the
+    collector only sometimes.
+    """
+    await graph_client.ensure_schema()
+    size = graph_client._dimension * 2
+    await _embed_nodes(graph_client, graph_client._dimension)
+    await graph_client.delete_project_data("test")
+
+    async def _no_retry(_delay: float) -> None:
+        pytest.fail("the first attempt was refused")
+
+    with monkeypatch.context() as patched:
+        patched.setattr("code_atlas.graph.client.asyncio.sleep", _no_retry)
+        await graph_client.rebuild_vector_indices(size)
+
+    assert await _vector_dimensions(graph_client) == {size}
+
+
+async def test_a_rebuild_leaves_old_vectors_to_be_embedded_again(graph_client: GraphClient):
+    """Another project's daemon can write an old-size vector between the clear and the rebuild.
+
+    CREATE VECTOR INDEX destroys a vector it refuses and leaves an empty list behind, which
+    counts as embedded, so the node would be missing from semantic search for good.
     """
     await graph_client.ensure_schema()
     old = graph_client._dimension
-    await graph_client.execute_write(
-        "UNWIND range(1, 50) AS i CREATE (:Callable:Entity {uid: 'test:c' + toString(i), project_name: 'test', "
-        "name: 'f', qualified_name: 'c', file_path: 'a.py', kind: 'function', content_hash: 'h', embedding: $v})",
-        {"v": [0.1] * old},
-    )
-    await graph_client.delete_project_data("test")
+    await _embed_nodes(graph_client, old)
 
-    async def _no_retry() -> None:
-        pytest.fail("the first attempt was refused")
+    await graph_client.rebuild_vector_indices(old * 2)
 
-    if path == "rebuild":
-        monkeypatch.setattr(graph_client, "_drop_all_vector_indices", _no_retry)
-        await graph_client.rebuild_vector_indices(old * 2)
-    else:
-        await graph_client._drop_all_vector_indices()
-        monkeypatch.setattr(graph_client, "_drop_all_vector_indices", _no_retry)
-        graph_client._dimension = old * 2
-        await graph_client._create_vector_indices()
+    assert await _vector_dimensions(graph_client) == {old * 2}
+    assert len(await graph_client.find_unembedded_entities("test")) == 3
 
-    assert {r["dimension"] for r in await graph_client.get_vector_index_info()} == {old * 2}
+
+async def test_a_vector_written_during_the_rebuild_is_embedded_again(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    """The same write, landing after the old vectors were discarded and before the CREATE."""
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    discard, late = graph_client._discard_unindexable_vectors, [True]
+
+    async def _discard_then_write(write, *, any_size: bool) -> None:
+        await discard(write, any_size=any_size)
+        if late:
+            late.pop()
+            await _embed_nodes(graph_client, old)
+
+    monkeypatch.setattr(graph_client, "_discard_unindexable_vectors", _discard_then_write)
+    await graph_client.rebuild_vector_indices(old * 2)
+
+    assert await _vector_dimensions(graph_client) == {old * 2}
+    assert len(await graph_client.find_unembedded_entities("test")) == 3
+
+
+async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: GraphClient):
+    """Missing indices are recreated at startup, where the configured size may be the wrong one."""
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
+    await graph_client.set_embedding_config("m", right)
+    await _embed_nodes(graph_client, right)
+    await graph_client._drop_all_vector_indices()
+
+    graph_client._dimension = right * 2
+    with pytest.raises(RuntimeError, match="no vector was changed"):
+        await graph_client.ensure_schema()
+    rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
+    assert rows == [{"s": right}]
+
+    graph_client._dimension = right
+    await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {right}
+
+
+async def test_a_busy_graph_does_not_hold_up_startup(graph_client: GraphClient):
+    """MCP servers await ensure_schema before answering. Waiting minutes here reads as a dead server."""
+    await graph_client.ensure_schema()
+    await graph_client.execute_write("DROP VECTOR INDEX vec_callable;")
+    async with graph_client._driver.session() as session:
+        tx = await session.begin_transaction()
+        await (await tx.run("MATCH (n) RETURN n LIMIT 1")).consume()
+        with pytest.raises(TransientError):
+            await asyncio.wait_for(graph_client.ensure_schema(), timeout=60)
+        await tx.rollback()
 
 
 async def test_migration_v3_opens_enumeration_without_touching_the_file_hashes(graph_client: GraphClient):
