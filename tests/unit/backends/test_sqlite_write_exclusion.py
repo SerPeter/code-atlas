@@ -20,6 +20,7 @@ import asyncio
 import contextlib
 import inspect
 import sqlite3
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -27,6 +28,7 @@ import pytest
 from code_atlas.backends import sqlite_graph
 from code_atlas.backends.instrumentation import TimedConnection
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
+from code_atlas.graph.client import SCHEMA_VERSION
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
 from code_atlas.parsing.detectors import PropertyEnrichment
 from code_atlas.schema import NodeLabel, RelType, Visibility
@@ -146,32 +148,47 @@ async def test_a_commit_does_not_save_another_writers_half_finished_work(client:
     assert _committed(client, "SELECT uid FROM nodes WHERE uid = 'proj:mod.fn_1'")
 
 
+async def _fail(*_args: Any, **_kwargs: Any) -> None:
+    raise sqlite3.OperationalError("disk I/O error")
+
+
 async def test_a_failed_write_leaves_nothing_for_the_next_commit(
     client: SqliteGraphClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Kept, the leftovers defeat the retry.
+    """Kept, the leftovers defeat the retry of a file that was already indexed.
 
-    The entities carry their content hashes, so a retried batch finds them unchanged and
-    returns early: their relationships are never written, and nothing reports it.
+    The batch deletes the file's edges and then fails before writing them back. If the new
+    content hashes are saved all the same, the retry finds nothing modified. It reports no
+    entity to embed, and with the relationships unchanged too it skips writing the edges.
     """
-    entities = [_entity(0), _entity(1)]
     rels = [ParsedRelationship(from_qualified_name=UID, rel_type=RelType.DEFINES, to_name="proj:mod.fn_1")]
+    await client.upsert_batch_entities("proj", {"mod.py": ([_entity(0), _entity(1)], rels)})
+    edges = "SELECT from_uid, to_uid FROM edges WHERE rel_type = 'DEFINES'"
+    assert _committed(client, edges) == [(UID, "proj:mod.fn_1")]
 
-    async def _fail(*_args: Any, **_kwargs: Any) -> None:
-        raise sqlite3.OperationalError("disk I/O error")
-
+    edited = {"mod.py": ([_entity(0), replace(_entity(1), content_hash="edited")], rels)}
     with monkeypatch.context() as patched:
-        patched.setattr(client, "_recreate_file_relationships", _fail)
+        patched.setattr(client, "_create_relationships", _fail)
         with pytest.raises(sqlite3.OperationalError):
-            await client.upsert_file_entities("proj", "mod.py", entities, rels)
+            await client.upsert_batch_entities("proj", edited, rels_unchanged={"mod.py"})
     await _enrich(client)
 
-    assert not _committed(client, "SELECT uid FROM nodes WHERE uid = 'proj:mod.fn_1'")
+    retried = await client.upsert_batch_entities("proj", edited, rels_unchanged={"mod.py"})
 
-    await client.upsert_file_entities("proj", "mod.py", entities, rels)
-    assert _committed(client, "SELECT from_uid, to_uid FROM edges WHERE rel_type = 'DEFINES'") == [
-        (UID, "proj:mod.fn_1")
-    ]
+    assert retried["mod.py"].modified
+    assert _committed(client, edges) == [(UID, "proj:mod.fn_1")]
+
+
+async def test_the_schema_version_survives_a_failed_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with SqliteGraphClient(tmp_path / "fresh.sqlite3", dimension=DIM) as fresh:
+        await fresh.ensure_schema()
+        monkeypatch.setattr(fresh, "_create_relationships", _fail)
+        with pytest.raises(sqlite3.OperationalError):
+            await fresh.upsert_batch_entities("proj", {"mod.py": ([_entity(0)], [])})
+
+        assert await fresh.get_schema_version() == SCHEMA_VERSION
 
 
 async def test_a_writer_cancelled_mid_statement_does_not_block_the_next(client: SqliteGraphClient) -> None:
