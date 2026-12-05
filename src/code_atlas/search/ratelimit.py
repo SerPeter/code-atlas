@@ -466,24 +466,30 @@ class SqliteRateLimiter:
         self._retry_at_ms = 0.0
         self._conn: aiosqlite.Connection | None = None
         self._lock = asyncio.Lock()
+        # Several first acquires at once would each open a connection and race on the schema,
+        # and the loser's "database is locked" sends its call through unpaced.
+        self._connect_lock = asyncio.Lock()
 
     async def _get_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            conn = await aiosqlite.connect(self._path)
-            try:
-                # WAL so a reader never blocks the writer, and a busy timeout so a contended
-                # BEGIN IMMEDIATE waits rather than raising -- under contention is exactly
-                # when the limiter matters most.
-                await conn.execute("PRAGMA journal_mode=WAL")
-                await conn.execute("PRAGMA busy_timeout=5000")
-                await conn.executescript(_SCHEMA_SQL)
-                await conn.commit()
-            except BaseException:
-                # Its thread would outlive us, and the process could never exit.
-                await conn.close()
-                raise
-            self._conn = conn
+            async with self._connect_lock:
+                if self._conn is None:
+                    self._path.parent.mkdir(parents=True, exist_ok=True)
+                    conn = await aiosqlite.connect(self._path)
+                    try:
+                        # WAL so a reader never blocks the writer, and a busy timeout so a contended
+                        # BEGIN IMMEDIATE waits rather than raising -- under contention is exactly
+                        # when the limiter matters most.
+                        await conn.execute("PRAGMA journal_mode=WAL")
+                        await conn.execute("PRAGMA busy_timeout=5000")
+                        await conn.executescript(_SCHEMA_SQL)
+                        await conn.commit()
+                    except BaseException:
+                        # Its thread would outlive us, and the process could never exit.
+                        await conn.close()
+                        raise
+                    self._conn = conn
+        assert self._conn is not None
         return self._conn
 
     async def _read_bucket(self, conn: aiosqlite.Connection, key: str) -> tuple[float | None, int]:
