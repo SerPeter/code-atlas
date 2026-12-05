@@ -165,6 +165,12 @@ index finishes, queries are answered from the main checkout's project. A worktre
 gitignored), so it runs on this process's `[backend]` and `[embeddings]` unless it has one of its own. Installed hooks
 predating this need `atlas hooks install` again.
 
+**Which project a server serves.** The directory the hooks recorded, when there is one; otherwise the directory
+`atlas mcp` was started in. A client on MCP protocol 2025-11-25 or older is also asked for its roots, and a first root
+that is a project is followed. Protocol 2026-07-28 removed that request, so a client on it without the hooks has to
+start the server in the project (its `cwd` setting). Over `streamable-http` one server process is shared by every client
+and always serves the project it was started in.
+
 Grep output is never replaced: grep is exhaustive over literal text and the graph is not, so a substitution would turn
 an index gap into a confident wrong answer. Strict blocks fire once per kind per agent — re-issuing the call is allowed
 — and stop entirely once that agent has used any code-atlas tool. Every path fails open: a hook error never blocks a

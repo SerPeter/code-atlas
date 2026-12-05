@@ -701,7 +701,7 @@ def mcp(
         indexing=auto_index,
     )
     try:
-        server = create_mcp_server(settings, strict=strict, host=host, port=port, auto_index=auto_index)
+        server = create_mcp_server(settings, strict=strict, auto_index=auto_index, shared=transport != "stdio")
         logger.info(
             "Starting MCP server (transport={}, host={}, port={}, indexing={})",
             transport,
@@ -709,7 +709,11 @@ def mcp(
             port,
             "on" if auto_index else "off",
         )
-        server.run(transport=transport)  # ty: ignore[invalid-argument-type]  # typer gives str, FastMCP expects Literal
+        if transport == "stdio":
+            server.run(transport="stdio")
+        else:
+            # typer gives str, MCPServer expects Literal
+            server.run(transport=transport, host=host, port=port)  # ty: ignore[no-matching-overload]
     finally:
         shutdown_telemetry()
 
