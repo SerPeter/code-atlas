@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar
 
 from loguru import logger
 from neo4j import AsyncGraphDatabase
-from neo4j.exceptions import TransientError
+from neo4j.exceptions import ClientError, TransientError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from code_atlas.schema import (
@@ -5446,10 +5446,9 @@ class GraphClient:
         """Drop and recreate vector indices at the specified dimension."""
         for stmt in generate_drop_vector_index_ddl():
             await self._exec_ddl(stmt)
-        if self._embeddings_enabled:
-            for stmt in generate_vector_index_ddl(dimension):
-                await self._exec_ddl(stmt)
         self._dimension = dimension
+        if self._embeddings_enabled:
+            await self._create_vector_indices(rebuilding=True)
 
     async def get_vector_index_info(self) -> list[dict[str, Any]]:
         """Query Memgraph for vector index metadata.
@@ -7408,7 +7407,8 @@ class GraphClient:
             sorted(missing_text) or "none",
         )
         if missing_vector:
-            await self._create_vector_indices()
+            # Every MCP server and daemon start awaits this, so a busy graph must not hold it up.
+            await self._create_vector_indices(patient=False)
         if missing_text:
             for stmt in generate_text_index_ddl():
                 await self._exec_ddl(stmt)
@@ -7925,10 +7925,7 @@ class GraphClient:
     async def _drop_all_vector_indices(self) -> None:
         """Drop every vector index, waiting until Memgraph confirms removal.
 
-        Memgraph's ``DROP VECTOR INDEX`` returns success before internal
-        state is fully cleaned up.  A subsequent ``CREATE VECTOR INDEX`` at
-        a different dimension will fail unless we verify that the catalogue
-        is actually empty.  Poll with short delays to handle this.
+        Polls the catalogue with short delays and drops again whatever is still listed.
         """
         for drop_stmt in generate_drop_vector_index_ddl():
             try:
@@ -7964,39 +7961,80 @@ class GraphClient:
 
             await asyncio.sleep(0.3)
 
-    async def _create_vector_indices(self) -> None:
-        """Create all vector indices, retrying if Memgraph's async DROP hasn't settled.
+    async def _discard_unindexable_vectors(self, write: Callable[..., Awaitable[None]], *, any_size: bool) -> None:
+        """Strip vectors the indices cannot hold, so the missing-embedding sweep re-queues them.
 
-        Memgraph's ``DROP VECTOR INDEX`` returns success before internal state
-        is fully cleaned.  A ``CREATE`` at a different dimension will fail
-        with a 'dimensions' error.  This method retries the entire batch of
-        CREATE statements with backoff until Memgraph accepts them.
+        A vector of another size fails ``CREATE VECTOR INDEX``, and the failure destroys it:
+        touching it raises until a later CREATE succeeds, which leaves ``[]``. That is not NULL,
+        so nothing would ever embed the node again. Without *any_size* only those empty ones
+        go, and finding a real vector of another size raises.
         """
-        stmts = generate_vector_index_ddl(self._dimension)
-        max_retries = 10
-        for attempt in range(max_retries):
-            failed = False
-            for stmt in stmts:
-                try:
-                    await self.execute_write(stmt)
-                except Exception as exc:
-                    msg = str(exc).lower()
-                    if "already exists" in msg:
-                        continue
-                    if "dimensions" in msg:
-                        failed = True
-                        break
-                    raise
-            if not failed:
-                return
-            # Dimension mismatch — old internal state not yet cleared
-            logger.debug(
-                "Vector index CREATE blocked by stale dimension (attempt {}/{}), waiting…",
-                attempt + 1,
-                max_retries,
+        for label in sorted(lbl.value for lbl in _EMBEDDABLE_LABELS):
+            match = f"MATCH (n:{label}) WHERE n.embedding IS NOT NULL AND size(n.embedding) <> $dim "
+            params = {"dim": self._dimension}
+            if not any_size:
+                rows = await self.execute(f"{match} AND size(n.embedding) <> 0 RETURN count(n) AS c", params)
+                if rows[0]["c"]:
+                    msg = (
+                        f"{rows[0]['c']:,} {label} node(s) hold a vector that is not {self._dimension}-dimensional. "
+                        "Vector indices were not created, and no vector was changed. Set [embeddings] dimension to "
+                        "the size this graph was embedded at, or run 'atlas index --reset-embeddings' to switch."
+                    )
+                    raise RuntimeError(msg)
+            # A chunk is nothing but its vector; its parent was embedded with it and is stripped too.
+            strip = (
+                "DETACH DELETE n"
+                if label == NodeLabel.EMBED_CHUNK
+                else "REMOVE n.embedding, n.embed_hash, n.embed_model"
             )
-            await self._drop_all_vector_indices()
-            await asyncio.sleep(0.5 * (attempt + 1))
-        # Final attempt — let exceptions propagate
-        for stmt in stmts:
-            await self._exec_ddl(stmt)
+            try:
+                await write(match + strip, params)
+            except ClientError as exc:
+                # Already destroyed by a failed CREATE: only the next one makes it readable.
+                if not any_size or "vector index" not in str(exc).lower():
+                    raise
+
+    async def _create_vector_indices(self, *, rebuilding: bool = False, patient: bool = True) -> None:
+        """Create all vector indices at ``self._dimension``.
+
+        Memgraph keeps deleted nodes until its garbage collector runs, and ``CREATE VECTOR
+        INDEX`` still checks their vectors: one left over at another size fails it with a
+        'dimensions' error. ``FREE MEMORY`` collects them now. It cannot collect what an
+        open transaction may still read, so the whole batch is also retried with backoff.
+
+        Vectors of another size on live nodes are discarded when the caller is *rebuilding* at
+        a new size, or when this is the size the graph records as its own. Otherwise this
+        process is the one misconfigured, and it raises without touching them.
+
+        Not *patient*, a busy graph fails this within seconds rather than minutes.
+        """
+        write = self._execute_write_patient if patient else self.execute_write
+        stored = await self.get_embedding_config()
+        any_size = rebuilding or (stored is not None and stored[1] == self._dimension)
+
+        max_attempts = 11
+        for attempt in range(1, max_attempts + 1):
+            await self._discard_unindexable_vectors(write, any_size=any_size)
+            await write("FREE MEMORY")
+            try:
+                for stmt in generate_vector_index_ddl(self._dimension):
+                    try:
+                        await write(stmt)
+                    except Exception as exc:
+                        if "already exists" not in str(exc).lower():
+                            raise
+                break
+            except Exception as exc:
+                if "dimensions" not in str(exc).lower() or attempt == max_attempts:
+                    raise
+            logger.debug(
+                "Vector index CREATE blocked by a vector of another dimension (attempt {}/{}), waiting…",
+                attempt,
+                max_attempts,
+            )
+            for stmt in generate_drop_vector_index_ddl():
+                await self._exec_ddl(stmt)
+            await asyncio.sleep(0.5 * attempt)
+        if attempt > 1:
+            # A vector written between the discard and a failed CREATE is an empty list by now.
+            await self._discard_unindexable_vectors(write, any_size=any_size)
