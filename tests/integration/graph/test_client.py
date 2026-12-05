@@ -10,7 +10,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
-from neo4j.exceptions import TransientError
+from neo4j.exceptions import ClientError, TransientError
 
 from code_atlas.graph.client import (
     _HASHED_ENTITY_LABELS,
@@ -29,6 +29,7 @@ from code_atlas.schema import (
     RelType,
     Visibility,
     generate_clear_file_hashes_ddl,
+    generate_vector_index_ddl,
 )
 from code_atlas.server.analysis import _analyze_communities
 from code_atlas.settings import derive_project_name
@@ -300,25 +301,76 @@ async def test_a_rebuild_leaves_old_vectors_to_be_embedded_again(graph_client: G
     assert len(await graph_client.find_unembedded_entities("test")) == 3
 
 
-async def test_a_vector_written_during_the_rebuild_is_embedded_again(
-    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("count", [3, 50])
+async def test_vectors_written_during_the_rebuild_are_embedded_again(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch, count: int
 ):
-    """The same write, landing after the old vectors were discarded and before the CREATE."""
+    """The same write, landing after the old vectors were discarded and before the CREATE.
+
+    Each refused CREATE destroys one vector, and that node then fails any statement touching
+    it. Discarding only one per attempt ran out of attempts on an ordinary embedding batch.
+    """
     await graph_client.ensure_schema()
     old = graph_client._dimension
     discard, late = graph_client._discard_unindexable_vectors, [True]
 
-    async def _discard_then_write(write, *, any_size: bool) -> None:
-        await discard(write, any_size=any_size)
-        if late:
+    async def _discard_then_write(write, label: str) -> None:
+        await discard(write, label)
+        if late and label == NodeLabel.CALLABLE:
             late.pop()
-            await _embed_nodes(graph_client, old)
+            await _embed_nodes(graph_client, old, count=count)
 
     monkeypatch.setattr(graph_client, "_discard_unindexable_vectors", _discard_then_write)
     await graph_client.rebuild_vector_indices(old * 2)
 
     assert await _vector_dimensions(graph_client) == {old * 2}
-    assert len(await graph_client.find_unembedded_entities("test")) == 3
+    assert len(await graph_client.find_unembedded_entities("test")) == count
+
+
+async def test_a_switch_finishes_while_another_daemon_keeps_embedding(graph_client: GraphClient, settings):
+    """CREATE waits for exclusive access, and a writer that never pauses fills that wait with old-size
+    vectors. Retrying cannot win that, so the writer has to be refused."""
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await _embed_nodes(graph_client, old, count=200)
+    batch = [(f"test:c{i}", [0.1] * old, "h") for i in range(1, 33)]
+
+    async def _keep_embedding() -> None:
+        async with type(graph_client)(settings) as daemon:
+            while True:
+                await daemon.write_embeddings_and_hashes(batch, labels=["Callable"] * len(batch), model="m")
+                await asyncio.sleep(0.01)
+
+    daemon = asyncio.create_task(_keep_embedding())
+    await asyncio.sleep(0.2)
+    await graph_client.rebuild_vector_indices(old * 2)
+    with pytest.raises(RuntimeError, match=f"{old * 2}-dimension"):
+        await asyncio.wait_for(daemon, timeout=10)
+
+    assert await _vector_dimensions(graph_client) == {old * 2}
+    assert len(await graph_client.find_unembedded_entities("test")) == 200
+
+
+async def test_a_rebuild_that_was_cut_short_is_repaired_at_the_recorded_size(graph_client: GraphClient):
+    """A process that died after a refused CREATE leaves a node no statement can read."""
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
+    await graph_client.set_embedding_config("m", right)
+    await graph_client._drop_all_vector_indices()
+    await _embed_nodes(graph_client, right)
+    create = next(s for s in generate_vector_index_ddl(right * 2) if ":Callable(" in s)
+    with pytest.raises(ClientError, match="dimensions"):
+        await graph_client.execute_write(create)
+
+    graph_client._dimension = right * 2
+    with pytest.raises(RuntimeError, match="interrupted"):
+        await graph_client.ensure_schema()
+
+    graph_client._dimension = right
+    await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {right}
+    assert len(await graph_client.find_unembedded_entities("test")) == 1, "only the destroyed one"
 
 
 async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: GraphClient):
