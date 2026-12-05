@@ -471,13 +471,18 @@ class SqliteRateLimiter:
         if self._conn is None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             conn = await aiosqlite.connect(self._path)
-            # WAL so a reader never blocks the writer, and a busy timeout so a contended
-            # BEGIN IMMEDIATE waits rather than raising -- under contention is exactly
-            # when the limiter matters most.
-            await conn.execute("PRAGMA journal_mode=WAL")
-            await conn.execute("PRAGMA busy_timeout=5000")
-            await conn.executescript(_SCHEMA_SQL)
-            await conn.commit()
+            try:
+                # WAL so a reader never blocks the writer, and a busy timeout so a contended
+                # BEGIN IMMEDIATE waits rather than raising -- under contention is exactly
+                # when the limiter matters most.
+                await conn.execute("PRAGMA journal_mode=WAL")
+                await conn.execute("PRAGMA busy_timeout=5000")
+                await conn.executescript(_SCHEMA_SQL)
+                await conn.commit()
+            except BaseException:
+                # Its thread would outlive us, and the process could never exit.
+                await conn.close()
+                raise
             self._conn = conn
         return self._conn
 
