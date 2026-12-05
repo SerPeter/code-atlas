@@ -2593,15 +2593,16 @@ class TestFollowSessionCwd:
         from code_atlas.server.mcp import _follow_session_cwd
 
         tree = harness.worktree
+        _git(tree, "switch", "-q", "-c", "topic")  # not the directory's name, which a detached HEAD falls back to
         harness.move(tree)
         await _follow_session_cwd(harness.app)
-        for branch, text in (("lane", "ours"), ("upstream", "theirs")):
-            if branch != "lane":
-                _git(tree, "switch", "-q", "-c", branch, "lane~1")
+        for branch, text in (("topic", "ours"), ("upstream", "theirs")):
+            if branch != "topic":
+                _git(tree, "switch", "-q", "-c", branch, "topic~1")
             (tree / "f.txt").write_text(text)
             _git(tree, "add", "f.txt")
             _git(tree, "commit", "-q", "-m", text)
-        _git(tree, "switch", "-q", "lane")
+        _git(tree, "switch", "-q", "topic")
 
         with pytest.raises(subprocess.CalledProcessError):
             _git(tree, "rebase", "-q", "upstream")
@@ -2610,7 +2611,7 @@ class TestFollowSessionCwd:
         _git(tree, "rebase", "--abort")
         await _follow_session_cwd(harness.app)
 
-        assert [b.project for b in harness.opened] == ["lane@lane"]
+        assert [b.project for b in harness.opened] == ["lane@topic"]
 
     @pytest.mark.parametrize("shared", [True, False])
     async def test_a_branch_switch_is_followed_without_a_session(self, harness, monkeypatch, shared):
