@@ -1275,13 +1275,27 @@ class TestMcpNoIndexFlag:
             captured.update(kwargs)
 
             class _Server:
-                def run(self, transport: str) -> None:
-                    pass
+                def run(self, transport: str, **options: object) -> None:
+                    captured["run"] = {"transport": transport, **options}
 
             return _Server()
 
         monkeypatch.setattr("code_atlas.server.mcp.create_mcp_server", fake_create)
         return captured
+
+    def test_http_gets_its_address_and_a_shared_server(self, monkeypatch):
+        captured = self._capture(monkeypatch)
+        result = runner.invoke(app, ["mcp", "--transport", "streamable-http", "--host", "127.0.0.1", "--port", "8123"])
+        assert result.exit_code == 0, result.output
+        assert captured["run"] == {"transport": "streamable-http", "host": "127.0.0.1", "port": 8123}
+        assert captured["shared"] is True
+
+    def test_stdio_takes_no_address_and_is_not_shared(self, monkeypatch):
+        captured = self._capture(monkeypatch)
+        result = runner.invoke(app, ["mcp", "--transport", "stdio"])
+        assert result.exit_code == 0, result.output
+        assert captured["run"] == {"transport": "stdio"}
+        assert captured["shared"] is False
 
     def test_no_index_disables_auto_index(self, monkeypatch):
         captured = self._capture(monkeypatch)
