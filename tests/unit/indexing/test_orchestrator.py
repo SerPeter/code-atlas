@@ -1669,6 +1669,16 @@ class TestGcWorktreeProjectsByCheckout:
 
         assert removed == ["wt@old", "wt@old/core"], "the old branch and its sub-project go together"
 
+    async def test_keeps_a_worktree_mid_rebase_that_has_not_named_its_branch_yet(self, tmp_path: Path):
+        """`git rebase --apply` detaches HEAD and writes no head-name while it applies patches."""
+        main, wt = _fake_worktree(tmp_path, "repo", "wt", "feat")
+        git_dir = main / ".git" / "worktrees" / "wt"
+        (git_dir / "HEAD").write_text("0123456789abcdef0123456789abcdef01234567\n", encoding="utf-8")
+        (git_dir / "rebase-apply").mkdir()
+        graph = FakeGCGraph([_project("wt@feat", wt, main_root=str(main))])
+
+        assert await gc_worktree_projects(graph, idle_days=14) == []  # ty: ignore[invalid-argument-type]
+
     async def test_removes_a_checkout_idle_past_idle_days(self, tmp_path: Path):
         main, old = _fake_worktree(tmp_path, "repo", "old", "old")
         _, busy = _fake_worktree(tmp_path, "repo", "busy", "busy")
