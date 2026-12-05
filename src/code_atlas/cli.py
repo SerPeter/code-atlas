@@ -1882,11 +1882,12 @@ async def _bench_announce_memgraph(settings: Any, *, backend: str, project_name:
     )
 
 
-async def _bench_refuse_other_dimension(graph: Any, *, backend: str, dimension: int) -> None:
-    """Stop before a shared Memgraph's vector indices are rebuilt at the benchmark's size.
+async def _bench_refuse_shared_data(graph: Any, *, backend: str, dimension: int, project_name: str) -> None:
+    """Stop before a run that would damage what a shared Memgraph already holds.
 
-    Every project in the database shares them, and ``ensure_schema`` rebuilds them at the
-    running process's size whenever it migrates.
+    Every project in the database shares the vector indices, and ``ensure_schema`` rebuilds
+    them at the running process's size whenever it migrates. The run also deletes its own
+    project when it ends, so that must not be one it did not create.
     """
     if backend != "memgraph":
         return
@@ -1900,16 +1901,24 @@ async def _bench_refuse_other_dimension(graph: Any, *, backend: str, dimension: 
             stored[1],
         )
         raise typer.Exit(code=1)
+    if any(row["nodes"] for row in await graph.count_project_data(project_name)):
+        logger.error(
+            "This Memgraph already has a project '{}', and the benchmark deletes its own when it ends. Pass another "
+            "--label, or if an interrupted benchmark left it behind, run 'atlas project rm {}'.",
+            project_name,
+            project_name,
+        )
+        raise typer.Exit(code=1)
 
 
-async def _bench_release_memgraph(settings: Any, *, backend: str, project_name: str) -> None:
-    """Put a shared Memgraph back the way it was found.
+async def _bench_release_memgraph(settings: Any, *, backend: str, project_name: str, owned: bool) -> None:
+    """Put a shared Memgraph back the way it was found. *owned* is False for a run refused before it wrote.
 
     The SQLite branch throws its whole database away; this one has to clean up after
     itself. Failures are swallowed: a benchmark that already produced its report must not
     exit non-zero because cleanup could not reach the graph.
     """
-    if backend != "memgraph":
+    if backend != "memgraph" or not owned:
         return
     from code_atlas.backends import connected
 
@@ -2001,6 +2010,7 @@ async def _run_bench(
         project_name = f"bench-{corpus}"
         await _bench_announce_memgraph(settings, backend=backend, project_name=project_name)
 
+        owned = False
         try:
             # Named, or the bus is the real project's: its consumers would take that project's
             # events, and a live daemon would take the benchmark's.
@@ -2008,7 +2018,10 @@ async def _run_bench(
                 settings, with_bus=True, project_name=project_name, on_unreachable=_unreachable_backend
             ) as backends:
                 bus = backends.bus
-                await _bench_refuse_other_dimension(backends.graph, backend=backend, dimension=dimension)
+                await _bench_refuse_shared_data(
+                    backends.graph, backend=backend, dimension=dimension, project_name=project_name
+                )
+                owned = True
                 # `index_project` does not create the schema — only `_run_index` did, so
                 # a bench run had no text or vector indices and every FTS/vec write was
                 # skipped as "no such index". That understates write cost and leaves both
@@ -2062,7 +2075,7 @@ async def _run_bench(
             _emit_bench(report, profile, target, tuple(require) if require else ("DocSection",))
         finally:
             shutil.rmtree(scratch, ignore_errors=True)
-            await _bench_release_memgraph(settings, backend=backend, project_name=project_name)
+            await _bench_release_memgraph(settings, backend=backend, project_name=project_name, owned=owned)
 
 
 async def _run_dream() -> None:

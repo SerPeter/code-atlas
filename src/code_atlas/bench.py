@@ -571,6 +571,7 @@ def stub_provider(dimension: int) -> Iterator[StubStats]:
     def _stub_init(self: EmbedClient, *args: Any, **kwargs: Any) -> None:
         real_init(self, *args, **kwargs)
         self.configured_model = f"bench-stub:{self.configured_model}"
+        self._budget.model = self.configured_model  # or a live daemon waits for calls nobody made
 
     EmbedClient.__init__ = _stub_init
     EmbedClient._embed_call = _stub  # ty: ignore[invalid-assignment]  # noqa: SLF001 - substituting the network boundary is the point

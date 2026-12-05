@@ -32,6 +32,7 @@ def _bench(project: Path, settings: AtlasSettings) -> subprocess.CompletedProces
         "ATLAS_BACKEND__QUEUE__VALKEY__PORT": str(settings.redis.port),
         "ATLAS_BACKEND__QUEUE__VALKEY__STREAM_PREFIX": settings.redis.stream_prefix,
         "PYTHONIOENCODING": "utf-8",
+        "LITELLM_MODE": "PRODUCTION",  # or litellm loads the developer's .env into the run
     }
     command = "from code_atlas.cli import app; app()"
     return subprocess.run(
@@ -83,6 +84,20 @@ async def test_the_real_projects_queue_is_left_alone(graph_client: GraphClient, 
         async with use_backends(settings, graph=graph_client, project_name="bench-corpus") as bench:
             assert bench.bus is not None
             assert await bench.bus.delete_project_queue() == 0, "the benchmark left its streams behind"
+
+
+async def test_a_project_the_benchmark_did_not_create_is_not_deleted(graph_client: GraphClient, settings, project):
+    """The run deletes `bench-<label>` when it ends, and a real project can have that name."""
+    await graph_client.ensure_schema()
+    await graph_client.execute_write("CREATE (:Module:Entity {uid: 'bench-corpus:a', project_name: 'bench-corpus'})")
+
+    result = await asyncio.to_thread(_bench, project, settings)
+
+    assert result.returncode == 1
+    assert "already has a project 'bench-corpus'" in " ".join((result.stdout + result.stderr).split())
+    assert await graph_client.execute("MATCH (n {project_name: 'bench-corpus'}) RETURN n.uid AS uid") == [
+        {"uid": "bench-corpus:a"}
+    ]
 
 
 async def test_a_graph_of_another_dimension_is_refused(graph_client: GraphClient, settings, project):
