@@ -5241,9 +5241,12 @@ class SqliteGraphClient:
         )
         return results
 
-    async def get_label_counts(self) -> dict[str, int]:
+    async def get_label_counts(self, project_name: str | None = None) -> dict[str, int]:
         conn = await self._get_conn()
-        cur = await conn.execute("SELECT labels, COUNT(*) FROM nodes GROUP BY labels ORDER BY COUNT(*) DESC")
+        where, params = ("WHERE project_name = ? ", (project_name,)) if project_name is not None else ("", ())
+        cur = await conn.execute(
+            f"SELECT labels, COUNT(*) FROM nodes {where}GROUP BY labels ORDER BY COUNT(*) DESC", params
+        )
         rows = await cur.fetchall()
         await cur.close()
         return {r[0]: r[1] for r in rows}

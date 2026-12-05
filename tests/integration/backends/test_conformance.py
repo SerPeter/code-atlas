@@ -637,6 +637,13 @@ class TestSharedSurfaceAgrees:
         for label in ("Callable", "TypeDef"):
             assert a.get(label, 0) == b.get(label, 0), f"{label} count differs"
 
+    async def test_get_label_counts_for_one_project(self, both):
+        mg, lite = both
+        a, b = await mg.get_label_counts(PROJECT), await lite.get_label_counts(PROJECT)
+        assert a == b
+        assert a.get("Callable", 0) > 0
+        assert await mg.get_label_counts("no-such-project") == {} == await lite.get_label_counts("no-such-project")
+
     async def test_get_node_exact_matches(self, both):
         mg, lite = both
         assert _uids(await mg.get_node_exact_matches("caller", "", 10)) == _uids(

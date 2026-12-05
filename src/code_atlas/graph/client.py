@@ -6713,10 +6713,12 @@ class GraphClient:
             {"name": name, "suffix": f".{name}", "prefix": f"{name}."},
         )
 
-    async def get_label_counts(self) -> dict[str, int]:
-        """Per-label node counts across the whole graph — ``index_status``."""
+    async def get_label_counts(self, project_name: str | None = None) -> dict[str, int]:
+        """Per-label node counts across the whole graph — ``index_status`` — or in *project_name*."""
+        where = "WHERE n.project_name = $project " if project_name is not None else ""
         records = await self.execute(
-            f"MATCH (n) RETURN {primary_label_expr('n')} AS label, count(n) AS count ORDER BY count DESC"
+            f"MATCH (n) {where}RETURN {primary_label_expr('n')} AS label, count(n) AS count ORDER BY count DESC",
+            {"project": project_name},
         )
         return {r["label"]: r["count"] for r in records}
 

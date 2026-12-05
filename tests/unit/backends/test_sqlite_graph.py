@@ -976,6 +976,21 @@ class TestGetLabelCounts:
         assert counts["Callable"] == 2
         assert counts["TypeDef"] == 1
 
+    async def test_a_benchmark_profile_counts_only_its_own_project(self, client: SqliteGraphClient) -> None:
+        """On a shared graph another project's labels satisfied the check that the corpus produced them."""
+        from code_atlas.bench import profile_corpus
+
+        await client.ensure_schema()
+        await client.upsert_file_entities("bench", "mod.py", [_entity("f", "mod.f", project="bench")], [])
+        await client.upsert_file_entities(
+            "other", "mod.py", [_entity("C", "mod.C", project="other", label=NodeLabel.TYPE_DEF)], []
+        )
+
+        profile = await profile_corpus(client, "bench")
+
+        assert profile.labels["Callable"] == 1
+        assert profile.missing(require=("TypeDef",)) == ("TypeDef",)
+
 
 class TestGetProjectDependencyEdges:
     async def test_project_to_project_edges(self, client: SqliteGraphClient) -> None:
