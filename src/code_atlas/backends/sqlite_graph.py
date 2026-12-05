@@ -138,6 +138,14 @@ _POST_BATCH_REL_VALUES: frozenset[str] = frozenset(r.value for r in _POST_BATCH_
 # cannot disagree about which nodes carry a file_hash.
 _FILE_HASH_LABELS_SQL = ", ".join(f"'{lbl.value}'" for lbl in FILE_HASH_LABELS)
 
+# The only failures a side-table (vec0/FTS5) write may skip: a table ``ensure_schema`` has
+# not created yet, and vectors left over from another dimension, which the rebuild meets
+# before ``--reset-embeddings`` has had the chance to clear them.
+#
+# Matched on the message because the error code cannot tell them apart: vec0 reports a full
+# disk as a generic error, with the same code as a missing table.
+_SKIPPABLE_SIDE_TABLE_ERRORS = ("no such table", "Dimension mismatch", "Binary quantization requires")
+
 _NODE_COLUMNS = "uid, labels, project_name, qualified_name, file_path, name, kind, content_hash, props_json"
 
 # A citation DOCUMENTS edge leaves the CITED document's node but is created by
@@ -1039,7 +1047,9 @@ class SqliteGraphClient:
             table = f"text_{spec.label.value.lower()}"
             try:
                 await conn.execute(f"DELETE FROM {table}")
-            except aiosqlite.OperationalError:
+            except aiosqlite.OperationalError as exc:
+                if not str(exc).startswith(_SKIPPABLE_SIDE_TABLE_ERRORS):
+                    raise
                 continue  # no such table yet — nothing to re-key
             cur = await conn.execute(
                 "SELECT rowid, uid, name, qualified_name, props_json FROM nodes WHERE labels = ?",
@@ -1153,16 +1163,23 @@ class SqliteGraphClient:
         try:
             await conn.executemany(stmt, rows)
         except aiosqlite.OperationalError as exc:
+            if not str(exc).startswith(_SKIPPABLE_SIDE_TABLE_ERRORS):
+                raise
             logger.debug("Side-table statement skipped ({}): {}", exc, stmt[:80])
 
     async def _safe_exec(self, conn: SqlConnection, stmt: str, params: Any = ()) -> None:
         """Execute a side-table (vec0/FTS5) statement, tolerating a missing virtual
         table (``ensure_schema`` not yet run) the way Memgraph tolerates writing
         node properties before its vector/text indices exist.
+
+        Anything else is raised. On a full disk SQLite may have rolled back the whole
+        transaction, so carrying on would commit the rest of a batch without its start.
         """
         try:
             await conn.execute(stmt, params)
         except aiosqlite.OperationalError as exc:
+            if not str(exc).startswith(_SKIPPABLE_SIDE_TABLE_ERRORS):
+                raise
             logger.debug("Side-table statement skipped ({}): {}", exc, stmt[:80])
 
     async def _nodes_by_uid(self, conn: SqlConnection, uids: list[str]) -> dict[str, dict[str, Any]]:
