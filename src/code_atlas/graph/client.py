@@ -1935,6 +1935,8 @@ _CANONICAL_SCHEMA_VERSION = (
     "ORDER BY coalesce(sv.version, -1) DESC, (CASE WHEN sv.embedding_model IS NULL THEN 0 ELSE 1 END) DESC LIMIT 1"
 )
 
+_SHOW_VECTOR_INDEX_INFO = "CALL vector_search.show_index_info() YIELD * RETURN *"
+
 
 def _touches_destroyed_vector(exc: ClientError) -> bool:
     """Whether a statement failed on a vector that a refused CREATE VECTOR INDEX destroyed."""
@@ -5497,7 +5499,7 @@ class GraphClient:
         ``property``, ``dimension``, ``size``, etc.
         """
         try:
-            return await self.execute("CALL vector_search.show_index_info() YIELD * RETURN *")
+            return await self.execute(_SHOW_VECTOR_INDEX_INFO)
         except Exception as exc:
             logger.debug("Could not fetch vector index info: {}", exc)
             return []
@@ -8118,7 +8120,14 @@ class GraphClient:
                 refused = False
             if not refused:
                 # A duplicate CREATE changes nothing, also when the index there has another size.
-                sizes = {r["index_name"]: r["dimension"] for r in await self.get_vector_index_info()}
+                try:
+                    info = await self.execute(_SHOW_VECTOR_INDEX_INFO)
+                except Exception as exc:
+                    # Unread is not wrong: dropping the index here would throw away a good one.
+                    # The next ensure_schema reads the sizes again.
+                    logger.warning("Created {} but could not read its size back: {}", spec.name, exc)
+                    break
+                sizes = {r["index_name"]: r["dimension"] for r in info}
                 dimension = await self._recorded_dimension()
                 if sizes.get(spec.name) == dimension:
                     break
