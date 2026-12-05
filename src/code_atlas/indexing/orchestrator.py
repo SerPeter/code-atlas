@@ -1189,13 +1189,11 @@ class EmbeddingDimensionMismatchError(RuntimeError):
 async def assert_embedding_dimension_matches(graph: GraphBackend, settings: AtlasSettings) -> None:
     """Refuse to apply the schema while the graph's vector dimension is not the configured one.
 
-    ``ensure_schema`` drops every vector index and recreates it at the *configured*
-    dimension, unconditionally; the pipeline's own comparison lives in
-    :func:`_check_model_lock`, ~1400 lines of call stack later. So a 768-configured run
-    against the 1536 production graph rebuilt every index at the wrong width, orphaning
-    59,864 vectors, and *then* raised an accurate error that arrived too late to matter.
-    Nothing recovers from that automatically: ``_reconcile_search_indices`` compares label
-    sets, so an index that is present but the wrong width never reads as missing.
+    ``ensure_schema`` once recreated every vector index at the *configured* dimension. So a
+    768-configured run against the 1536 production graph rebuilt every index at the wrong
+    width, orphaning 59,864 vectors, and *then* raised an accurate error from
+    :func:`_check_model_lock` that arrived too late to matter. It keeps the recorded size now,
+    but this process would still embed, and search, at another one than the graph holds.
 
     The comparison belongs to the caller — ensure_schema is reached with four different
     intents and its job is to apply the schema, not to second-guess it — but all four

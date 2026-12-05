@@ -6,6 +6,7 @@ Requires a running Memgraph instance (docker compose up -d memgraph).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -314,8 +315,8 @@ async def test_vectors_written_during_the_rebuild_are_embedded_again(
     old = graph_client._dimension
     discard, late = graph_client._discard_unindexable_vectors, [True]
 
-    async def _discard_then_write(write, label: str) -> None:
-        await discard(write, label)
+    async def _discard_then_write(write, label: str, dimension: int) -> None:
+        await discard(write, label, dimension)
         if late and label == NodeLabel.CALLABLE:
             late.pop()
             await _embed_nodes(graph_client, old, count=count)
@@ -363,21 +364,37 @@ async def test_a_rebuild_that_was_cut_short_is_repaired_at_the_recorded_size(gra
     with pytest.raises(ClientError, match="dimensions"):
         await graph_client.execute_write(create)
 
-    graph_client._dimension = right * 2
-    with pytest.raises(RuntimeError, match="interrupted"):
-        await graph_client.ensure_schema()
-
-    graph_client._dimension = right
     await graph_client.ensure_schema()
     assert await _vector_dimensions(graph_client) == {right}
     assert len(await graph_client.find_unembedded_entities("test")) == 1, "only the destroyed one"
 
 
-async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: GraphClient):
-    """Missing indices are recreated at startup, where the configured size may be the wrong one."""
+@pytest.mark.parametrize("migrating", [False, True])
+async def test_indices_come_back_at_the_recorded_size_not_the_configured_one(
+    graph_client: GraphClient, migrating: bool
+):
+    """A process with no size configured assumes a default, and used to rebuild the indices at it."""
     await graph_client.ensure_schema()
     right = graph_client._dimension
     await graph_client.set_embedding_config("m", right)
+    await _embed_nodes(graph_client, right)
+    await graph_client._drop_all_vector_indices()
+    if migrating:
+        await graph_client.execute_write(
+            f"MATCH (sv:{NodeLabel.SCHEMA_VERSION}) SET sv.version = $v", {"v": SCHEMA_VERSION - 1}
+        )
+
+    graph_client._dimension = right * 2
+    await graph_client.ensure_schema()
+
+    assert await _vector_dimensions(graph_client) == {right}
+    rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
+    assert rows == [{"s": right}]
+
+
+async def test_a_graph_that_records_no_size_keeps_vectors_of_another_one(graph_client: GraphClient):
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
     await _embed_nodes(graph_client, right)
     await graph_client._drop_all_vector_indices()
 
@@ -387,9 +404,58 @@ async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: 
     rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
     assert rows == [{"s": right}]
 
-    graph_client._dimension = right
+
+async def test_an_index_of_another_size_is_rebuilt_at_startup(graph_client: GraphClient):
+    """It refuses every vector the graph should hold, and looked present to the check for missing ones."""
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
+    await graph_client.set_embedding_config("m", right)
+    await graph_client.execute_write("DROP VECTOR INDEX vec_callable;")
+    await graph_client.execute_write(next(s for s in generate_vector_index_ddl(right * 2) if ":Callable(" in s))
+    assert await _vector_dimensions(graph_client) == {right, right * 2}
+
     await graph_client.ensure_schema()
     assert await _vector_dimensions(graph_client) == {right}
+
+
+async def test_a_process_of_the_old_size_starting_during_a_switch_does_not_undo_it(graph_client: GraphClient, settings):
+    """It found the indices missing and put them back at the old size. The switch took those for its
+    own and reported success, and every new vector was refused from then on."""
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await _embed_nodes(graph_client, old, count=500)
+
+    async def _keep_starting() -> None:
+        while True:
+            async with type(graph_client)(settings) as other:
+                with contextlib.suppress(ClientError, TransientError):
+                    await other.ensure_schema()
+
+    starting = asyncio.create_task(_keep_starting())
+    await asyncio.sleep(0.2)
+    await graph_client.rebuild_vector_indices(old * 2)
+    starting.cancel()
+    await asyncio.wait({starting})
+
+    await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {old * 2}
+
+
+async def test_a_process_that_stalled_through_a_switch_does_not_strip_the_new_vectors(
+    graph_client: GraphClient, settings
+):
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await graph_client.rebuild_vector_indices(old * 2)
+    await _embed_nodes(graph_client, old * 2)
+
+    async with type(graph_client)(settings) as stalled:
+        await stalled._discard_unindexable_vectors(stalled.execute_write, "Callable", old)
+
+    rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
+    assert rows == [{"s": old * 2}]
 
 
 async def test_a_busy_graph_does_not_hold_up_startup(graph_client: GraphClient):

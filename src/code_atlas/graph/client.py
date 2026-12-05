@@ -1929,6 +1929,13 @@ _active_tx_var: contextvars.ContextVar[Any] = contextvars.ContextVar("_active_tx
 _T = TypeVar("_T")
 
 
+# Duplicate SchemaVersion nodes (pre-fix damage): the canonical one is the highest version,
+# config-bearing preferred.
+_CANONICAL_SCHEMA_VERSION = (
+    "ORDER BY coalesce(sv.version, -1) DESC, (CASE WHEN sv.embedding_model IS NULL THEN 0 ELSE 1 END) DESC LIMIT 1"
+)
+
+
 def _touches_destroyed_vector(exc: ClientError) -> bool:
     """Whether a statement failed on a vector that a refused CREATE VECTOR INDEX destroyed."""
     return "vector index" in str(exc).lower()
@@ -4848,9 +4855,7 @@ class GraphClient:
         """
         records = await self.execute(
             f"MATCH (sv:{NodeLabel.SCHEMA_VERSION}) "
-            "RETURN sv.embedding_model AS model, sv.embedding_dimension AS dim "
-            "ORDER BY coalesce(sv.version, -1) DESC, "
-            "(CASE WHEN sv.embedding_model IS NULL THEN 0 ELSE 1 END) DESC LIMIT 1"
+            f"RETURN sv.embedding_model AS model, sv.embedding_dimension AS dim {_CANONICAL_SCHEMA_VERSION}"
         )
         if not records or records[0]["model"] is None:
             return None
@@ -5473,15 +5478,15 @@ class GraphClient:
 
     async def rebuild_vector_indices(self, dimension: int) -> None:
         """Drop and recreate vector indices at the specified dimension."""
-        for stmt in generate_drop_vector_index_ddl():
-            await self._exec_ddl(stmt)
         self._dimension = dimension
-        # Recorded before the indices exist, so other processes stop writing vectors of the old
-        # size (`_refuse_unfitting_vectors`): without an index nothing else refuses them, and
-        # each one blocks the CREATE. It also lets any later start finish an interrupted rebuild.
+        # Recorded first. Every process creates indices at the recorded size, so one that starts
+        # meanwhile helps instead of putting the old ones back, and a later start can finish an
+        # interrupted rebuild. Writers of the old size stop too (`_refuse_unfitting_vectors`).
         stored = await self.get_embedding_config()
         if stored is not None:
             await self.set_embedding_config(stored[0], dimension)
+        for stmt in generate_drop_vector_index_ddl():
+            await self._exec_ddl(stmt)
         if self._embeddings_enabled:
             await self._create_vector_indices(rebuilding=True)
 
@@ -7401,7 +7406,8 @@ class GraphClient:
         ones, with the vector channel contributing nothing. Observed in the field:
         a graph with 5481 embedded Callables and zero vector indices.
 
-        Only missing indices are created; this is not a drop-and-rebuild.
+        A vector index of another size than the graph records counts as missing: it refuses
+        every vector the graph should hold. The others are left alone.
         """
         try:
             rows = await self.execute("SHOW INDEX INFO")
@@ -7427,6 +7433,14 @@ class GraphClient:
         }
 
         expected_vector = {lbl.value for lbl in _EMBEDDABLE_LABELS} if self._embeddings_enabled else set()
+        if expected_vector:
+            recorded = await self._recorded_dimension()
+            sizes = {r["index_name"]: r["dimension"] for r in await self.get_vector_index_info()}
+            present_vector -= {
+                spec.label.value
+                for spec in build_vector_index_specs(recorded)
+                if sizes.get(spec.name, recorded) != recorded
+            }
         expected_text = {f"text_{lbl.value.lower()}" for lbl in _TEXT_SEARCHABLE_LABELS}
 
         missing_vector = expected_vector - present_vector
@@ -7435,8 +7449,8 @@ class GraphClient:
             return
 
         logger.warning(
-            "Schema v{} is current but search indices are missing (vector: {}, text: {}) — recreating. "
-            "Semantic search returns nothing without them.",
+            "Schema v{} is current but search indices are missing or of the wrong size (vector: {}, text: {}) — "
+            "recreating. Semantic search returns nothing without them.",
             SCHEMA_VERSION,
             sorted(missing_vector) or "none",
             sorted(missing_text) or "none",
@@ -7996,24 +8010,19 @@ class GraphClient:
 
             await asyncio.sleep(0.3)
 
+    async def _recorded_dimension(self) -> int:
+        """The vector size this graph holds. The configured one only until it records its own."""
+        stored = await self.get_embedding_config()
+        return self._dimension if stored is None else stored[1]
+
     async def _refuse_vectors_of_another_size(self) -> None:
         """Raise if any node holds a vector the configured indices could not."""
         for label in sorted(lbl.value for lbl in _EMBEDDABLE_LABELS):
-            try:
-                rows = await self.execute(
-                    f"MATCH (n:{label}) WHERE n.embedding IS NOT NULL AND NOT size(n.embedding) IN [0, $dim] "
-                    "RETURN count(n) AS c",
-                    {"dim": self._dimension},
-                )
-            except ClientError as exc:
-                if not _touches_destroyed_vector(exc):
-                    raise
-                msg = (
-                    f"An earlier switch to another vector size was interrupted and left {label} nodes unreadable. "
-                    "Run any atlas command once with [embeddings] dimension set to the size this graph was "
-                    "embedded at: that repairs them. Then switch again."
-                )
-                raise RuntimeError(msg) from exc
+            rows = await self.execute(
+                f"MATCH (n:{label}) WHERE n.embedding IS NOT NULL AND NOT size(n.embedding) IN [0, $dim] "
+                "RETURN count(n) AS c",
+                {"dim": self._dimension},
+            )
             if rows[0]["c"]:
                 msg = (
                     f"{rows[0]['c']:,} {label} node(s) hold a vector that is not {self._dimension}-dimensional. "
@@ -8022,20 +8031,30 @@ class GraphClient:
                 )
                 raise RuntimeError(msg)
 
-    async def _discard_unindexable_vectors(self, write: Callable[..., Awaitable[None]], label: str) -> None:
-        """Strip vectors *label*'s index cannot hold, so the missing-embedding sweep re-queues them.
+    async def _discard_unindexable_vectors(
+        self, write: Callable[..., Awaitable[None]], label: str, dimension: int
+    ) -> None:
+        """Strip vectors an index of *dimension* cannot hold, so the missing-embedding sweep re-queues them.
 
         A refused ``CREATE VECTOR INDEX`` destroys one vector. Touching that node raises until a
         later CREATE succeeds, and rolls back the statement for every other node in it. So the
         strip narrows down on such nodes and leaves only them, which no longer block a CREATE.
+
+        Each statement checks the recorded size itself: a process that stalled while another one
+        switched the graph would otherwise strip the new vectors.
         """
         # A chunk is nothing but its vector; its parent was embedded with it and is stripped too.
         strip = (
             "DETACH DELETE n" if label == NodeLabel.EMBED_CHUNK else "REMOVE n.embedding, n.embed_hash, n.embed_model"
         )
+        still_ours = (
+            f"OPTIONAL MATCH (sv:{NodeLabel.SCHEMA_VERSION}) WITH sv {_CANONICAL_SCHEMA_VERSION} "
+            "WITH CASE WHEN sv.embedding_model IS NULL THEN $dim ELSE sv.embedding_dimension END AS recorded "
+            "WHERE recorded = $dim "
+        )
         unindexable = f"n.embedding IS NOT NULL AND size(n.embedding) <> $dim {strip}"
         try:
-            await write(f"MATCH (n:{label}) WHERE {unindexable}", {"dim": self._dimension})
+            await write(f"{still_ours} MATCH (n:{label}) WHERE {unindexable}", {"dim": dimension})
         except ClientError as exc:
             if not _touches_destroyed_vector(exc):
                 raise
@@ -8046,8 +8065,8 @@ class GraphClient:
             ids = pending.pop()
             try:
                 await write(
-                    f"UNWIND $ids AS i MATCH (n:{label}) WHERE id(n) = i AND {unindexable}",
-                    {"ids": ids, "dim": self._dimension},
+                    f"{still_ours} UNWIND $ids AS i MATCH (n:{label}) WHERE id(n) = i AND {unindexable}",
+                    {"ids": ids, "dim": dimension},
                 )
             except ClientError as exc:
                 if not _touches_destroyed_vector(exc):
@@ -8057,16 +8076,16 @@ class GraphClient:
                     pending += [ids[:half], ids[half:]]
 
     async def _create_vector_indices(self, *, rebuilding: bool = False, patient: bool = True) -> None:
-        """Create all vector indices at ``self._dimension``.
+        """Create all vector indices at the size the graph records, whatever this process is configured for.
 
         Memgraph keeps deleted nodes until its garbage collector runs, and ``CREATE VECTOR
         INDEX`` still checks their vectors: one left over at another size fails it with a
         'dimensions' error. ``FREE MEMORY`` collects them now. It cannot collect what an
         open transaction may still read, so each label is also retried with backoff.
 
-        Vectors of another size on live nodes are discarded when the caller is *rebuilding* at
-        a new size, or when this is the size the graph records as its own. Otherwise this
-        process may be the one misconfigured, and it raises without touching them.
+        Vectors of another size on live nodes are discarded. A graph that records no size yet
+        gets the configured one, which may be wrong: unless *rebuilding*, vectors of another
+        size then raise and stay as they are.
 
         One label at a time: a batch of old-size vectors that another process had in flight can
         land between the discard and the CREATE, and the shorter that gap, the less gets in.
@@ -8074,32 +8093,37 @@ class GraphClient:
         Not *patient*, a busy graph fails this within seconds rather than minutes.
         """
         write = self._execute_write_patient if patient else self.execute_write
-        stored = await self.get_embedding_config()
-        if not rebuilding and (stored is None or stored[1] != self._dimension):
+        if not rebuilding and await self.get_embedding_config() is None:
             await self._refuse_vectors_of_another_size()
-
-        specs = build_vector_index_specs(self._dimension)
-        for spec, create in zip(specs, generate_vector_index_ddl(self._dimension), strict=True):
-            await self._create_vector_index(write, spec, create)
+        for position, spec in enumerate(build_vector_index_specs(self._dimension)):
+            await self._create_vector_index(write, position, spec)
 
     async def _create_vector_index(
-        self, write: Callable[..., Awaitable[None]], spec: VectorIndexSpec, create: str
+        self, write: Callable[..., Awaitable[None]], position: int, spec: VectorIndexSpec
     ) -> None:
         max_attempts = 11
         for attempt in range(1, max_attempts + 1):
-            await self._discard_unindexable_vectors(write, spec.label.value)
+            # Read again each time: another process may be switching the graph right now.
+            dimension = await self._recorded_dimension()
+            await self._discard_unindexable_vectors(write, spec.label.value, dimension)
             await write("FREE MEMORY")
             try:
-                await write(create)
-                break
+                await write(generate_vector_index_ddl(dimension)[position])
             except Exception as exc:
                 msg = str(exc).lower()
-                if "already exists" in msg:
-                    break
-                if "dimensions" not in msg or attempt == max_attempts:
+                if "already exists" not in msg and ("dimensions" not in msg or attempt == max_attempts):
                     raise
+                refused = "already exists" not in msg
+            else:
+                refused = False
+            if not refused:
+                # A duplicate CREATE changes nothing, also when the index there has another size.
+                sizes = {r["index_name"]: r["dimension"] for r in await self.get_vector_index_info()}
+                dimension = await self._recorded_dimension()
+                if sizes.get(spec.name) == dimension:
+                    break
             logger.debug(
-                "{} blocked by a vector of another dimension (attempt {}/{}), waiting…",
+                "{} blocked by a vector or an index of another dimension (attempt {}/{}), waiting…",
                 spec.name,
                 attempt,
                 max_attempts,
@@ -8108,6 +8132,9 @@ class GraphClient:
             with contextlib.suppress(ClientError):
                 await write(f"DROP VECTOR INDEX {spec.name};")
             await asyncio.sleep(0.5 * attempt)
+        else:
+            msg = f"Could not create {spec.name} at {dimension} dimensions: other processes keep changing it."
+            raise RuntimeError(msg)
         # A vector destroyed by a refused CREATE, of this process or an earlier one, is an empty
         # list by now. That is not NULL, so nothing would ever embed the node again.
-        await self._discard_unindexable_vectors(write, spec.label.value)
+        await self._discard_unindexable_vectors(write, spec.label.value, dimension)
