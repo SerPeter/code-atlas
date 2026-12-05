@@ -368,6 +368,18 @@ class TestStubProvider:
             assert EmbedClient(embeddings, limiter=unpaced()).configured_model != "a-real-model"
         assert EmbedClient(embeddings, limiter=unpaced()).configured_model == "a-real-model"
 
+    def test_stubbed_calls_do_not_spend_the_real_models_rate_budget(self):
+        """The buckets are shared by every process on the same Valkey, keyed by model."""
+        from code_atlas.bench import stub_provider
+        from code_atlas.search.embeddings import EmbedClient
+        from code_atlas.search.ratelimit import unpaced
+        from code_atlas.settings import EmbeddingSettings
+
+        embeddings = EmbeddingSettings(model="a-real-model")
+        real = EmbedClient(embeddings, limiter=unpaced())._budget.model
+        with stub_provider(8):
+            assert EmbedClient(embeddings, limiter=unpaced())._budget.model != real
+
 
 class TestCorpusProfile:
     def test_a_missing_required_shape_is_named(self):
