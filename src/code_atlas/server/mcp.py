@@ -530,6 +530,9 @@ def _serialize_value(value: Any) -> Any:  # noqa: PLR0911
         # neo4j Relationship object
         rel_dict = dict(value.items())
         rel_dict["_type"] = value.type
+        # Without its endpoints a path cannot say which way an edge runs: A<-B and A->B read the same.
+        rel_dict["_start"] = _endpoint(value.start_node)
+        rel_dict["_end"] = _endpoint(value.end_node)
         return {k: _serialize_value(v) for k, v in rel_dict.items()}
     if isinstance(value, dict):
         return {k: _serialize_value(v) for k, v in value.items()}
@@ -541,6 +544,13 @@ def _serialize_value(value: Any) -> Any:  # noqa: PLR0911
     if hasattr(value, "iso_format"):  # neo4j.time.*
         return value.iso_format()
     return value
+
+
+def _endpoint(node: Any) -> str | None:
+    """A relationship endpoint's uid, or its element id when the driver gave only that (a bare ``RETURN r``)."""
+    if node is None:
+        return None
+    return node.get("uid") or node.element_id
 
 
 def _serialize_node(record: dict[str, Any]) -> dict[str, Any]:
@@ -1427,7 +1437,9 @@ def _install_tool_tracing(mcp: MCPServer) -> None:
                     try:
                         # Made JSON-safe here rather than by the SDK, which masks a value it
                         # cannot convert as a bare "Error executing tool X", outside this span.
-                        result = to_jsonable_python(await fn(*args, **kwargs))
+                        # NaN and infinity become null: the SDK would write them as bare NaN,
+                        # which is not JSON and fails a strict client's parse of the whole result.
+                        result = to_jsonable_python(await fn(*args, **kwargs), inf_nan_mode="null")
                     except Exception as exc:
                         status = "exception"
                         mark_span_error(span, exc)

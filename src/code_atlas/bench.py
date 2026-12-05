@@ -650,7 +650,8 @@ async def profile_corpus(graph: Any, project_name: str) -> CorpusProfile:
     """
     from code_atlas.parsing.ast import get_language_for_file  # noqa: PLC0415
 
-    labels = await graph.get_label_counts()
+    # This project's only: on a shared graph, another project's documents would satisfy the check for ours.
+    labels = await graph.get_label_counts(project_name)
     paths = await graph.get_project_file_paths(project_name)
     entities = await graph.count_entities(project_name)
 

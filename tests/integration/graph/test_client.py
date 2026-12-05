@@ -30,6 +30,7 @@ from code_atlas.schema import (
     NodeLabel,
     RelType,
     Visibility,
+    build_vector_index_specs,
     generate_clear_file_hashes_ddl,
     generate_vector_index_ddl,
 )
@@ -285,6 +286,36 @@ async def test_vector_indices_change_dimension_right_after_a_delete(
         await graph_client.rebuild_vector_indices(size)
 
     assert await _vector_dimensions(graph_client) == {size}
+
+
+async def test_an_unreadable_index_catalogue_does_not_drop_a_new_index(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    """Not knowing an index's size is no reason to drop it and build it again."""
+    await graph_client.ensure_schema()
+    await graph_client._drop_all_vector_indices()
+    execute, writes = graph_client.execute, []
+
+    async def _catalogue_down(query: str, *args, **kwargs):
+        if "show_index_info" in query:
+            raise TransientError("catalogue unavailable")
+        return await execute(query, *args, **kwargs)
+
+    async def _no_retry(_delay: float) -> None:
+        pytest.fail("a created index was dropped and retried")
+
+    async def _recording_write(query: str, *args, **kwargs) -> None:
+        writes.append(query)
+        await graph_client.execute_write(query, *args, **kwargs)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(graph_client, "execute", _catalogue_down)
+        patched.setattr("code_atlas.graph.client.asyncio.sleep", _no_retry)
+        for position, spec in enumerate(build_vector_index_specs(graph_client._dimension)):
+            await graph_client._create_vector_index(_recording_write, position, spec)
+
+    assert not [w for w in writes if w.startswith("DROP")]
+    assert await _vector_dimensions(graph_client) == {graph_client._dimension}
 
 
 async def test_a_rebuild_leaves_old_vectors_to_be_embedded_again(graph_client: GraphClient):

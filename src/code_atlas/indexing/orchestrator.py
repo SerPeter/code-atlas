@@ -3446,6 +3446,16 @@ def worktree_project_counts(records: list[dict[str, Any]]) -> dict[str, int]:
     return dict(counts)
 
 
+def _mid_rebase(root: Path) -> bool:
+    """Whether a rebase is under way in the checkout at *root*: its branch has not changed.
+
+    ``git rebase --apply`` writes no ``head-name`` while it applies patches, so for that
+    long :func:`get_worktree_branch` names the worktree after its directory instead.
+    """
+    git_dir = resolve_git_dir(root)
+    return git_dir is not None and any((git_dir / d).is_dir() for d in ("rebase-apply", "rebase-merge"))
+
+
 async def _checkout_removal_reason(checkout: _WorktreeCheckout, idle_days: float, now: float) -> str:
     """Why *checkout*'s projects can go, or ``""`` to keep them.
 
@@ -3479,7 +3489,11 @@ async def _checkout_removal_reason(checkout: _WorktreeCheckout, idle_days: float
             )
         elif root.resolve() not in worktrees:
             return f"its checkout {checkout.root_path} was removed"
-    elif get_worktree_branch(root) is not None and (current := derive_project_name(root)) != checkout.name:
+    elif (
+        get_worktree_branch(root) is not None
+        and not _mid_rebase(root)
+        and (current := derive_project_name(root)) != checkout.name
+    ):
         return f"its checkout {checkout.root_path} is now '{current}'"
     if checkout.last_used is not None and now - checkout.last_used > idle_days * 86_400:
         return f"nothing has used it for {(now - checkout.last_used) / 86_400:.0f} days"

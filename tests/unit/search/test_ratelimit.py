@@ -155,3 +155,29 @@ async def test_gate_scale_is_monotonic(scale: float):
     gate = ConcurrencyGate(16)
     await gate.set_scale(scale)
     assert 1 <= gate.limit <= 16
+
+
+async def test_concurrent_first_acquires_open_one_sqlite_connection(tmp_path, monkeypatch: pytest.MonkeyPatch):
+    """Each would open its own connection and race on the schema; the loser ran unpaced."""
+    import aiosqlite
+
+    from code_atlas.search.ratelimit import SqliteRateLimiter
+
+    opened: list[aiosqlite.Connection] = []
+    real_connect = aiosqlite.connect
+
+    async def _counting_connect(*args, **kwargs):
+        conn = await real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(aiosqlite, "connect", _counting_connect)
+    limiter = SqliteRateLimiter(tmp_path / "rl.sqlite3")
+    try:
+        conns = await asyncio.gather(*(limiter._get_conn() for _ in range(8)))
+        assert len(opened) == 1
+        assert all(c is conns[0] for c in conns)
+    finally:
+        await limiter.close()
+        for conn in opened[1:]:
+            await conn.close()
