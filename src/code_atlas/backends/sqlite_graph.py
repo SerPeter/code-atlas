@@ -737,13 +737,18 @@ class SqliteGraphClient:
                 if self._conn is None:
                     self._db_path.parent.mkdir(parents=True, exist_ok=True)
                     conn = await aiosqlite.connect(self._db_path)
-                    await conn.enable_load_extension(True)
-                    await conn.load_extension(sqlite_vec.loadable_path())
-                    await conn.enable_load_extension(False)
-                    await conn.execute("PRAGMA journal_mode=WAL")
-                    await conn.execute("PRAGMA synchronous=NORMAL")
-                    await conn.executescript(_BASE_SCHEMA_SQL)
-                    await conn.commit()
+                    try:
+                        await conn.enable_load_extension(True)
+                        await conn.load_extension(sqlite_vec.loadable_path())
+                        await conn.enable_load_extension(False)
+                        await conn.execute("PRAGMA journal_mode=WAL")
+                        await conn.execute("PRAGMA synchronous=NORMAL")
+                        await conn.executescript(_BASE_SCHEMA_SQL)
+                        await conn.commit()
+                    except BaseException:
+                        # Its thread would outlive us, and the process could never exit.
+                        await conn.close()
+                        raise
                     self._conn = conn
         assert self._conn is not None
         if not self._owns_conn:
