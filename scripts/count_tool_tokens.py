@@ -4,7 +4,7 @@ The README quotes a per-tool token cost, and until this script existed those num
 could not be reproduced — which made them a claim rather than a measurement. Run it
 after adding or re-describing a tool and paste the output into the README table.
 
-No graph, no network: FastMCP builds tool schemas from the decorators at import time, so
+No graph, no network: MCPServer builds tool schemas from the decorators at import time, so
 the numbers depend only on the source.
 
     uv run --no-sync python scripts/count_tool_tokens.py
@@ -42,7 +42,7 @@ async def collect() -> list[tuple[str, int, int]]:
     for tool in sorted(await mcp.list_tools(), key=lambda t: t.name):
         description = tool.description or ""
         search = len(encoder.encode(tool.name)) + len(encoder.encode(description))
-        schema = json.dumps(tool.inputSchema, separators=(",", ":"), sort_keys=True)
+        schema = json.dumps(tool.input_schema, separators=(",", ":"), sort_keys=True)
         rows.append((tool.name, search, search + len(encoder.encode(schema))))
     return rows
 
