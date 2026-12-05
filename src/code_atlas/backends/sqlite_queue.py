@@ -123,10 +123,15 @@ class SqliteEventBus:
                 if self._conn is None:
                     self._db_path.parent.mkdir(parents=True, exist_ok=True)
                     conn = await aiosqlite.connect(self._db_path)
-                    await conn.execute("PRAGMA journal_mode=WAL")
-                    await conn.execute("PRAGMA synchronous=NORMAL")
-                    await conn.executescript(_SCHEMA)
-                    await conn.commit()
+                    try:
+                        await conn.execute("PRAGMA journal_mode=WAL")
+                        await conn.execute("PRAGMA synchronous=NORMAL")
+                        await conn.executescript(_SCHEMA)
+                        await conn.commit()
+                    except BaseException:
+                        # Its thread would outlive us, and the process could never exit.
+                        await conn.close()
+                        raise
                     self._conn = conn
         assert self._conn is not None
         return self._conn
