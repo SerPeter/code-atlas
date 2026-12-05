@@ -1330,6 +1330,36 @@ class TestCheckModelLock:
 
         assert graph.calls == []
 
+    async def test_a_monorepo_root_without_a_record_is_locked_by_its_sub_projects(self):
+        """A root with no files has no Project node, so on Memgraph only its sub-projects
+        hold a model. Reading the root alone would adopt any model, silently mixing two
+        vector spaces under one clear scope."""
+        graph = FakeLockGraph(stored=("model-a", 768), project_models={"mono/api": "model-a", "mono/lib": "model-a"})
+
+        await _check_model_lock(graph, "model-a", 768, project="mono", reindex=False)  # ty: ignore[invalid-argument-type]
+        assert graph.calls == [], "an unchanged model is a no-op"
+
+        with pytest.raises(RuntimeError, match="model for project 'mono' changed from 'model-a' to 'model-b'"):
+            await _check_model_lock(graph, "model-b", 768, project="mono", reindex=False)  # ty: ignore[invalid-argument-type]
+
+    async def test_a_monorepo_model_change_re_records_every_sub_project(self):
+        """The clear is name-or-prefix, so a sub-project this run will not publish loses its
+        vectors too; leaving its old record would refuse the next run for nothing."""
+        graph = FakeLockGraph(stored=("model-a", 768), project_models={"mono/api": "model-a", "mono/lib": "model-a"})
+
+        assert await _check_model_lock(graph, "model-b", 768, project="mono", reindex=True)  # ty: ignore[invalid-argument-type]
+
+        assert ("clear_embeddings", "mono") in graph.calls
+        assert graph.project_models == {"mono": "model-b", "mono/api": "model-b", "mono/lib": "model-b"}
+
+    async def test_only_slash_children_count_as_members(self):
+        """``monorail`` is another project, not a member of ``mono``."""
+        graph = FakeLockGraph(stored=("model-a", 768), project_models={"monorail": "model-a"})
+
+        await _check_model_lock(graph, "model-b", 768, project="mono", reindex=False)  # ty: ignore[invalid-argument-type]
+
+        assert "clear_embeddings" not in {c[0] for c in graph.calls}
+
 
 # ---------------------------------------------------------------------------
 # ATL-150: the dimension guard, and ATL-148: re-embedding to completion
