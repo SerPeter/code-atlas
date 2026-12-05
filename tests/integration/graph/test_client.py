@@ -6,11 +6,12 @@ Requires a running Memgraph instance (docker compose up -d memgraph).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
-from neo4j.exceptions import TransientError
+from neo4j.exceptions import ClientError, TransientError
 
 from code_atlas.graph.client import (
     _HASHED_ENTITY_LABELS,
@@ -18,6 +19,7 @@ from code_atlas.graph.client import (
     EmbeddingsPresentError,
     QueryTimeoutError,
 )
+from code_atlas.indexing.orchestrator import _check_model_lock
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship, parse_file
 from code_atlas.schema import (
     _ENTITY_LABELS,
@@ -29,6 +31,7 @@ from code_atlas.schema import (
     RelType,
     Visibility,
     generate_clear_file_hashes_ddl,
+    generate_vector_index_ddl,
 )
 from code_atlas.server.analysis import _analyze_communities
 from code_atlas.settings import derive_project_name
@@ -300,32 +303,99 @@ async def test_a_rebuild_leaves_old_vectors_to_be_embedded_again(graph_client: G
     assert len(await graph_client.find_unembedded_entities("test")) == 3
 
 
-async def test_a_vector_written_during_the_rebuild_is_embedded_again(
-    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("count", [3, 50])
+async def test_vectors_written_during_the_rebuild_are_embedded_again(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch, count: int
 ):
-    """The same write, landing after the old vectors were discarded and before the CREATE."""
+    """The same write, landing after the old vectors were discarded and before the CREATE.
+
+    Each refused CREATE destroys one vector, and that node then fails any statement touching
+    it. Discarding only one per attempt ran out of attempts on an ordinary embedding batch.
+    """
     await graph_client.ensure_schema()
     old = graph_client._dimension
     discard, late = graph_client._discard_unindexable_vectors, [True]
 
-    async def _discard_then_write(write, *, any_size: bool) -> None:
-        await discard(write, any_size=any_size)
-        if late:
+    async def _discard_then_write(write, label: str, dimension: int) -> None:
+        await discard(write, label, dimension)
+        if late and label == NodeLabel.CALLABLE:
             late.pop()
-            await _embed_nodes(graph_client, old)
+            await _embed_nodes(graph_client, old, count=count)
 
     monkeypatch.setattr(graph_client, "_discard_unindexable_vectors", _discard_then_write)
     await graph_client.rebuild_vector_indices(old * 2)
 
     assert await _vector_dimensions(graph_client) == {old * 2}
-    assert len(await graph_client.find_unembedded_entities("test")) == 3
+    assert len(await graph_client.find_unembedded_entities("test")) == count
 
 
-async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: GraphClient):
-    """Missing indices are recreated at startup, where the configured size may be the wrong one."""
+async def test_a_switch_finishes_while_another_daemon_keeps_embedding(graph_client: GraphClient, settings):
+    """CREATE waits for exclusive access, and a writer that never pauses fills that wait with old-size
+    vectors. Retrying cannot win that, so the writer has to be refused."""
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await _embed_nodes(graph_client, old, count=200)
+    batch = [(f"test:c{i}", [0.1] * old, "h") for i in range(1, 33)]
+
+    async def _keep_embedding() -> None:
+        async with type(graph_client)(settings) as daemon:
+            while True:
+                await daemon.write_embeddings_and_hashes(batch, labels=["Callable"] * len(batch), model="m")
+                await asyncio.sleep(0.01)
+
+    daemon = asyncio.create_task(_keep_embedding())
+    await asyncio.sleep(0.2)
+    await graph_client.rebuild_vector_indices(old * 2)
+    with pytest.raises(RuntimeError, match=f"{old * 2}-dimension"):
+        await asyncio.wait_for(daemon, timeout=10)
+
+    assert await _vector_dimensions(graph_client) == {old * 2}
+    assert len(await graph_client.find_unembedded_entities("test")) == 200
+
+
+async def test_a_rebuild_that_was_cut_short_is_repaired_at_the_recorded_size(graph_client: GraphClient):
+    """A process that died after a refused CREATE leaves a node no statement can read."""
     await graph_client.ensure_schema()
     right = graph_client._dimension
     await graph_client.set_embedding_config("m", right)
+    await graph_client._drop_all_vector_indices()
+    await _embed_nodes(graph_client, right)
+    create = next(s for s in generate_vector_index_ddl(right * 2) if ":Callable(" in s)
+    with pytest.raises(ClientError, match="dimensions"):
+        await graph_client.execute_write(create)
+
+    await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {right}
+    assert len(await graph_client.find_unembedded_entities("test")) == 1, "only the destroyed one"
+
+
+@pytest.mark.parametrize("migrating", [False, True])
+async def test_indices_come_back_at_the_recorded_size_not_the_configured_one(
+    graph_client: GraphClient, migrating: bool
+):
+    """A process with no size configured assumes a default, and used to rebuild the indices at it."""
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
+    await graph_client.set_embedding_config("m", right)
+    await _embed_nodes(graph_client, right)
+    await graph_client._drop_all_vector_indices()
+    if migrating:
+        await graph_client.execute_write(
+            f"MATCH (sv:{NodeLabel.SCHEMA_VERSION}) SET sv.version = $v", {"v": SCHEMA_VERSION - 1}
+        )
+
+    graph_client._dimension = right * 2
+    await graph_client.ensure_schema()
+
+    assert await _vector_dimensions(graph_client) == {right}
+    rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
+    assert rows == [{"s": right}]
+
+
+async def test_a_graph_that_records_no_size_keeps_vectors_of_another_one(graph_client: GraphClient):
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
     await _embed_nodes(graph_client, right)
     await graph_client._drop_all_vector_indices()
 
@@ -335,9 +405,80 @@ async def test_a_misconfigured_process_does_not_touch_the_vectors(graph_client: 
     rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
     assert rows == [{"s": right}]
 
-    graph_client._dimension = right
+
+async def test_an_index_of_another_size_is_rebuilt_at_startup(graph_client: GraphClient):
+    """It refuses every vector the graph should hold, and looked present to the check for missing ones."""
+    await graph_client.ensure_schema()
+    right = graph_client._dimension
+    await graph_client.set_embedding_config("m", right)
+    await graph_client.execute_write("DROP VECTOR INDEX vec_callable;")
+    await graph_client.execute_write(next(s for s in generate_vector_index_ddl(right * 2) if ":Callable(" in s))
+    assert await _vector_dimensions(graph_client) == {right, right * 2}
+
     await graph_client.ensure_schema()
     assert await _vector_dimensions(graph_client) == {right}
+
+
+async def test_a_process_of_the_old_size_starting_during_a_switch_does_not_undo_it(graph_client: GraphClient, settings):
+    """It found the indices missing and put them back at the old size. The switch took those for its
+    own and reported success, and every new vector was refused from then on."""
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await _embed_nodes(graph_client, old, count=500)
+
+    async def _keep_starting() -> None:
+        while True:
+            async with type(graph_client)(settings) as other:
+                with contextlib.suppress(ClientError, TransientError):
+                    await other.ensure_schema()
+
+    starting = asyncio.create_task(_keep_starting())
+    await asyncio.sleep(0.2)
+    await graph_client.rebuild_vector_indices(old * 2)
+    starting.cancel()
+    await asyncio.wait({starting})
+
+    await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {old * 2}
+
+
+async def test_a_switch_that_dies_halfway_does_not_keep_the_old_models_name(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("old-model", old)
+
+    async def _die(**_kw) -> None:
+        msg = "killed"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(graph_client, "_create_vector_indices", _die)
+        with pytest.raises(RuntimeError, match="killed"):
+            await _check_model_lock(graph_client, "new-model", old * 2, project="test", reindex=True)
+
+    await graph_client.ensure_schema()
+    await _check_model_lock(graph_client, "new-model", old * 2, project="test", reindex=True)
+    assert await graph_client.get_embedding_config() == ("new-model", old * 2)
+    assert await _vector_dimensions(graph_client) == {old * 2}
+
+
+async def test_a_process_that_stalled_through_a_switch_does_not_strip_the_new_vectors(
+    graph_client: GraphClient, settings
+):
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("m", old)
+    await graph_client.rebuild_vector_indices(old * 2)
+    await _embed_nodes(graph_client, old * 2)
+
+    async with type(graph_client)(settings) as stalled:
+        await stalled._discard_unindexable_vectors(stalled.execute_write, "Callable", old)
+
+    rows = await graph_client.execute("MATCH (n:Callable) RETURN DISTINCT size(n.embedding) AS s")
+    assert rows == [{"s": old * 2}]
 
 
 async def test_a_busy_graph_does_not_hold_up_startup(graph_client: GraphClient):
