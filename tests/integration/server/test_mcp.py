@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 
 import pytest
+from mcp.server.mcpserver import MCPServer
 
 from code_atlas.schema import SCHEMA_VERSION, NodeLabel, RelType
 from code_atlas.search.embeddings import EmbedClient
 from code_atlas.search.ratelimit import unpaced
-from code_atlas.server.mcp import AppContext
-from tests.unit.server.test_mcp import _invoke_tool
+from code_atlas.server.mcp import AppContext, _install_tool_tracing, _register_query_tools
+from tests.unit.server.test_mcp import _FakeCtx, _invoke_tool
 
 pytestmark = pytest.mark.integration
 
@@ -149,6 +150,34 @@ class TestCypherQuery:
         assert row["d"] == "2026-01-02"
         assert row["t"].startswith("2026-01-02T03:04:05")
         assert isinstance(row["span"], str)
+
+    async def test_cypher_query_paths_say_which_way_an_edge_runs(self, app_ctx, seeded_graph):
+        """Walked against the edge, a path lists the callee first; the edge still names its caller."""
+        result = await _invoke_tool(
+            app_ctx,
+            "cypher_query",
+            query="MATCH p = (b:Callable)<-[:CALLS]-(a:Callable) RETURN p, a.uid AS caller, b.uid AS callee, "
+            "[r IN relationships(p) | r][0] AS r",
+        )
+        row = result["results"][0]
+        assert [n["uid"] for n in row["p"]["nodes"]] == [row["callee"], row["caller"]]
+        edge = row["p"]["relationships"][0]
+        assert (edge["_start"], edge["_end"]) == (row["caller"], row["callee"])
+        assert row["r"]["_start"], "a bare relationship still names its endpoints"
+        assert row["r"]["_end"]
+
+    async def test_cypher_query_returns_json_for_nan_and_infinity(self, app_ctx, seeded_graph):
+        """Made JSON-safe by the wrapper every served tool goes through, so built the way the server builds it."""
+        server = MCPServer(name="test")
+        _install_tool_tracing(server)
+        _register_query_tools(server)
+        tool = next(t for t in server._tool_manager._tools.values() if t.name == "cypher_query")
+
+        result = await tool.fn(
+            query="RETURN 0.0 / 0.0 AS nan, 1.0 / 0.0 AS inf, [-1.0 / 0.0, 1.5] AS xs", ctx=_FakeCtx(app_ctx)
+        )
+        json.dumps(result, allow_nan=False)
+        assert result["results"] == [{"nan": None, "inf": None, "xs": [None, 1.5]}]
 
     async def test_cypher_query_rejects_writes(self, app_ctx, seeded_graph):
         result = await _invoke_tool(app_ctx, "cypher_query", query="CREATE (n:Foo {name: 'bar'})")
