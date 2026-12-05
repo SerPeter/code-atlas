@@ -180,7 +180,6 @@ async def app_ctx(embedded_settings: AtlasSettings) -> AsyncIterator[AppContext]
             graph=graph,  # ty: ignore[invalid-argument-type]
             settings=embedded_settings,
             embed=None,
-            vector_enabled=False,
             limiter=unpaced(),
         )
     finally:
