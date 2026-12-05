@@ -427,7 +427,8 @@ class EmbedClient:
         Returns True if successful, False otherwise.
         """
         try:
-            await self.embed_one("health check")
+            # Not embed_one: its cache would answer for a service that died since the last check.
+            await self.embed_batch(["health check"])
         except EmbeddingError:
             return False
         else:

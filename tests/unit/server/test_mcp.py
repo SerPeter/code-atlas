@@ -55,7 +55,7 @@ from code_atlas.server.mcp import (
     _resolve_test_patterns,
     _with_staleness,
 )
-from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, find_git_root
+from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, derive_project_name, find_git_root
 
 # ---------------------------------------------------------------------------
 # Fake context for direct tool invocation
@@ -1668,8 +1668,8 @@ class TestEmbeddingStateOfALongLivedServer:
                 raise RuntimeError(msg)
             return SimpleNamespace(data=[{"embedding": [0.1] * 8} for _ in kwargs["input"]])
 
-        async def stored_model(_project):
-            return world.model
+        async def stored_model(project):
+            return world.model if project == derive_project_name(settings.project_root) else None
 
         monkeypatch.setattr("code_atlas.search.embeddings.litellm.aembedding", aembedding)
         monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
@@ -1745,6 +1745,22 @@ class TestEmbeddingStateOfALongLivedServer:
             await app.embed_probe
             assert await _hybrid_embedder(app) is not None
 
+    async def test_the_hybrid_tool_uses_that_embedder(self, world, serve, monkeypatch):
+        seen = []
+
+        async def search(*_args, embed, **_kw):
+            seen.append(embed)
+            return []
+
+        monkeypatch.setattr("code_atlas.server.mcp._hybrid_search", search)
+        async with serve() as app:
+            await _invoke_tool(app, "hybrid_search", query="x")
+            world.up = False
+            assert (await _invoke_tool(app, "vector_search", query="new", project="p"))["code"] == "EMBED_ERROR"
+            await _invoke_tool(app, "hybrid_search", query="x")
+        assert seen[0] is not None
+        assert seen[1] is None, "vector_search had just found the service down"
+
     async def test_one_probe_at_a_time_and_none_after_shutdown(self, serve, monkeypatch):
         from code_atlas.server.mcp import _hybrid_embedder
 
@@ -1755,7 +1771,7 @@ class TestEmbeddingStateOfALongLivedServer:
             await asyncio.Event().wait()
 
         async with serve() as app:
-            monkeypatch.setattr(EmbedClient, "detect_dimension", hang)
+            monkeypatch.setattr(EmbedClient, "health_check", hang)
             app.embed_down = True
             for _ in range(3):
                 app.embed_probe_after = 0.0  # a probe can outlast its cooldown
@@ -1773,6 +1789,7 @@ class TestEmbeddingStateOfALongLivedServer:
             refused = await _invoke_tool(app, "vector_search", query="x", project="p")
             assert refused["code"] == "MODEL_MISMATCH"
             assert "another-model" in refused["error"]
+            assert "restart the server" in refused["error"], "its own model may be the outdated one"
             assert await _hybrid_embedder(app) is None
 
             world.model = settings.embeddings.model
@@ -2526,8 +2543,7 @@ class TestFollowSessionCwd:
         assert await _served_project(harness.app) == "lane@lane"
 
     async def test_queries_stay_on_the_indexed_project_until_the_server_moves(self, harness):
-        """After a `git switch` the root has a new name that nothing is indexed under, and a
-        shared server never moves to it: deriving the name per query found nothing at all."""
+        """After a `git switch` the root has a new name that nothing is indexed under yet."""
         from code_atlas.server.mcp import _follow_session_cwd, _served_project
 
         harness.move(harness.worktree)
@@ -2552,3 +2568,51 @@ class TestFollowSessionCwd:
         assert harness.app.bus is harness.opened[1]
         assert harness.opened[0].closed
         assert harness.app.bound_project == "lane@other"
+
+    @pytest.mark.parametrize("shared", [True, False])
+    async def test_a_branch_switch_is_followed_without_a_session(self, harness, monkeypatch, shared):
+        """A shared server, or any client but Claude Code. Staying on the old name emptied every
+        search once the next cleanup deleted that project (``gc_worktree_projects``)."""
+        from code_atlas.server.mcp import _follow_session_cwd, _served_project
+
+        harness.move(harness.worktree)
+        await _follow_session_cwd(harness.app)
+        if shared:
+            harness.app.shared = True
+            harness.move(harness.main)  # one client's session, which the others must not feel
+        else:
+            monkeypatch.delenv("CLAUDE_PID")
+        harness.app.embed_down = True
+        _git(harness.worktree, "switch", "-q", "-c", "other")
+
+        for _ in range(2):
+            await _follow_session_cwd(harness.app)
+
+        assert [b.project for b in harness.opened] == ["lane@lane", "lane@other"], "moved exactly once"
+        assert harness.spawned[-1] == (harness.worktree, harness.opened[1])
+        assert harness.app.embed_down is False, "the new settings may name another service"
+        harness.app.graph.get_project_git_hash = AsyncMock(return_value="a" * 40)
+        assert await _served_project(harness.app) == "lane@other"
+
+    async def test_a_move_that_fails_leaves_the_server_working_where_it_was(self, harness, monkeypatch):
+        from code_atlas.server import mcp as mcp_module
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        app = harness.app
+        app.daemon.stop = AsyncMock()
+        attempts = []
+
+        def unreachable(settings, **_kw):
+            attempts.append(settings)
+            msg = "queue is down"
+            raise ConnectionError(msg)
+
+        monkeypatch.setattr(mcp_module, "use_queue", unreachable)
+        harness.move(harness.worktree)
+        with pytest.raises(ConnectionError):
+            await _follow_session_cwd(app)
+        await _follow_session_cwd(app)
+
+        assert len(attempts) == 1, "not retried on every poll"
+        app.daemon.stop.assert_not_awaited()
+        assert (app.settings, app.bus, app.bound_project) == (app.launch_settings, harness.launch_bus, "repo")
