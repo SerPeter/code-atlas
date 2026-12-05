@@ -171,8 +171,9 @@ class AppContext:
     auto_index: bool = field(default=True, repr=False)
     started_at: float = field(default_factory=time.time, repr=False)
     switch_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
-    #: The (root, project) whose switch failed, not retried until there is another one to move to.
+    #: The (root, project) whose switch failed, and when it may be tried again.
     failed_move: tuple[Path, str] | None = field(default=None, repr=False)
+    retry_move_after: float = field(default=0.0, repr=False)
     #: The (checkpoint, HEAD) whose stale details this session was already shown.
     stale_reported: tuple[str, str | None] | None = field(default=None, repr=False)
 
@@ -264,10 +265,14 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
             bus, _limiter = await new_queue.enter_async_context(
                 use_queue(settings, limiter=app.limiter, project_name=new_project)
             )
+            # A network queue connects on first use, and the new indexer gives up without one.
+            if app.auto_index and bus is not None:
+                await bus.ping()
         if app.indexing_task is not None:
             app.indexing_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await app.indexing_task
+            # Not awaited itself: suppressing its cancellation would swallow our own, and the
+            # poller would carry on while the shutdown waits for it.
+            await asyncio.wait({app.indexing_task})
             app.indexing_task = None
         await app.daemon.stop()
     except BaseException:
@@ -316,6 +321,8 @@ def _is_project_root(path: Path) -> bool:
 # How often the server re-reads where the session works and which branch that is, so indexing
 # follows without waiting for a tool call. A poll is a few small file reads.
 _FOLLOW_POLL_S = 5.0
+# How soon a switch that failed is tried again: the queue may have been down for a moment.
+_MOVE_RETRY_S = 60.0
 # A cwd record from before this server started is only trusted this far back: older, and it
 # may belong to a dead Claude Code process whose pid this one inherited.
 _CWD_RECORD_GRACE_S = 300.0
@@ -332,23 +339,28 @@ def _same_repository(a: Path, b: Path) -> bool:
     return (main_checkout(a) or a) == (main_checkout(b) or b)
 
 
-async def _move_to(app: AppContext, root: Path) -> None:
-    """Switch to *root* unless it is served already, or could not be switched to last time."""
-    if _serves(app, root):
-        app.failed_move = None
-        return
-    target = (root, derive_project_name(root))
-    if target == app.failed_move:
+async def _move_to(app: AppContext, root: Path | None) -> None:
+    """Switch to *root* (``None``: the served one, under its current name) unless that is served already."""
+
+    def target() -> tuple[Path, str] | None:
+        to = root or app.settings.project_root.resolve()
+        if _serves(app, to):
+            return None
+        move = (to, derive_project_name(to))
+        return None if move == app.failed_move and time.monotonic() < app.retry_move_after else move
+
+    if target() is None:
         return
     async with app.switch_lock:
-        if _serves(app, root) or target == app.failed_move:
+        move = target()  # another caller may have moved meanwhile
+        if move is None:
             return
-        logger.info("Moving to {} — serving and indexing {}", *target)
+        logger.info("Moving to {} — serving and indexing {}", *move)
         try:
-            await _switch_root(app, root)
+            await _switch_root(app, move[0])
         except Exception:
-            app.failed_move = target
-            logger.exception("Could not switch to {} — staying on {}", root, _bound_project(app))
+            app.failed_move, app.retry_move_after = move, time.monotonic() + _MOVE_RETRY_S
+            logger.exception("Could not switch to {} — staying on {}", move[1], _bound_project(app))
             raise
         app.failed_move = None
 
@@ -371,7 +383,7 @@ async def _follow_session_cwd(app: AppContext) -> bool:
     """
     cwd = None if app.shared else read_session_cwd(since=app.started_at - _CWD_RECORD_GRACE_S)
     if cwd is None:
-        await _move_to(app, app.settings.project_root.resolve())
+        await _move_to(app, None)
         return False
     root = find_git_root(cwd)
     if root is None:
@@ -404,7 +416,8 @@ async def _served_project(app: AppContext) -> str:
 
     This checkout's -- unless it is a worktree the session just moved into whose first index
     has not finished, which is answered from the launch checkout until it has: a slightly
-    stale answer beats an empty one, the same trade the hooks make.
+    stale answer beats an empty one, the same trade the hooks make. A launch checkout that is a
+    worktree itself may be gone: a branch switch renames it, and the cleanup deletes the old name.
     """
     name = _bound_project(app)
     launch = app.launch_settings
@@ -412,7 +425,8 @@ async def _served_project(app: AppContext) -> str:
         return name
     if await app.graph.get_project_git_hash(name) is not None:
         return name
-    return app.launch_project or derive_project_name(launch.project_root)
+    fallback = app.launch_project or derive_project_name(launch.project_root)
+    return fallback if await app.graph.get_project_git_hash(fallback) is not None else name
 
 
 async def _maybe_update_root(app: AppContext, ctx: Context) -> None:

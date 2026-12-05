@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tomllib
 from dataclasses import dataclass
 from functools import cached_property
@@ -68,10 +69,17 @@ def resolve_git_dir(project_root: Path) -> Path | None:
     return None
 
 
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
+
+
 def get_worktree_branch(project_root: Path) -> str | None:
     """Return the branch name if *project_root* is a linked git worktree.
 
     Returns ``None`` for the main worktree or non-git directories.
+
+    A rebase or bisect detaches HEAD until it is done. The worktree still belongs to the branch
+    it started on: the project is named after it, and one that is renamed for the length of a
+    conflict has its index deleted and bought again, twice.
     """
     dot_git = project_root / ".git"
     if not dot_git.is_file():
@@ -89,6 +97,15 @@ def get_worktree_branch(project_root: Path) -> str | None:
 
     if head_content.startswith("ref: refs/heads/"):
         return head_content[len("ref: refs/heads/") :]
+
+    for record in ("rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"):
+        try:
+            started_on = (git_dir / record).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        # Started on a detached HEAD, git writes "detached HEAD" or the commit.
+        if started_on and started_on != "detached HEAD" and not _COMMIT_RE.fullmatch(started_on):
+            return started_on.removeprefix("refs/heads/")
 
     # Detached HEAD fallback — use the worktree directory name
     # (git stores linked worktrees under `.git/worktrees/<name>`)

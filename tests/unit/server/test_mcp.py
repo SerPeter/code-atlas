@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, ClassVar
@@ -2416,8 +2417,6 @@ class TestBackendStamp:
 
 
 def _git(cwd: Path, *args: str) -> None:
-    import subprocess
-
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True
     )
@@ -2449,10 +2448,11 @@ class TestFollowSessionCwd:
         monkeypatch.setenv("CLAUDE_PID", "4242")
         opened: list[SimpleNamespace] = []
         spawned: list[tuple[Path, object]] = []
+        ping = AsyncMock(return_value=True)
 
         @asynccontextmanager
         async def fake_use_queue(settings, *, limiter, project_name):
-            bus = SimpleNamespace(project=project_name, closed=False)
+            bus = SimpleNamespace(project=project_name, closed=False, ping=ping)
             opened.append(bus)
             yield bus, limiter
             bus.closed = True
@@ -2482,7 +2482,14 @@ class TestFollowSessionCwd:
             hooks.record_session_cwd({"session_id": "s1", "new_cwd": str(cwd)}, "cwd-changed")
 
         return SimpleNamespace(
-            app=app, main=main, worktree=worktree, opened=opened, spawned=spawned, move=move, launch_bus=launch_bus
+            app=app,
+            main=main,
+            worktree=worktree,
+            opened=opened,
+            spawned=spawned,
+            move=move,
+            launch_bus=launch_bus,
+            ping=ping,
         )
 
     async def test_a_worktree_gets_its_own_bus_and_indexer(self, harness):
@@ -2537,9 +2544,20 @@ class TestFollowSessionCwd:
         harness.move(harness.worktree)
         await _follow_session_cwd(harness.app)
 
-        harness.app.graph.get_project_git_hash = AsyncMock(return_value=None)
+        indexed = {"repo": "a" * 40}
+        harness.app.graph.get_project_git_hash = AsyncMock(side_effect=indexed.get)
         assert await _served_project(harness.app) == "repo"
-        harness.app.graph.get_project_git_hash = AsyncMock(return_value="a" * 40)
+        indexed["lane@lane"] = "a" * 40
+        assert await _served_project(harness.app) == "lane@lane"
+
+    async def test_a_launch_project_that_was_deleted_is_not_answered_from(self, harness):
+        """Started in a worktree, the launch name goes with the branch switch: the new indexer
+        deletes it first, and every search was empty until the new index had finished."""
+        from code_atlas.server.mcp import _follow_session_cwd, _served_project
+
+        harness.move(harness.worktree)
+        await _follow_session_cwd(harness.app)
+        harness.app.graph.get_project_git_hash = AsyncMock(return_value=None)
         assert await _served_project(harness.app) == "lane@lane"
 
     async def test_queries_stay_on_the_indexed_project_until_the_server_moves(self, harness):
@@ -2569,6 +2587,31 @@ class TestFollowSessionCwd:
         assert harness.opened[0].closed
         assert harness.app.bound_project == "lane@other"
 
+    async def test_a_rebase_that_stops_keeps_the_branchs_project(self, harness):
+        """HEAD is detached until it is done. Renaming the project for that long deleted its index
+        and bought every vector again, once on the way out and once on the way back."""
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        tree = harness.worktree
+        harness.move(tree)
+        await _follow_session_cwd(harness.app)
+        for branch, text in (("lane", "ours"), ("upstream", "theirs")):
+            if branch != "lane":
+                _git(tree, "switch", "-q", "-c", branch, "lane~1")
+            (tree / "f.txt").write_text(text)
+            _git(tree, "add", "f.txt")
+            _git(tree, "commit", "-q", "-m", text)
+        _git(tree, "switch", "-q", "lane")
+
+        with pytest.raises(subprocess.CalledProcessError):
+            _git(tree, "rebase", "-q", "upstream")
+        assert "ref:" not in (harness.main / ".git" / "worktrees" / "lane" / "HEAD").read_text()
+        await _follow_session_cwd(harness.app)
+        _git(tree, "rebase", "--abort")
+        await _follow_session_cwd(harness.app)
+
+        assert [b.project for b in harness.opened] == ["lane@lane"]
+
     @pytest.mark.parametrize("shared", [True, False])
     async def test_a_branch_switch_is_followed_without_a_session(self, harness, monkeypatch, shared):
         """A shared server, or any client but Claude Code. Staying on the old name emptied every
@@ -2595,24 +2638,48 @@ class TestFollowSessionCwd:
         assert await _served_project(harness.app) == "lane@other"
 
     async def test_a_move_that_fails_leaves_the_server_working_where_it_was(self, harness, monkeypatch):
-        from code_atlas.server import mcp as mcp_module
         from code_atlas.server.mcp import _follow_session_cwd
 
         app = harness.app
         app.daemon.stop = AsyncMock()
-        attempts = []
-
-        def unreachable(settings, **_kw):
-            attempts.append(settings)
-            msg = "queue is down"
-            raise ConnectionError(msg)
-
-        monkeypatch.setattr(mcp_module, "use_queue", unreachable)
+        harness.ping.side_effect = ConnectionError("queue is down")
         harness.move(harness.worktree)
         with pytest.raises(ConnectionError):
             await _follow_session_cwd(app)
         await _follow_session_cwd(app)
 
-        assert len(attempts) == 1, "not retried on every poll"
+        assert len(harness.opened) == 1, "not retried on every poll"
+        assert harness.opened[0].closed
         app.daemon.stop.assert_not_awaited()
         assert (app.settings, app.bus, app.bound_project) == (app.launch_settings, harness.launch_bus, "repo")
+
+        harness.ping.side_effect = None
+        app.retry_move_after = 0.0
+        await _follow_session_cwd(app)
+        assert app.bound_project == "lane@lane"
+
+    async def test_a_shutdown_during_a_move_is_not_swallowed(self, harness):
+        """The poller kept polling, and the shutdown waited for it forever."""
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        unwinding, unwound = asyncio.Event(), asyncio.Event()
+
+        async def catch_up():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unwinding.set()
+                await unwound.wait()
+
+        indexing = harness.app.indexing_task = asyncio.create_task(catch_up())
+        await asyncio.sleep(0)
+        harness.move(harness.worktree)
+        poll = asyncio.create_task(_follow_session_cwd(harness.app))
+        await unwinding.wait()
+        poll.cancel()
+        unwound.set()
+        await asyncio.wait({poll, indexing})
+
+        assert poll.cancelled()
+        assert harness.spawned == []
+        assert harness.opened[0].closed
