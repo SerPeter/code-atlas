@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, ClassVar
@@ -29,7 +30,7 @@ from code_atlas.schema import (
     ValueKind,
     Visibility,
 )
-from code_atlas.search.embeddings import EmbedClient
+from code_atlas.search.embeddings import EmbedClient, EmbeddingError
 from code_atlas.search.ratelimit import unpaced
 from code_atlas.server.mcp import (
     AppContext,
@@ -55,7 +56,7 @@ from code_atlas.server.mcp import (
     _resolve_test_patterns,
     _with_staleness,
 )
-from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, find_git_root
+from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, derive_project_name, find_git_root
 
 # ---------------------------------------------------------------------------
 # Fake context for direct tool invocation
@@ -284,6 +285,7 @@ class TestVectorSearchMock:
     async def test_vector_search_embed_error(self, settings):
         """Vector search returns EMBED_ERROR when TEI is unavailable."""
         async with GraphClient(settings) as graph:
+            graph.get_project_embedding_model = AsyncMock(return_value=None)
             embed = EmbedClient(settings.embeddings, limiter=unpaced())
             app_ctx = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
@@ -296,6 +298,7 @@ class TestVectorSearchMock:
         """Vector search with mocked embedding client."""
         mock_vector = [0.1] * (settings.embeddings.dimension or 768)
         async with GraphClient(settings) as graph:
+            graph.get_project_embedding_model = AsyncMock(return_value=None)
             embed = EmbedClient(settings.embeddings, limiter=unpaced())
             app_ctx = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
@@ -330,9 +333,7 @@ class TestSearchLabelValidation:
         graph = AsyncMock(spec=GraphClient)
         graph.vector_search = AsyncMock()
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
-        app = AppContext(
-            bus=AsyncMock(), graph=graph, settings=settings, embed=embed, vector_enabled=True, limiter=unpaced()
-        )
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
         result = await _invoke_tool(app, "vector_search", query="x", label=_MALICIOUS_LABEL)
         assert "error" in result
@@ -577,11 +578,10 @@ class TestTruncatedField:
             return available[:limit]
 
         graph = AsyncMock(spec=GraphClient)
+        graph.get_project_embedding_model = AsyncMock(return_value=None)
         graph.vector_search = AsyncMock(side_effect=_fake_vector_search)
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
-        app = AppContext(
-            bus=AsyncMock(), graph=graph, settings=settings, embed=embed, vector_enabled=True, limiter=unpaced()
-        )
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
         with patch.object(embed, "embed_one", new_callable=AsyncMock, return_value=[0.1] * 768):
             result = await _invoke_tool(app, "vector_search", query="e", limit=20)
@@ -1389,6 +1389,7 @@ class TestQueryTimeout:
         mock_graph.vector_search = AsyncMock(side_effect=QueryTimeoutError(10.0, "vector_search"))
         mock_graph.graph_search = AsyncMock(side_effect=QueryTimeoutError(10.0, "graph_search"))
         mock_graph.get_project_status = AsyncMock(side_effect=QueryTimeoutError(10.0, "get_project_status"))
+        mock_graph.get_project_embedding_model = AsyncMock(return_value=None)
         mock_graph.count_entities = AsyncMock(side_effect=QueryTimeoutError(10.0, "count_entities"))
         # analyze_repo/generate_diagram/trace_path/find_dead_code/find_complexity_hotspots/
         # blast_radius now call named GraphBackend methods (query construction moved into
@@ -1580,6 +1581,7 @@ class _FakeSchemaGraph:
         self.ping = AsyncMock(return_value=True)
         self.close = AsyncMock()
         self.get_embedding_config = AsyncMock(return_value=None)
+        self.get_project_embedding_model = AsyncMock(return_value=None)
 
     async def get_schema_version(self) -> int | None:
         return self._version
@@ -1650,64 +1652,153 @@ class TestAppLifespanNeedsFirstIndex:
             assert app_ctx.first_index_ready.is_set() is False
 
 
-class TestEmbeddingServiceDownAtStartup:
-    """One HTTP server outlives many sessions, so a service that was down must be able to return."""
+class TestEmbeddingStateOfALongLivedServer:
+    """One HTTP server outlives many sessions: the service and the stored model change under it."""
 
     @pytest.fixture
-    def service(self, settings, monkeypatch):
+    def world(self, settings, monkeypatch):
+        """``up`` is the embedding service, ``model`` what the project was embedded under."""
         from types import SimpleNamespace
 
-        from code_atlas.search.embeddings import EmbeddingError
+        world = SimpleNamespace(up=True, model=None, calls=0)
 
-        state = SimpleNamespace(up=False)
-
-        async def embed_one(_self, _text):
-            if not state.up:
+        async def aembedding(**kwargs):
+            world.calls += 1
+            if not world.up:
                 msg = "connection refused"
-                raise EmbeddingError(msg)
-            return [0.1] * 8
+                raise RuntimeError(msg)
+            return SimpleNamespace(data=[{"embedding": [0.1] * 8} for _ in kwargs["input"]])
 
-        monkeypatch.setattr(EmbedClient, "embed_one", embed_one)
+        async def stored_model(project):
+            return world.model if project == derive_project_name(settings.project_root) else None
+
+        monkeypatch.setattr("code_atlas.search.embeddings.litellm.aembedding", aembedding)
         monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
-        graph = _FakeSchemaGraph(initial_version=SCHEMA_VERSION)
-        graph.vector_search = AsyncMock(return_value=[])  # ty: ignore[unresolved-attribute]
         monkeypatch.setattr("code_atlas.server.mcp.assert_embedding_dimension_matches", AsyncMock())
+        graph = _FakeSchemaGraph(initial_version=SCHEMA_VERSION)
+        graph.get_project_embedding_model = AsyncMock(side_effect=stored_model)
+        graph.vector_search = AsyncMock(return_value=[])  # ty: ignore[unresolved-attribute]
         _stub_backends(monkeypatch, graph)
-        return state
+        return world
 
-    async def test_vector_search_names_the_service_and_recovers(self, settings, service):
+    @pytest.fixture
+    def serve(self, settings, world):
+        from contextlib import asynccontextmanager
+
         from code_atlas.server.mcp import create_mcp_server
 
-        mcp = create_mcp_server(settings, shared=True)
-        assert mcp.settings.lifespan is not None
-        async with mcp.settings.lifespan(mcp) as app:
-            app.staleness = None
+        @asynccontextmanager
+        async def serve():
+            mcp = create_mcp_server(settings, shared=True)
+            assert mcp.settings.lifespan is not None
+            async with mcp.settings.lifespan(mcp) as app:
+                app.staleness = None
+                yield app
+
+        return serve
+
+    async def test_vector_search_names_a_service_that_was_down_at_startup(self, world, serve):
+        world.up = False
+        async with serve() as app:
             down = await _invoke_tool(app, "vector_search", query="x", project="p")
             assert down["code"] == "EMBED_ERROR", "a model mismatch would send the agent to --reset-embeddings"
-
-            service.up = True
+            world.up = True
             assert (await _invoke_tool(app, "vector_search", query="x", project="p"))["results"] == []
-            assert app.embed_down is False
 
-    async def test_hybrid_search_gets_its_vectors_back(self, settings, service, monkeypatch):
-        from code_atlas.server.mcp import _hybrid_embed, create_mcp_server
+    async def test_hybrid_search_skips_a_service_that_was_down_at_startup_until_it_answers(self, world, serve):
+        from code_atlas.server.mcp import _hybrid_embedder
 
-        mcp = create_mcp_server(settings, shared=True)
-        assert mcp.settings.lifespan is not None
-        async with mcp.settings.lifespan(mcp) as app:
-            assert _hybrid_embed(app) is None
+        world.up = False
+        async with serve() as app:
+            assert await _hybrid_embedder(app) is None
             assert app.embed_probe is None, "the startup attempt counts: no probe until the cooldown is over"
 
             app.embed_probe_after = 0.0
-            assert _hybrid_embed(app) is None
+            assert await _hybrid_embedder(app) is None
             await app.embed_probe
             assert app.embed_down is True
 
-            service.up = True
+            world.up = True
             app.embed_probe_after = 0.0
-            assert _hybrid_embed(app) is None, "a search never waits for the probe"
+            assert await _hybrid_embedder(app) is None, "a search never waits for the probe"
             await app.embed_probe
-            assert _hybrid_embed(app) is app.embed
+            assert await _hybrid_embedder(app) is not None
+
+    async def test_a_service_that_dies_later_costs_one_search_not_every_search(self, world, serve):
+        from code_atlas.server.mcp import _hybrid_embedder
+
+        async with serve() as app:
+            embedder = await _hybrid_embedder(app)
+            assert embedder is not None
+            await embedder.embed_one("cached")
+
+            world.up = False
+            with pytest.raises(EmbeddingError):
+                await embedder.embed_one("new")
+            assert await _hybrid_embedder(app) is None
+
+            await app.embed_probe
+            assert app.embed_down is True, "the probe must not be answered from the query cache"
+
+            world.up = True
+            app.embed_probe_after = 0.0
+            await _hybrid_embedder(app)
+            await app.embed_probe
+            assert await _hybrid_embedder(app) is not None
+
+    async def test_the_hybrid_tool_uses_that_embedder(self, world, serve, monkeypatch):
+        seen = []
+
+        async def search(*_args, embed, **_kw):
+            seen.append(embed)
+            return []
+
+        monkeypatch.setattr("code_atlas.server.mcp._hybrid_search", search)
+        async with serve() as app:
+            await _invoke_tool(app, "hybrid_search", query="x")
+            world.up = False
+            assert (await _invoke_tool(app, "vector_search", query="new", project="p"))["code"] == "EMBED_ERROR"
+            await _invoke_tool(app, "hybrid_search", query="x")
+        assert seen[0] is not None
+        assert seen[1] is None, "vector_search had just found the service down"
+
+    async def test_one_probe_at_a_time_and_none_after_shutdown(self, serve, monkeypatch):
+        from code_atlas.server.mcp import _hybrid_embedder
+
+        started = []
+
+        async def hang(_self):
+            started.append(1)
+            await asyncio.Event().wait()
+
+        async with serve() as app:
+            monkeypatch.setattr(EmbedClient, "health_check", hang)
+            app.embed_down = True
+            for _ in range(3):
+                app.embed_probe_after = 0.0  # a probe can outlast its cooldown
+                await _hybrid_embedder(app)
+                await asyncio.sleep(0)
+            assert started == [1]
+        assert app.embed_probe.cancelled()
+
+    async def test_a_model_mismatch_lasts_only_as_long_as_it_is_true(self, settings, world, serve):
+        """`atlas index --reset-embeddings` runs in another process, and costs money to repeat."""
+        from code_atlas.server.mcp import _hybrid_embedder
+
+        world.model = "another-model"
+        async with serve() as app:
+            refused = await _invoke_tool(app, "vector_search", query="x", project="p")
+            assert refused["code"] == "MODEL_MISMATCH"
+            assert "another-model" in refused["error"]
+            assert "restart the server" in refused["error"], "its own model may be the outdated one"
+            assert await _hybrid_embedder(app) is None
+
+            world.model = settings.embeddings.model
+            assert (await _invoke_tool(app, "vector_search", query="x", project="p"))["results"] == []
+            assert await _hybrid_embedder(app) is not None
+
+            world.model = "another-model"  # and the other way round: never compare two models' vectors
+            assert (await _invoke_tool(app, "vector_search", query="y", project="p"))["code"] == "MODEL_MISMATCH"
 
 
 class TestFindCommunitiesBackendVisibility:
@@ -2326,8 +2417,6 @@ class TestBackendStamp:
 
 
 def _git(cwd: Path, *args: str) -> None:
-    import subprocess
-
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True
     )
@@ -2359,10 +2448,11 @@ class TestFollowSessionCwd:
         monkeypatch.setenv("CLAUDE_PID", "4242")
         opened: list[SimpleNamespace] = []
         spawned: list[tuple[Path, object]] = []
+        ping = AsyncMock(return_value=True)
 
         @asynccontextmanager
         async def fake_use_queue(settings, *, limiter, project_name):
-            bus = SimpleNamespace(project=project_name, closed=False)
+            bus = SimpleNamespace(project=project_name, closed=False, ping=ping)
             opened.append(bus)
             yield bus, limiter
             bus.closed = True
@@ -2392,7 +2482,14 @@ class TestFollowSessionCwd:
             hooks.record_session_cwd({"session_id": "s1", "new_cwd": str(cwd)}, "cwd-changed")
 
         return SimpleNamespace(
-            app=app, main=main, worktree=worktree, opened=opened, spawned=spawned, move=move, launch_bus=launch_bus
+            app=app,
+            main=main,
+            worktree=worktree,
+            opened=opened,
+            spawned=spawned,
+            move=move,
+            launch_bus=launch_bus,
+            ping=ping,
         )
 
     async def test_a_worktree_gets_its_own_bus_and_indexer(self, harness):
@@ -2447,8 +2544,30 @@ class TestFollowSessionCwd:
         harness.move(harness.worktree)
         await _follow_session_cwd(harness.app)
 
-        harness.app.graph.get_project_git_hash = AsyncMock(return_value=None)
+        indexed = {"repo": "a" * 40}
+        harness.app.graph.get_project_git_hash = AsyncMock(side_effect=indexed.get)
         assert await _served_project(harness.app) == "repo"
+        indexed["lane@lane"] = "a" * 40
+        assert await _served_project(harness.app) == "lane@lane"
+
+    async def test_a_launch_project_that_was_deleted_is_not_answered_from(self, harness):
+        """Started in a worktree, the launch name goes with the branch switch: the new indexer
+        deletes it first, and every search was empty until the new index had finished."""
+        from code_atlas.server.mcp import _follow_session_cwd, _served_project
+
+        harness.move(harness.worktree)
+        await _follow_session_cwd(harness.app)
+        harness.app.graph.get_project_git_hash = AsyncMock(return_value=None)
+        assert await _served_project(harness.app) == "lane@lane"
+
+    async def test_queries_stay_on_the_indexed_project_until_the_server_moves(self, harness):
+        """After a `git switch` the root has a new name that nothing is indexed under yet."""
+        from code_atlas.server.mcp import _follow_session_cwd, _served_project
+
+        harness.move(harness.worktree)
+        await _follow_session_cwd(harness.app)
+        _git(harness.worktree, "switch", "-q", "-c", "other")
+
         harness.app.graph.get_project_git_hash = AsyncMock(return_value="a" * 40)
         assert await _served_project(harness.app) == "lane@lane"
 
@@ -2467,3 +2586,101 @@ class TestFollowSessionCwd:
         assert harness.app.bus is harness.opened[1]
         assert harness.opened[0].closed
         assert harness.app.bound_project == "lane@other"
+
+    async def test_a_rebase_that_stops_keeps_the_branchs_project(self, harness):
+        """HEAD is detached until it is done. Renaming the project for that long deleted its index
+        and bought every vector again, once on the way out and once on the way back."""
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        tree = harness.worktree
+        _git(tree, "switch", "-q", "-c", "topic")  # not the directory's name, which a detached HEAD falls back to
+        harness.move(tree)
+        await _follow_session_cwd(harness.app)
+        for branch, text in (("topic", "ours"), ("upstream", "theirs")):
+            if branch != "topic":
+                _git(tree, "switch", "-q", "-c", branch, "topic~1")
+            (tree / "f.txt").write_text(text)
+            _git(tree, "add", "f.txt")
+            _git(tree, "commit", "-q", "-m", text)
+        _git(tree, "switch", "-q", "topic")
+
+        with pytest.raises(subprocess.CalledProcessError):
+            _git(tree, "rebase", "-q", "upstream")
+        assert "ref:" not in (harness.main / ".git" / "worktrees" / "lane" / "HEAD").read_text()
+        await _follow_session_cwd(harness.app)
+        _git(tree, "rebase", "--abort")
+        await _follow_session_cwd(harness.app)
+
+        assert [b.project for b in harness.opened] == ["lane@topic"]
+
+    @pytest.mark.parametrize("shared", [True, False])
+    async def test_a_branch_switch_is_followed_without_a_session(self, harness, monkeypatch, shared):
+        """A shared server, or any client but Claude Code. Staying on the old name emptied every
+        search once the next cleanup deleted that project (``gc_worktree_projects``)."""
+        from code_atlas.server.mcp import _follow_session_cwd, _served_project
+
+        harness.move(harness.worktree)
+        await _follow_session_cwd(harness.app)
+        if shared:
+            harness.app.shared = True
+            harness.move(harness.main)  # one client's session, which the others must not feel
+        else:
+            monkeypatch.delenv("CLAUDE_PID")
+        harness.app.embed_down = True
+        _git(harness.worktree, "switch", "-q", "-c", "other")
+
+        for _ in range(2):
+            await _follow_session_cwd(harness.app)
+
+        assert [b.project for b in harness.opened] == ["lane@lane", "lane@other"], "moved exactly once"
+        assert harness.spawned[-1] == (harness.worktree, harness.opened[1])
+        assert harness.app.embed_down is False, "the new settings may name another service"
+        harness.app.graph.get_project_git_hash = AsyncMock(return_value="a" * 40)
+        assert await _served_project(harness.app) == "lane@other"
+
+    async def test_a_move_that_fails_leaves_the_server_working_where_it_was(self, harness, monkeypatch):
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        app = harness.app
+        app.daemon.stop = AsyncMock()
+        harness.ping.side_effect = ConnectionError("queue is down")
+        harness.move(harness.worktree)
+        with pytest.raises(ConnectionError):
+            await _follow_session_cwd(app)
+        await _follow_session_cwd(app)
+
+        assert len(harness.opened) == 1, "not retried on every poll"
+        assert harness.opened[0].closed
+        app.daemon.stop.assert_not_awaited()
+        assert (app.settings, app.bus, app.bound_project) == (app.launch_settings, harness.launch_bus, "repo")
+
+        harness.ping.side_effect = None
+        app.retry_move_after = 0.0
+        await _follow_session_cwd(app)
+        assert app.bound_project == "lane@lane"
+
+    async def test_a_shutdown_during_a_move_is_not_swallowed(self, harness):
+        """The poller kept polling, and the shutdown waited for it forever."""
+        from code_atlas.server.mcp import _follow_session_cwd
+
+        unwinding, unwound = asyncio.Event(), asyncio.Event()
+
+        async def catch_up():
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unwinding.set()
+                await unwound.wait()
+
+        indexing = harness.app.indexing_task = asyncio.create_task(catch_up())
+        await asyncio.sleep(0)
+        harness.move(harness.worktree)
+        poll = asyncio.create_task(_follow_session_cwd(harness.app))
+        await unwinding.wait()
+        poll.cancel()
+        unwound.set()
+        await asyncio.wait({poll, indexing})
+
+        assert poll.cancelled()
+        assert harness.spawned == []
+        assert harness.opened[0].closed

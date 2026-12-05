@@ -879,3 +879,27 @@ class TestExtractionKey:
         assert extraction_key(AtlasSettings(project_root=clean_env)) == extraction_key(
             AtlasSettings(project_root=other)
         )
+
+
+def test_a_worktree_keeps_its_name_while_a_bisect_detaches_its_head(tmp_path):
+    def git(cwd: Path, *args: str) -> None:
+        subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True
+        )
+
+    main, lane = tmp_path / "repo", tmp_path / "lane"
+    main.mkdir()
+    git(main, "init", "-q")
+    for _ in range(4):
+        git(main, "commit", "-q", "--allow-empty", "-m", "c")
+    git(main, "worktree", "add", "-q", str(lane), "-b", "feature/x")
+
+    git(lane, "bisect", "start", "HEAD", "HEAD~3")
+    assert derive_project_name(lane) == "lane@feature/x"
+    git(lane, "bisect", "reset")
+    assert derive_project_name(lane) == "lane@feature/x"
+
+    git(lane, "switch", "-q", "--detach")
+    assert derive_project_name(lane) == "lane@lane"
+    git(lane, "bisect", "start", "HEAD", "HEAD~3")
+    assert derive_project_name(lane) == "lane@lane", "it did not start on a branch"

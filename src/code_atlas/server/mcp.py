@@ -143,10 +143,8 @@ class AppContext:
     daemon: DaemonManager = field(default_factory=DaemonManager)
     resolved_root: Path | None = field(default=None, repr=False)
     roots_checked: bool = field(default=False, repr=False)
-    #: False when vectors cannot be compared at all: embeddings off, or another model's.
-    vector_enabled: bool = field(default=True, repr=False)
-    #: The embedding service did not answer at startup and has not since. `embed` is kept:
-    #: one server outlives many sessions over HTTP, so the service must be able to come back.
+    #: The embedding service did not answer last time. `embed` is kept: one server outlives
+    #: many sessions over HTTP, so the service must be able to come back.
     embed_down: bool = field(default=False, repr=False)
     embed_probe: asyncio.Task | None = field(default=None, repr=False)
     embed_probe_after: float = field(default=0.0, repr=False)
@@ -173,8 +171,9 @@ class AppContext:
     auto_index: bool = field(default=True, repr=False)
     started_at: float = field(default_factory=time.time, repr=False)
     switch_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
-    #: A root whose switch failed, not retried until the session moves somewhere else.
-    failed_root: Path | None = field(default=None, repr=False)
+    #: The (root, project) whose switch failed, and when it may be tried again.
+    failed_move: tuple[Path, str] | None = field(default=None, repr=False)
+    retry_move_after: float = field(default=0.0, repr=False)
     #: The (checkpoint, HEAD) whose stale details this session was already shown.
     stale_reported: tuple[str, str | None] | None = field(default=None, repr=False)
 
@@ -250,58 +249,47 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
     switch that kept the launch bus indexed the worktree through the launch checkout's
     streams, under the launch checkout's lease, and stood down every other session's indexer
     for a checkout this one no longer watched.
-    """
-    if app.indexing_task is not None:
-        app.indexing_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await app.indexing_task
-        app.indexing_task = None
-    await app.daemon.stop()
-    app.daemon = DaemonManager()
 
+    The new settings and bus come first: a config that does not parse or a queue that does not
+    answer must leave this server serving and indexing where it was.
+    """
     launch = app.launch_settings or app.settings
-    if app.root_queue is not None:
-        stack, app.root_queue = app.root_queue, None
-        await stack.aclose()
     new_project = derive_project_name(new_root)
     launch_project = app.launch_project or derive_project_name(launch.project_root)
-    if new_root == launch.project_root.resolve() and new_project == launch_project:
-        app.settings, app.bus = launch, app.launch_bus or app.bus
-    else:
-        app.settings = _settings_for_root(launch, new_root)
-        stack = AsyncExitStack()
-        try:
-            bus, _limiter = await stack.enter_async_context(
-                use_queue(app.settings, limiter=app.limiter, project_name=new_project)
+    new_queue = AsyncExitStack()
+    try:
+        if new_root == launch.project_root.resolve() and new_project == launch_project:
+            settings, bus = launch, app.launch_bus or app.bus
+        else:
+            settings = _settings_for_root(launch, new_root)
+            bus, _limiter = await new_queue.enter_async_context(
+                use_queue(settings, limiter=app.limiter, project_name=new_project)
             )
-        except BaseException:
-            await stack.aclose()
-            raise
-        app.root_queue, app.bus = stack, bus  # ty: ignore[invalid-assignment]
+            # A network queue connects on first use, and the new indexer gives up without one.
+            if app.auto_index and bus is not None:
+                await bus.ping()
+        if app.indexing_task is not None:
+            app.indexing_task.cancel()
+            # Not awaited itself: suppressing its cancellation would swallow our own, and the
+            # poller would carry on while the shutdown waits for it.
+            await asyncio.wait({app.indexing_task})
+            app.indexing_task = None
+        await app.daemon.stop()
+    except BaseException:
+        await new_queue.aclose()
+        raise
+    app.daemon = DaemonManager()
+    old_queue, app.root_queue = app.root_queue, new_queue
+    app.settings, app.bus = settings, bus  # ty: ignore[invalid-assignment]
     app.resolved_root = new_root
     app.bound_project = new_project
     app.staleness = StalenessChecker(new_root)
 
-    # Re-check embedding model match for new root. The backends -- and so the limiter --
-    # stay the process's; only the embed client, which holds no connection, is rebuilt.
-    if not app.settings.embeddings.enabled:
-        app.embed = None
-        app.vector_enabled = False
-    else:
-        app.embed = EmbedClient(app.settings.embeddings, limiter=app.limiter)
-        app.vector_enabled = True
-        # Per project, not database-wide: comparing against the database default
-        # disabled vector search for every project that was not the last one to
-        # index this shared store (ATL-135).
-        project_model = await app.graph.get_project_embedding_model(derive_project_name(app.settings.project_root))
-        if project_model is not None and project_model != app.settings.embeddings.model:
-            logger.warning(
-                "Embedding model mismatch after root switch (this project indexed under '{}', "
-                "current='{}'). Vector search disabled.",
-                project_model,
-                app.settings.embeddings.model,
-            )
-            app.vector_enabled = False
+    # The backends -- and so the limiter -- stay the process's; only the embed client, which
+    # holds no connection, is rebuilt. Its service may be another one, so it starts as up.
+    enabled = app.settings.embeddings.enabled
+    app.embed = EmbedClient(app.settings.embeddings, limiter=app.limiter) if enabled else None
+    app.embed_down = False
 
     # In the background, as at startup: a worktree's first index is a full one, and a
     # tool call must not wait minutes for it.
@@ -315,6 +303,8 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
         auto_index=app.auto_index,
         first_index_ready=asyncio.Event(),
     )
+    if old_queue is not None:
+        await old_queue.aclose()
 
 
 def _is_project_root(path: Path) -> bool:
@@ -328,9 +318,11 @@ def _is_project_root(path: Path) -> bool:
     return (path / "atlas.toml").is_file() or find_git_root(path) == path
 
 
-# How often the server re-reads where the session works, so indexing follows it into a
-# worktree without waiting for a tool call. A poll is one small file read.
+# How often the server re-reads where the session works and which branch that is, so indexing
+# follows without waiting for a tool call. A poll is a few small file reads.
 _FOLLOW_POLL_S = 5.0
+# How soon a switch that failed is tried again: the queue may have been down for a moment.
+_MOVE_RETRY_S = 60.0
 # A cwd record from before this server started is only trusted this far back: older, and it
 # may belong to a dead Claude Code process whose pid this one inherited.
 _CWD_RECORD_GRACE_S = 300.0
@@ -347,6 +339,32 @@ def _same_repository(a: Path, b: Path) -> bool:
     return (main_checkout(a) or a) == (main_checkout(b) or b)
 
 
+async def _move_to(app: AppContext, root: Path | None) -> None:
+    """Switch to *root* (``None``: the served one, under its current name) unless that is served already."""
+
+    def target() -> tuple[Path, str] | None:
+        to = root or app.settings.project_root.resolve()
+        if _serves(app, to):
+            return None
+        move = (to, derive_project_name(to))
+        return None if move == app.failed_move and time.monotonic() < app.retry_move_after else move
+
+    if target() is None:
+        return
+    async with app.switch_lock:
+        move = target()  # another caller may have moved meanwhile
+        if move is None:
+            return
+        logger.info("Moving to {} — serving and indexing {}", *move)
+        try:
+            await _switch_root(app, move[0])
+        except Exception:
+            app.failed_move, app.retry_move_after = move, time.monotonic() + _MOVE_RETRY_S
+            logger.exception("Could not switch to {} — staying on {}", move[1], _bound_project(app))
+            raise
+        app.failed_move = None
+
+
 async def _follow_session_cwd(app: AppContext) -> bool:
     """Re-root onto the checkout the session is working in, as its hooks recorded it.
 
@@ -357,31 +375,23 @@ async def _follow_session_cwd(app: AppContext) -> bool:
     ``.claude/worktrees/X`` is X -- and only within this repository: a server configured for
     one repository does not wander into another because the session looked at it.
 
+    Without a record, and always on a shared server, the checkout stays and only its name is
+    followed: a `git switch` in a worktree makes it another project, and the old one is deleted
+    by whichever indexer next cleans up (``gc_worktree_projects``).
+
     Returns whether there is a record at all; when there is, it outranks MCP roots.
     """
-    cwd = read_session_cwd(since=app.started_at - _CWD_RECORD_GRACE_S)
+    cwd = None if app.shared else read_session_cwd(since=app.started_at - _CWD_RECORD_GRACE_S)
     if cwd is None:
+        await _move_to(app, None)
         return False
     root = find_git_root(cwd)
     if root is None:
         return True
     root = root.resolve()
     launch = app.launch_settings or app.settings
-    if root == app.failed_root or _serves(app, root):
-        return True
-    if not _same_repository(root, launch.project_root.resolve()):
-        return True
-    async with app.switch_lock:
-        if _serves(app, root):
-            return True
-        logger.info("Session moved to {} — serving and indexing {}", root, derive_project_name(root))
-        try:
-            await _switch_root(app, root)
-        except Exception:
-            app.failed_root = root
-            logger.exception("Could not switch to {} — staying on {}", root, app.settings.project_root)
-            raise
-        app.failed_root = None
+    if _same_repository(root, launch.project_root.resolve()):
+        await _move_to(app, root)
     return True
 
 
@@ -392,20 +402,31 @@ async def _follow_session_cwd_forever(app: AppContext) -> None:
             await _follow_session_cwd(app)
 
 
+def _bound_project(app: AppContext) -> str:
+    """The project this server's indexer writes to.
+
+    Not re-derived from the root: a worktree's name carries its branch, so after a `git switch`
+    that names a project nobody indexes until the server has moved to it.
+    """
+    return app.bound_project or derive_project_name(app.settings.project_root)
+
+
 async def _served_project(app: AppContext) -> str:
     """The project a query defaults to.
 
     This checkout's -- unless it is a worktree the session just moved into whose first index
     has not finished, which is answered from the launch checkout until it has: a slightly
-    stale answer beats an empty one, the same trade the hooks make.
+    stale answer beats an empty one, the same trade the hooks make. A launch checkout that is a
+    worktree itself may be gone: a branch switch renames it, and the cleanup deletes the old name.
     """
-    name = derive_project_name(app.settings.project_root)
+    name = _bound_project(app)
     launch = app.launch_settings
     if launch is None or app.settings is launch:
         return name
     if await app.graph.get_project_git_hash(name) is not None:
         return name
-    return derive_project_name(launch.project_root)
+    fallback = app.launch_project or derive_project_name(launch.project_root)
+    return fallback if await app.graph.get_project_git_hash(fallback) is not None else name
 
 
 async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
@@ -438,7 +459,8 @@ async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
         return
 
     logger.info("MCP root differs from current root ({} → {}), switching…", current, root)
-    await _switch_root(app, root)
+    async with app.switch_lock:
+        await _switch_root(app, root)
 
 
 # ---------------------------------------------------------------------------
@@ -468,17 +490,16 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     forever. *require_index=False* (health_check, index_status) skips the wait so a
     caller can still see why other tools are blocked.
 
-    A shared server never moves: following one client's session or roots would change the
-    project under the others.
+    A shared server never leaves its checkout: following one client's session or roots would
+    change the project under the others.
     """
     app = _get_app_ctx(ctx)
-    if not app.shared:
-        try:
-            followed = await _follow_session_cwd(app)
-        except Exception:
-            followed = True  # logged; answer from where this server already is
-        if not followed:
-            await _maybe_update_root(app, ctx)
+    try:
+        followed = await _follow_session_cwd(app)
+    except Exception:
+        followed = True  # logged; answer from where this server already is
+    if not followed and not app.shared:
+        await _maybe_update_root(app, ctx)
     if require_index and app.needs_first_index and not app.first_index_ready.is_set():
         try:
             await asyncio.wait_for(app.first_index_ready.wait(), timeout=_INDEX_READY_TIMEOUT_S)
@@ -882,22 +903,55 @@ async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], 
             r["callees"] = st.callee_names
 
 
+async def _stored_model_mismatch(graph: GraphClient, settings: AtlasSettings, project: str) -> str | None:
+    """The model *project* was embedded under, when that is not the configured one.
+
+    Read per search, not remembered: `atlas index --reset-embeddings` runs in another process.
+    Per project, not database-wide: the database default is whoever indexed last (ATL-135).
+    """
+    stored = await graph.get_project_embedding_model(project)
+    return stored if stored is not None and stored != settings.embeddings.model else None
+
+
+async def _embed_query(app: AppContext, text: str) -> list[float]:
+    embed = app.embed
+    assert embed is not None  # callers check
+    try:
+        return await embed.embed_one(text)
+    except EmbeddingError:
+        # Each failure takes seconds of retries. The next hybrid search probes at once, so a
+        # single bad call costs one search its vectors. A root switch may have replaced the client.
+        if app.embed is embed and not app.embed_down:
+            app.embed_down, app.embed_probe_after = True, 0.0
+        raise
+
+
+@dataclass(frozen=True)
+class _QueryEmbedder:
+    """What hybrid search embeds its query with. It swallows a failure, so this records it."""
+
+    app: AppContext
+
+    async def embed_one(self, text: str) -> list[float]:
+        return await _embed_query(self.app, text)
+
+
 async def _probe_embedding_service(app: AppContext, embed: EmbedClient) -> None:
-    if await embed.health_check():
+    if await embed.health_check() and app.embed is embed:  # a root switch may have replaced it
         app.embed_down = False
-        logger.info("Embedding service is back — vector search enabled")
+        logger.info("Embedding service is back — searching with vectors again")
 
 
-def _hybrid_embed(app: AppContext) -> EmbedClient | None:
-    """The client for hybrid search's vector channel, or ``None`` to search without it.
+async def _hybrid_embedder(app: AppContext) -> _QueryEmbedder | None:
+    """The embedder for hybrid search's vector channel, or ``None`` to search without it.
 
     While the service is down this answers ``None`` at once and probes in the background:
     a probe retries for seconds, and the other channels should not wait for it.
     """
-    if not app.vector_enabled or app.embed is None:
+    if app.embed is None or await _stored_model_mismatch(app.graph, app.settings, _bound_project(app)):
         return None
     if not app.embed_down:
-        return app.embed
+        return _QueryEmbedder(app)
     probing = app.embed_probe is not None and not app.embed_probe.done()
     if not probing and time.monotonic() >= app.embed_probe_after:
         app.embed_probe_after = time.monotonic() + _EMBED_PROBE_COOLDOWN_S
@@ -963,11 +1017,11 @@ def create_mcp_server(  # noqa: PLR0915
     stand by (see ``DaemonManager.start``).
 
     *shared* is for every transport but stdio: one process, and so one ``AppContext``,
-    serves all clients. It stays on the project it was started in.
+    serves all clients. It stays on the checkout it was started in.
     """
 
     @asynccontextmanager
-    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
+    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0915
         init_telemetry(settings.observability, role="mcp", project=derive_project_name(settings.project_root))
 
         # Declared type stays GraphClient (the network backend) — SqliteGraphClient
@@ -1015,31 +1069,26 @@ def create_mcp_server(  # noqa: PLR0915
             server.remove_tool("find_communities")
 
         # Embedding setup — skipped entirely in lightweight mode
-        vector_enabled = True
         embed: EmbedClient | None = None
         embed_down = settings.embeddings.enabled
         if not settings.embeddings.enabled:
-            vector_enabled = False
             logger.info("Lightweight mode: embeddings disabled, vector search unavailable")
         else:
-            stored_config = await graph.get_embedding_config()
-            if stored_config is not None:
-                stored_model, _stored_dim = stored_config
-                if stored_model != settings.embeddings.model:
-                    if strict:
-                        await graph.close()
-                        msg = (
-                            f"Embedding model mismatch: stored='{stored_model}', "
-                            f"configured='{settings.embeddings.model}'. "
-                            "Refusing to start in strict mode. Run 'atlas index --reset-embeddings' to re-embed."
-                        )
-                        raise RuntimeError(msg)
-                    logger.warning(
-                        "Embedding model mismatch (stored='{}', current='{}'). Vector search disabled.",
-                        stored_model,
-                        settings.embeddings.model,
+            stored_model = await _stored_model_mismatch(graph, settings, derive_project_name(settings.project_root))
+            if stored_model is not None:
+                if strict:
+                    await graph.close()
+                    msg = (
+                        f"Embedding model mismatch: stored='{stored_model}', "
+                        f"configured='{settings.embeddings.model}'. "
+                        "Refusing to start in strict mode. Run 'atlas index --reset-embeddings' to re-embed."
                     )
-                    vector_enabled = False
+                    raise RuntimeError(msg)
+                logger.warning(
+                    "Embedding model mismatch (stored='{}', current='{}'). Searching without vectors until it is gone.",
+                    stored_model,
+                    settings.embeddings.model,
+                )
 
             # Implicit degradation: hybrid search skips the vector channel until it answers.
             embed = EmbedClient(settings.embeddings, limiter=backends.limiter)
@@ -1062,7 +1111,6 @@ def create_mcp_server(  # noqa: PLR0915
             limiter=backends.limiter,
             daemon=daemon,
             resolved_root=settings.project_root,
-            vector_enabled=vector_enabled,
             embed_down=embed_down,
             embed_probe_after=time.monotonic() + _EMBED_PROBE_COOLDOWN_S,
             shared=shared,
@@ -1106,9 +1154,7 @@ def create_mcp_server(  # noqa: PLR0915
             first_index_ready=first_index_ready,
         )
 
-        follower = None
-        if not shared:
-            follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
+        follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
 
         try:
             yield app_ctx
@@ -1688,14 +1734,17 @@ def _register_search_tools(mcp: MCPServer) -> None:
         if label and label not in NodeLabel:
             valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
             return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
-        if not app.vector_enabled:
-            if not app.settings.embeddings.enabled:
-                return _error(
-                    "Vector search unavailable — embeddings are disabled.",
-                    code="EMBEDDINGS_DISABLED",
-                )
+        if app.embed is None:
+            return _error("Vector search unavailable — embeddings are disabled.", code="EMBEDDINGS_DISABLED")
+        try:
+            stored_model = await _stored_model_mismatch(app.graph, app.settings, _bound_project(app))
+        except QueryTimeoutError as exc:
+            return _error(str(exc), code="QUERY_TIMEOUT")
+        if stored_model is not None:
             return _error(
-                "Vector search disabled: embedding model mismatch. Run 'atlas index --reset-embeddings' to re-embed.",
+                f"Vector search disabled: this project was embedded with '{stored_model}', but this server "
+                f"runs with '{app.settings.embeddings.model}'. If the configured model was changed after the "
+                "server started, restart the server. Otherwise run 'atlas index --reset-embeddings' to re-embed.",
                 code="MODEL_MISMATCH",
             )
         clamped = _clamp_limit(limit)
@@ -1704,12 +1753,10 @@ def _register_search_tools(mcp: MCPServer) -> None:
         resolved_scope = ",".join(resolved_projects)
 
         # Embed the query
-        assert app.embed is not None  # guaranteed by vector_enabled guard above
         try:
-            vector = await app.embed.embed_one(query)
+            vector = await _embed_query(app, query)
         except EmbeddingError as exc:
             return _error(f"Embedding service unavailable: {exc}", code="EMBED_ERROR")
-        app.embed_down = False
 
         t0 = time.monotonic()
         try:
@@ -1896,7 +1943,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
         try:
             results = await _hybrid_search(
                 graph=app.graph,
-                embed=_hybrid_embed(app),
+                embed=await _hybrid_embedder(app),
                 settings=app.settings.search,
                 query=query,
                 search_types=types,
@@ -2191,7 +2238,7 @@ def _register_knowledge_tools(mcp: MCPServer) -> None:
             return _error(str(exc), code="INDEX_REQUIRED")
         t0 = time.monotonic()
 
-        project_name = derive_project_name(app.settings.project_root)
+        project_name = _bound_project(app)
         vault_roots = [
             VaultRoot(path=app.settings.project_root / app.settings.knowledge.vault_path, project_name=project_name)
         ]
