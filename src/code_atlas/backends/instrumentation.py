@@ -59,6 +59,8 @@ if TYPE_CHECKING:
 
         def commit(self) -> Awaitable[None]: ...
 
+        def rollback(self) -> Awaitable[None]: ...
+
 
 # This proxy's own pass-through methods plus the timing helper, so `caller_name` walks
 # past them to the `SqliteGraphClient` method that actually issued the statement. Same
@@ -93,7 +95,7 @@ async def in_transaction() -> AsyncIterator[None]:
     """Mark statements issued inside this block as transactional.
 
     Async so it composes on one line with the client's write lock
-    (``async with self._write_lock, _txn():``) rather than forcing another level of
+    (``async with self._write_transaction(), _txn():``) rather than forcing another level of
     indentation through eight multi-statement blocks.
     """
     token = IN_TX.set(True)
@@ -271,6 +273,10 @@ class TimedConnection:
         """
         with _timed_sql("write_tx" if IN_TX.get() else "write"):
             await self._conn.commit()
+
+    async def rollback(self) -> None:
+        """Declared for the Protocol check, like ``commit``; untimed, as only a failed write gets here."""
+        await self._conn.rollback()
 
     async def close(self) -> None:
         """Explicit so lifecycle stays visible on the proxy (ADR-0038)."""

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from code_atlas.schema import SCHEMA_VERSION, NodeLabel, RelType
@@ -132,6 +134,21 @@ class TestCypherQuery:
         assert result["count"] >= 1
         names = [r["name"] for r in result["results"]]
         assert "my_function" in names
+
+    async def test_cypher_query_returns_paths_and_dates(self, app_ctx, seeded_graph):
+        """Neither is JSON. Both used to come back as a bare "Error executing tool cypher_query"."""
+        result = await _invoke_tool(
+            app_ctx,
+            "cypher_query",
+            query="MATCH p = (:Callable)-[:CALLS]->(:Callable) RETURN p, date('2026-01-02') AS d, "
+            "localDateTime('2026-01-02T03:04:05') AS t, duration('P1D') AS span",
+        )
+        row = json.loads(json.dumps(result["results"]))[0]
+        assert [n["_labels"][0] for n in row["p"]["nodes"]] == ["Callable", "Callable"]
+        assert [r["_type"] for r in row["p"]["relationships"]] == ["CALLS"]
+        assert row["d"] == "2026-01-02"
+        assert row["t"].startswith("2026-01-02T03:04:05")
+        assert isinstance(row["span"], str)
 
     async def test_cypher_query_rejects_writes(self, app_ctx, seeded_graph):
         result = await _invoke_tool(app_ctx, "cypher_query", query="CREATE (n:Foo {name: 'bar'})")

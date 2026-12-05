@@ -108,7 +108,7 @@ src/code_atlas/
 │   └── daemon.py        # Daemon lifecycle manager (watcher + pipeline)
 │
 └── server/
-    ├── mcp.py           # FastMCP server (tools for AI coding agents)
+    ├── mcp.py           # MCPServer server (tools for AI coding agents)
     └── health.py        # Infrastructure health checks + diagnostics
 ```
 
