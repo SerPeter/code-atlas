@@ -143,10 +143,8 @@ class AppContext:
     daemon: DaemonManager = field(default_factory=DaemonManager)
     resolved_root: Path | None = field(default=None, repr=False)
     roots_checked: bool = field(default=False, repr=False)
-    #: False when vectors cannot be compared at all: embeddings off, or another model's.
-    vector_enabled: bool = field(default=True, repr=False)
-    #: The embedding service did not answer at startup and has not since. `embed` is kept:
-    #: one server outlives many sessions over HTTP, so the service must be able to come back.
+    #: The embedding service did not answer last time. `embed` is kept: one server outlives
+    #: many sessions over HTTP, so the service must be able to come back.
     embed_down: bool = field(default=False, repr=False)
     embed_probe: asyncio.Task | None = field(default=None, repr=False)
     embed_probe_after: float = field(default=0.0, repr=False)
@@ -282,26 +280,11 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
     app.bound_project = new_project
     app.staleness = StalenessChecker(new_root)
 
-    # Re-check embedding model match for new root. The backends -- and so the limiter --
-    # stay the process's; only the embed client, which holds no connection, is rebuilt.
-    if not app.settings.embeddings.enabled:
-        app.embed = None
-        app.vector_enabled = False
-    else:
-        app.embed = EmbedClient(app.settings.embeddings, limiter=app.limiter)
-        app.vector_enabled = True
-        # Per project, not database-wide: comparing against the database default
-        # disabled vector search for every project that was not the last one to
-        # index this shared store (ATL-135).
-        project_model = await app.graph.get_project_embedding_model(derive_project_name(app.settings.project_root))
-        if project_model is not None and project_model != app.settings.embeddings.model:
-            logger.warning(
-                "Embedding model mismatch after root switch (this project indexed under '{}', "
-                "current='{}'). Vector search disabled.",
-                project_model,
-                app.settings.embeddings.model,
-            )
-            app.vector_enabled = False
+    # The backends -- and so the limiter -- stay the process's; only the embed client, which
+    # holds no connection, is rebuilt. Its service may be another one, so it starts as up.
+    enabled = app.settings.embeddings.enabled
+    app.embed = EmbedClient(app.settings.embeddings, limiter=app.limiter) if enabled else None
+    app.embed_down = False
 
     # In the background, as at startup: a worktree's first index is a full one, and a
     # tool call must not wait minutes for it.
@@ -392,6 +375,15 @@ async def _follow_session_cwd_forever(app: AppContext) -> None:
             await _follow_session_cwd(app)
 
 
+def _bound_project(app: AppContext) -> str:
+    """The project this server's indexer writes to.
+
+    Not re-derived from the root: a worktree's name carries its branch, so after a `git switch`
+    that names a project nobody indexes until the server moves to it, which a shared one never does.
+    """
+    return app.bound_project or derive_project_name(app.settings.project_root)
+
+
 async def _served_project(app: AppContext) -> str:
     """The project a query defaults to.
 
@@ -399,13 +391,13 @@ async def _served_project(app: AppContext) -> str:
     has not finished, which is answered from the launch checkout until it has: a slightly
     stale answer beats an empty one, the same trade the hooks make.
     """
-    name = derive_project_name(app.settings.project_root)
+    name = _bound_project(app)
     launch = app.launch_settings
     if launch is None or app.settings is launch:
         return name
     if await app.graph.get_project_git_hash(name) is not None:
         return name
-    return derive_project_name(launch.project_root)
+    return app.launch_project or derive_project_name(launch.project_root)
 
 
 async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
@@ -882,22 +874,60 @@ async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], 
             r["callees"] = st.callee_names
 
 
+async def _stored_model_mismatch(graph: GraphClient, settings: AtlasSettings, project: str) -> str | None:
+    """The model *project* was embedded under, when that is not the configured one.
+
+    Read per search, not remembered: `atlas index --reset-embeddings` runs in another process.
+    Per project, not database-wide: the database default is whoever indexed last (ATL-135).
+    """
+    stored = await graph.get_project_embedding_model(project)
+    return stored if stored is not None and stored != settings.embeddings.model else None
+
+
+async def _embed_query(app: AppContext, text: str) -> list[float]:
+    assert app.embed is not None  # callers check
+    try:
+        return await app.embed.embed_one(text)
+    except EmbeddingError:
+        # Each failure takes seconds of retries. The next hybrid search probes at once, so a
+        # single bad call costs one search its vectors.
+        if not app.embed_down:
+            app.embed_down, app.embed_probe_after = True, 0.0
+        raise
+
+
+@dataclass(frozen=True)
+class _QueryEmbedder:
+    """What hybrid search embeds its query with. It swallows a failure, so this records it."""
+
+    app: AppContext
+
+    async def embed_one(self, text: str) -> list[float]:
+        return await _embed_query(self.app, text)
+
+
 async def _probe_embedding_service(app: AppContext, embed: EmbedClient) -> None:
-    if await embed.health_check():
+    try:
+        # Not health_check: its text may be in the query cache, which answers for a dead service.
+        await embed.detect_dimension()
+    except Exception as exc:
+        logger.debug("Embedding service still unreachable: {}", exc)
+        return
+    if app.embed is embed:  # a root switch may have replaced it meanwhile
         app.embed_down = False
-        logger.info("Embedding service is back — vector search enabled")
+        logger.info("Embedding service is back — searching with vectors again")
 
 
-def _hybrid_embed(app: AppContext) -> EmbedClient | None:
-    """The client for hybrid search's vector channel, or ``None`` to search without it.
+async def _hybrid_embedder(app: AppContext) -> _QueryEmbedder | None:
+    """The embedder for hybrid search's vector channel, or ``None`` to search without it.
 
     While the service is down this answers ``None`` at once and probes in the background:
     a probe retries for seconds, and the other channels should not wait for it.
     """
-    if not app.vector_enabled or app.embed is None:
+    if app.embed is None or await _stored_model_mismatch(app.graph, app.settings, _bound_project(app)):
         return None
     if not app.embed_down:
-        return app.embed
+        return _QueryEmbedder(app)
     probing = app.embed_probe is not None and not app.embed_probe.done()
     if not probing and time.monotonic() >= app.embed_probe_after:
         app.embed_probe_after = time.monotonic() + _EMBED_PROBE_COOLDOWN_S
@@ -1015,31 +1045,26 @@ def create_mcp_server(  # noqa: PLR0915
             server.remove_tool("find_communities")
 
         # Embedding setup — skipped entirely in lightweight mode
-        vector_enabled = True
         embed: EmbedClient | None = None
         embed_down = settings.embeddings.enabled
         if not settings.embeddings.enabled:
-            vector_enabled = False
             logger.info("Lightweight mode: embeddings disabled, vector search unavailable")
         else:
-            stored_config = await graph.get_embedding_config()
-            if stored_config is not None:
-                stored_model, _stored_dim = stored_config
-                if stored_model != settings.embeddings.model:
-                    if strict:
-                        await graph.close()
-                        msg = (
-                            f"Embedding model mismatch: stored='{stored_model}', "
-                            f"configured='{settings.embeddings.model}'. "
-                            "Refusing to start in strict mode. Run 'atlas index --reset-embeddings' to re-embed."
-                        )
-                        raise RuntimeError(msg)
-                    logger.warning(
-                        "Embedding model mismatch (stored='{}', current='{}'). Vector search disabled.",
-                        stored_model,
-                        settings.embeddings.model,
+            stored_model = await _stored_model_mismatch(graph, settings, derive_project_name(settings.project_root))
+            if stored_model is not None:
+                if strict:
+                    await graph.close()
+                    msg = (
+                        f"Embedding model mismatch: stored='{stored_model}', "
+                        f"configured='{settings.embeddings.model}'. "
+                        "Refusing to start in strict mode. Run 'atlas index --reset-embeddings' to re-embed."
                     )
-                    vector_enabled = False
+                    raise RuntimeError(msg)
+                logger.warning(
+                    "Embedding model mismatch (stored='{}', current='{}'). Searching without vectors until it is gone.",
+                    stored_model,
+                    settings.embeddings.model,
+                )
 
             # Implicit degradation: hybrid search skips the vector channel until it answers.
             embed = EmbedClient(settings.embeddings, limiter=backends.limiter)
@@ -1062,7 +1087,6 @@ def create_mcp_server(  # noqa: PLR0915
             limiter=backends.limiter,
             daemon=daemon,
             resolved_root=settings.project_root,
-            vector_enabled=vector_enabled,
             embed_down=embed_down,
             embed_probe_after=time.monotonic() + _EMBED_PROBE_COOLDOWN_S,
             shared=shared,
@@ -1688,14 +1712,16 @@ def _register_search_tools(mcp: MCPServer) -> None:
         if label and label not in NodeLabel:
             valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
             return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
-        if not app.vector_enabled:
-            if not app.settings.embeddings.enabled:
-                return _error(
-                    "Vector search unavailable — embeddings are disabled.",
-                    code="EMBEDDINGS_DISABLED",
-                )
+        if app.embed is None:
+            return _error("Vector search unavailable — embeddings are disabled.", code="EMBEDDINGS_DISABLED")
+        try:
+            stored_model = await _stored_model_mismatch(app.graph, app.settings, _bound_project(app))
+        except QueryTimeoutError as exc:
+            return _error(str(exc), code="QUERY_TIMEOUT")
+        if stored_model is not None:
             return _error(
-                "Vector search disabled: embedding model mismatch. Run 'atlas index --reset-embeddings' to re-embed.",
+                f"Vector search disabled: this project was embedded with '{stored_model}', but "
+                f"'{app.settings.embeddings.model}' is configured. Run 'atlas index --reset-embeddings' to re-embed.",
                 code="MODEL_MISMATCH",
             )
         clamped = _clamp_limit(limit)
@@ -1704,12 +1730,10 @@ def _register_search_tools(mcp: MCPServer) -> None:
         resolved_scope = ",".join(resolved_projects)
 
         # Embed the query
-        assert app.embed is not None  # guaranteed by vector_enabled guard above
         try:
-            vector = await app.embed.embed_one(query)
+            vector = await _embed_query(app, query)
         except EmbeddingError as exc:
             return _error(f"Embedding service unavailable: {exc}", code="EMBED_ERROR")
-        app.embed_down = False
 
         t0 = time.monotonic()
         try:
@@ -1896,7 +1920,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
         try:
             results = await _hybrid_search(
                 graph=app.graph,
-                embed=_hybrid_embed(app),
+                embed=await _hybrid_embedder(app),
                 settings=app.settings.search,
                 query=query,
                 search_types=types,
@@ -2191,7 +2215,7 @@ def _register_knowledge_tools(mcp: MCPServer) -> None:
             return _error(str(exc), code="INDEX_REQUIRED")
         t0 = time.monotonic()
 
-        project_name = derive_project_name(app.settings.project_root)
+        project_name = _bound_project(app)
         vault_roots = [
             VaultRoot(path=app.settings.project_root / app.settings.knowledge.vault_path, project_name=project_name)
         ]
