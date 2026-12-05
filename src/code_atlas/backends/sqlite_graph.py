@@ -43,10 +43,12 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import functools
 import json
 import struct
 from collections import defaultdict
-from typing import TYPE_CHECKING, Any, Self
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, Any, Concatenate, Self
 
 import aiosqlite
 import sqlite_vec
@@ -122,8 +124,9 @@ from code_atlas.search.engine import matches_test_pattern
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import Collection, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
     from pathlib import Path
+    from types import CoroutineType
 
     from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
     from code_atlas.parsing.detectors import PropertyEnrichment
@@ -667,6 +670,23 @@ async def _delete_stub_if_unimported(conn: Any, uid: str) -> None:
         await conn.execute("DELETE FROM nodes WHERE uid = ?", (uid,))
 
 
+def _exclusive_write[**P, R](
+    method: Callable[Concatenate[SqliteGraphClient, P], Awaitable[R]],
+) -> Callable[Concatenate[SqliteGraphClient, P], CoroutineType[Any, Any, R]]:
+    """Run a whole client method inside ``_write_transaction``.
+
+    For every public method that commits, unless it takes the lock itself. The lock is not
+    reentrant, so a method marked with this must not call another one that is.
+    """
+
+    @functools.wraps(method)
+    async def wrapper(self: SqliteGraphClient, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        async with self._write_transaction():
+            return await method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class SqliteGraphClient:
     """Async SQLite-backed graph store — drop-in fallback for :class:`~code_atlas.graph.client.GraphClient`.
 
@@ -700,10 +720,9 @@ class SqliteGraphClient:
         self._owns_conn = conn is None
         self._timed: TimedConnection | None = None
         self._connect_lock = asyncio.Lock()
-        # Serializes the read-classify-write sequences in upsert_*: aiosqlite
-        # funnels everything through one worker thread, but a multi-statement
-        # logical operation still needs to run without another coroutine's
-        # statements interleaving between its read and its write.
+        # Held by every writer, through `_write_transaction`. aiosqlite funnels
+        # statements through one worker thread, but coroutines still interleave
+        # between statements, and the transaction belongs to the connection.
         self._write_lock = asyncio.Lock()
 
     @property
@@ -734,6 +753,27 @@ class SqliteGraphClient:
             # tomorrow is instrumented without anyone remembering to instrument it.
             self._timed = TimedConnection(self._conn)
         return self._timed
+
+    @asynccontextmanager
+    async def _write_transaction(self) -> AsyncIterator[None]:
+        """Hold the connection's one transaction for a single writer, start to finish.
+
+        Exclusive even for a lone statement, because a commit acts on the connection:
+        it makes durable whatever another coroutine has half-written, and it fails with
+        "cannot commit transaction - SQL statements in progress" while another
+        coroutine's ``UPDATE ... RETURNING`` has rows left to read. An unfinished SELECT
+        does not block a commit, so readers stay outside the lock.
+
+        Rolls back on failure and on cancellation, or the next writer's commit would save
+        the leftovers. Safe only because no writer works outside this lock.
+        """
+        conn = await self._get_conn()
+        async with self._write_lock:
+            try:
+                yield
+            except BaseException:
+                await conn.rollback()
+                raise
 
     async def ping(self) -> bool:
         """Health check — returns True if the local database is reachable."""
@@ -1023,6 +1063,7 @@ class SqliteGraphClient:
         if rebuilt:
             logger.info("Re-keyed {} FTS document(s) by rowid (BM25 deletes no longer scan)", rebuilt)
 
+    @_exclusive_write
     async def ensure_schema(self, *, force_drop_embeddings: bool = False) -> None:  # noqa: ARG002  # parity with GraphClient.ensure_schema; see docstring
         """Apply or migrate the graph schema.
 
@@ -1080,6 +1121,9 @@ class SqliteGraphClient:
                 f"Downgrade is not supported — update your Code Atlas installation."
             )
             raise RuntimeError(msg)
+        # The version row is written after the DDL's own commits. Left open, it would be
+        # undone by the first later write to fail.
+        await conn.commit()
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -1350,7 +1394,7 @@ class SqliteGraphClient:
         relationships: list[ParsedRelationship],
     ) -> UpsertResult:
         conn = await self._get_conn()
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             old_data = await self._get_file_content_hashes(conn, project_name, file_path)
             fc = _classify_file_delta(old_data, entities, _strip_uid)
 
@@ -1386,7 +1430,7 @@ class SqliteGraphClient:
         if not file_data:
             return {}
         conn = await self._get_conn()
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             if rels_only:
                 # See GraphClient.upsert_batch_entities for why this pass classifies to
                 # nothing and why new_file_paths is empty.
@@ -1417,6 +1461,7 @@ class SqliteGraphClient:
             await conn.commit()
             return classification.per_file_results
 
+    @_exclusive_write
     async def delete_file_entities(self, project_name: str, file_path: str) -> list[str]:
         conn = await self._get_conn()
         old_data = await self._get_file_content_hashes(conn, project_name, file_path)
@@ -1482,6 +1527,7 @@ class SqliteGraphClient:
                         (r.from_qualified_name, target[0], name_rel_type),
                     )
 
+    @_exclusive_write
     async def resolve_doc_links(self, project_name: str, doc_rels: list[ParsedRelationship]) -> None:
         """Simplified port of ``GraphClient.resolve_doc_links`` — per-relationship
         matching instead of batched queries; same never-multi-link discipline (an
@@ -1608,6 +1654,7 @@ class SqliteGraphClient:
 
     # -- Project / package -----------------------------------------------------
 
+    @_exclusive_write
     async def merge_project_node(self, project_name: str, **metadata: Any) -> None:
         conn = await self._get_conn()
         await conn.execute(
@@ -1619,6 +1666,7 @@ class SqliteGraphClient:
         )
         await conn.commit()
 
+    @_exclusive_write
     async def update_project_metadata(self, project_name: str, **metadata: Any) -> None:
         if not metadata:
             return
@@ -1737,6 +1785,7 @@ class SqliteGraphClient:
             project_name,
         )
 
+    @_exclusive_write
     async def delete_project_data(self, project_name: str) -> None:
         conn = await self._get_conn()
         cur = await conn.execute("SELECT uid FROM nodes WHERE project_name = ?", (project_name,))
@@ -1776,6 +1825,7 @@ class SqliteGraphClient:
                 result[fp] = props.get(prop)
         return result
 
+    @_exclusive_write
     async def _set_batch_file_prop(self, project_name: str, values: dict[str, str], prop: str) -> None:
         """Write one gate property onto the file-level nodes."""
         conn = await self._get_conn()
@@ -1807,6 +1857,7 @@ class SqliteGraphClient:
             return
         await self._set_batch_file_prop(project_name, rels_hashes, "rels_hash")
 
+    @_exclusive_write
     async def merge_package_node(self, project_name: str, qualified_name: str, name: str, file_path: str) -> None:
         conn = await self._get_conn()
         uid = f"{project_name}:{qualified_name}"
@@ -1819,6 +1870,7 @@ class SqliteGraphClient:
         )
         await conn.commit()
 
+    @_exclusive_write
     async def merge_package_batch(self, project_name: str, packages: list[tuple[str, str, str]]) -> None:
         if not packages:
             return
@@ -1841,6 +1893,7 @@ class SqliteGraphClient:
         )
         await conn.commit()
 
+    @_exclusive_write
     async def create_contains_edge(self, from_uid: str, to_uid: str) -> None:
         conn = await self._get_conn()
         await conn.execute(
@@ -1921,6 +1974,7 @@ class SqliteGraphClient:
         name_to_typedefs = await self._name_to_typedefs(project_name)
         return lookup, name_to_typedefs
 
+    @_exclusive_write
     async def resolve_imports(self, project_name: str, import_rels: list[ParsedRelationship]) -> ReplayableRels:
         """Simplified vs. ``GraphClient.resolve_imports`` — no Python dotted-prefix
         fallback for re-exported names. The exact match, the ``cmp.`` alias widening and
@@ -2037,6 +2091,7 @@ class SqliteGraphClient:
         )
         return ReplayableRels(stale_candidates=inexact)
 
+    @_exclusive_write
     async def resolve_config_refs(self, project_name: str, ref_rels: list[ParsedRelationship]) -> None:
         """Full-parity port of ``GraphClient.resolve_config_refs``.
 
@@ -2089,6 +2144,7 @@ class SqliteGraphClient:
             len(plan.file_nodes),
         )
 
+    @_exclusive_write
     async def gc_orphaned_reference_nodes(self) -> int:
         """Mirror of ``GraphClient.gc_orphaned_reference_nodes`` — see it for why
         incoming-edge count is a reference count and when this is safe to run.
@@ -2128,6 +2184,7 @@ class SqliteGraphClient:
             logger.debug("GC swept {} orphaned reference node(s)", total)
         return total
 
+    @_exclusive_write
     async def resolve_calls(
         self,
         project_name: str,
@@ -2264,6 +2321,7 @@ class SqliteGraphClient:
             project_roots=project_roots,
         )
 
+    @_exclusive_write
     async def resolve_anchors(  # noqa: PLR0912
         self, anchor_rels: list[ParsedRelationship], *, lookup: _AnchorLookup | None = None
     ) -> None:
@@ -2330,6 +2388,7 @@ class SqliteGraphClient:
         total_unresolved = sum(len(v) for v in unresolved_by_note.values())
         logger.debug("Resolved {} anchor edges ({} unresolved)", len(resolved), total_unresolved)
 
+    @_exclusive_write
     async def invalidate_stale_anchors(self, changed_uids: set[str]) -> int:
         if not changed_uids:
             return 0
@@ -2377,6 +2436,7 @@ class SqliteGraphClient:
                 by_key[key].append((rank, uid))
         return _CitationLookup(by_key=dict(by_key))
 
+    @_exclusive_write
     async def resolve_citations(
         self,
         project_name: str,
@@ -2476,6 +2536,7 @@ class SqliteGraphClient:
             total_unresolved,
         )
 
+    @_exclusive_write
     async def resolve_value_references(self, project_name: str, ref_rels: list[ParsedRelationship]) -> None:
         """Same-file only. The import-scope pass is Memgraph-side: it walks the
         referring module's IMPORTS edges, which this schema has no cheap join for."""
@@ -2509,6 +2570,7 @@ class SqliteGraphClient:
         _ = project_name
         return 0
 
+    @_exclusive_write
     async def resolve_inherits(self, project_name: str, inherit_rels: list[ParsedRelationship]) -> None:
         """In-project TypeDef wins; otherwise an imported ExternalSymbol of that name."""
         if not inherit_rels:
@@ -2534,6 +2596,7 @@ class SqliteGraphClient:
                 )
         await conn.commit()
 
+    @_exclusive_write
     async def resolve_type_refs(  # noqa: PLR0912
         self,
         project_name: str,
@@ -2617,6 +2680,7 @@ class SqliteGraphClient:
         logger.debug("Resolved {} USES_TYPE edges ({} unresolved)", len(edges), len(replay.unresolved))
         return replay
 
+    @_exclusive_write
     async def resolve_member_defines(  # noqa: PLR0912
         self,
         project_name: str,
@@ -2688,6 +2752,7 @@ class SqliteGraphClient:
         await conn.commit()
         logger.debug("Resolved {} member DEFINES edges ({} fell back to module)", len(type_edges), len(module_edges))
 
+    @_exclusive_write
     async def classify_external_package_provenance(self, project_name: str) -> dict[str, int]:
         """Mirror of ``GraphClient.classify_external_package_provenance`` -- see that docstring."""
         conn = await self._get_conn()
@@ -2794,6 +2859,7 @@ class SqliteGraphClient:
             for (pkg, ecosystem), projects in ranked[:limit]
         ]
 
+    @_exclusive_write
     async def upsert_external_stubs(
         self,
         project_name: str,
@@ -2868,6 +2934,7 @@ class SqliteGraphClient:
         )
         return {row[0].removeprefix("ext/"): row[1] for row in await cur.fetchall()}
 
+    @_exclusive_write
     async def update_external_package_versions(self, project_name: str, versions: dict[str, str]) -> None:
         """Mirror of ``GraphClient.update_external_package_versions`` — the version lives
         on ``Project -[DEPENDS_ON]-> ExternalPackage`` (v18), not on the package node.
@@ -2945,7 +3012,7 @@ class SqliteGraphClient:
         await cur.close()
 
         written = 0
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             for table_uid, stub_uid, qn in stubs:
                 obj = qn[len(_WAREHOUSE_PREFIX) :].strip().lower()
                 candidates = by_name.get(obj, set())
@@ -2979,6 +3046,7 @@ class SqliteGraphClient:
             await conn.commit()
         return written
 
+    @_exclusive_write
     async def resolve_cross_project_imports(self, project_names: list[str]) -> int:
         # The int is a debug figure and deliberately not compared with Memgraph's --
         # this backend counts importer edges actually rewritten, Memgraph counts resolved
@@ -3081,6 +3149,7 @@ class SqliteGraphClient:
         )
         return rewired
 
+    @_exclusive_write
     async def create_depends_on_edges(self, project_names: list[str]) -> int:
         if len(project_names) < 2:
             return 0
@@ -3116,6 +3185,7 @@ class SqliteGraphClient:
         logger.debug("Created {} DEPENDS_ON edge(s) between projects", len(rows))
         return len(rows)
 
+    @_exclusive_write
     async def apply_property_enrichments(self, enrichments: list[PropertyEnrichment]) -> None:
         items = [(e.qualified_name, _dumps(e.properties)) for e in enrichments if e.properties]
         if not items:
@@ -3156,7 +3226,7 @@ class SqliteGraphClient:
 
     async def set_project_embedding_model(self, project: str, model: str) -> None:
         conn = await self._get_conn()
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             await conn.execute(
                 "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (f"embedding_model:{project}", model),
@@ -3170,6 +3240,7 @@ class SqliteGraphClient:
         await cur.close()
         return {k.split(":", 1)[1]: v for k, v in rows}
 
+    @_exclusive_write
     async def set_embedding_config(self, model: str, dimension: int) -> None:
         conn = await self._get_conn()
         await self._upsert_meta(conn, "embedding_model", model)
@@ -3295,6 +3366,7 @@ class SqliteGraphClient:
         rowid, label = row
         await self._sync_vector_rows(conn, {label: [(rowid, blob)]})
 
+    @_exclusive_write
     async def write_embeddings(
         self,
         items: list[tuple[str, list[float]]],
@@ -3311,6 +3383,7 @@ class SqliteGraphClient:
             await self._write_embedding_row(conn, uid, blob)
         await conn.commit()
 
+    @_exclusive_write
     async def write_embed_hashes(
         self,
         items: list[tuple[str, str]],
@@ -3351,6 +3424,7 @@ class SqliteGraphClient:
                     result[uid] = json.loads(lines)
         return result
 
+    @_exclusive_write
     async def write_embed_lines(
         self,
         items: list[tuple[str, list[str]]],
@@ -3383,8 +3457,8 @@ class SqliteGraphClient:
         # middle of another writer's transaction. It was safe only because the embed
         # consumer happened to serialise its callers; that is the consumer's concurrency
         # policy, not this backend's durability guarantee, and the two must not be the
-        # same knob. Every other writer here already takes this lock.
-        async with self._write_lock, _txn():
+        # same knob.
+        async with self._write_transaction(), _txn():
             props = {"embed_hash": "", "embed_model": model} if model else {"embed_hash": ""}
             # RETURNING, so the row is located once. The version this replaces followed
             # every UPDATE with `SELECT rowid, labels FROM nodes WHERE uid = ?` to find
@@ -3469,7 +3543,7 @@ class SqliteGraphClient:
         await cur.close()
         affected.update(note_uids)
 
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             for uid in sorted(affected):
                 cur = await conn.execute(
                     "SELECT from_uid FROM edges WHERE rel_type = 'SUPERSEDES' AND to_uid = ? LIMIT 1", (uid,)
@@ -3506,6 +3580,7 @@ class SqliteGraphClient:
             await conn.commit()
         return len(affected)
 
+    @_exclusive_write
     async def clear_embeddings(self, project: str | None = None) -> int:
         """Strip vectors for one project, or the whole store when *project* is None.
 
@@ -3598,7 +3673,7 @@ class SqliteGraphClient:
         unique = list(dict.fromkeys(uids))
         conn = await self._get_conn()
         cleared = 0
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             for chunk in _chunks(unique):
                 if not chunk:
                     continue
@@ -3823,7 +3898,7 @@ class SqliteGraphClient:
         if not items:
             return
         conn = await self._get_conn()
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             for item in items:
                 props: dict[str, Any] = {
                     "parent_uid": item.parent_uid,
@@ -3852,7 +3927,7 @@ class SqliteGraphClient:
         if not parent_uids:
             return
         conn = await self._get_conn()
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             await self._delete_chunk_uids(conn, await self._chunk_uids_of(conn, parent_uids))
             await conn.commit()
 
@@ -3871,7 +3946,7 @@ class SqliteGraphClient:
         await cur.close()
         if not dead:
             return 0
-        async with self._write_lock, _txn():
+        async with self._write_transaction(), _txn():
             await self._delete_chunk_uids(conn, dead)
             await conn.commit()
         return len(dead)
@@ -3969,6 +4044,7 @@ class SqliteGraphClient:
     async def get_text_index_info(self) -> list[dict[str, Any]]:
         return [{"index_type": "fts5", "label": spec.label.value, "name": spec.name} for spec in TEXT_INDICES]
 
+    @_exclusive_write
     async def rebuild_vector_indices(self, dimension: int) -> None:
         conn = await self._get_conn()
         for spec in build_vector_index_specs(self._dimension):
@@ -5294,6 +5370,7 @@ class SqliteGraphClient:
 
     # -- Git signals write path (indexing/git_signals.py) -------------------------
 
+    @_exclusive_write
     async def write_git_file_signals(self, project_name: str, label: str, items: list[dict[str, Any]]) -> int:
         if not items:
             return 0
@@ -5321,6 +5398,7 @@ class SqliteGraphClient:
         await conn.commit()
         return matched
 
+    @_exclusive_write
     async def write_co_change_edges(self, project_name: str, pairs: list[dict[str, Any]]) -> int:
         if not pairs:
             return 0
