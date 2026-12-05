@@ -965,6 +965,19 @@ def _git_changed_files(project_root: Path, from_hash: str) -> list[tuple[str, st
 # ---------------------------------------------------------------------------
 
 
+def _git_common_dir(git_dir: Path) -> Path:
+    """Where *git_dir*'s refs live: its ``commondir`` target in a linked worktree, else itself.
+
+    A linked worktree's private dir (``.git/worktrees/<name>``) holds only per-worktree state
+    such as ``HEAD``; branches and ``packed-refs`` are shared, in the dir ``commondir`` names.
+    """
+    try:
+        common = (git_dir / "commondir").read_text(encoding="utf-8").strip()
+    except OSError:
+        return git_dir
+    return (git_dir / common).resolve() if common else git_dir
+
+
 def _read_git_head(project_root: Path) -> str | None:  # noqa: PLR0911
     """Read the current git HEAD hash without spawning a subprocess.
 
@@ -974,7 +987,8 @@ def _read_git_head(project_root: Path) -> str | None:  # noqa: PLR0911
     - Returns ``None`` for non-git directories or on any read error.
 
     Supports linked worktrees (where ``.git`` is a file pointing to the
-    real git directory).
+    real git directory). ``HEAD`` is per-worktree, but the branch it names --
+    loose ref and ``packed-refs`` alike -- lives in the common dir.
     """
     git_dir = resolve_git_dir(project_root)
     if git_dir is None:
@@ -983,6 +997,7 @@ def _read_git_head(project_root: Path) -> str | None:  # noqa: PLR0911
         head_content = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
     except OSError:
         return None
+    refs_dir = _git_common_dir(git_dir)
 
     # Detached HEAD — raw 40-char hex
     if _GIT_HEX_RE.match(head_content):
@@ -993,7 +1008,7 @@ def _read_git_head(project_root: Path) -> str | None:  # noqa: PLR0911
         return None
 
     ref_path = head_content[5:].strip()
-    ref_file = git_dir / ref_path.replace("/", os.sep)
+    ref_file = refs_dir / ref_path.replace("/", os.sep)
 
     # Try loose ref file first
     try:
@@ -1002,7 +1017,7 @@ def _read_git_head(project_root: Path) -> str | None:  # noqa: PLR0911
         pass
 
     # Fall back to packed-refs
-    packed_refs = git_dir / "packed-refs"
+    packed_refs = refs_dir / "packed-refs"
     try:
         for raw_line in packed_refs.read_text(encoding="utf-8").splitlines():
             stripped = raw_line.strip()
@@ -1073,7 +1088,7 @@ class StalenessChecker:
             head_content = head_file.read_text(encoding="utf-8").strip()
             if head_content.startswith("ref: "):
                 ref_rel = head_content[5:].strip()
-                ref_path = git_dir / ref_rel.replace("/", os.sep)
+                ref_path = _git_common_dir(git_dir) / ref_rel.replace("/", os.sep)
         except OSError:
             pass
 
