@@ -17,6 +17,7 @@ import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.backends.sqlite_queue import SqliteEventBus
+from code_atlas.search.ratelimit import SqliteRateLimiter
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -44,3 +45,17 @@ async def test_a_failed_open_leaves_no_thread_and_can_be_retried(
 
     assert await client.ping()
     await client.close()
+
+
+async def test_a_rate_limiter_that_cannot_open_leaves_no_thread(tmp_path: Path) -> None:
+    """It carries on unpaced and tries again later, so each attempt would leave another thread."""
+    path = tmp_path / "ratelimit.sqlite3"
+    path.write_bytes(b"not a database" * 100)
+    threads = set(threading.enumerate())
+
+    with pytest.raises(aiosqlite.DatabaseError):
+        await SqliteRateLimiter(path)._get_conn()
+
+    for thread in set(threading.enumerate()) - threads:
+        thread.join(timeout=5)
+    assert set(threading.enumerate()) == threads
