@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from code_atlas.schema import SCHEMA_VERSION, NodeLabel, RelType
@@ -133,6 +135,21 @@ class TestCypherQuery:
         names = [r["name"] for r in result["results"]]
         assert "my_function" in names
 
+    async def test_cypher_query_returns_paths_and_dates(self, app_ctx, seeded_graph):
+        """Neither is JSON. Both used to come back as a bare "Error executing tool cypher_query"."""
+        result = await _invoke_tool(
+            app_ctx,
+            "cypher_query",
+            query="MATCH p = (:Callable)-[:CALLS]->(:Callable) RETURN p, date('2026-01-02') AS d, "
+            "localDateTime('2026-01-02T03:04:05') AS t, duration('P1D') AS span",
+        )
+        row = json.loads(json.dumps(result["results"]))[0]
+        assert [n["_labels"][0] for n in row["p"]["nodes"]] == ["Callable", "Callable"]
+        assert [r["_type"] for r in row["p"]["relationships"]] == ["CALLS"]
+        assert row["d"] == "2026-01-02"
+        assert row["t"].startswith("2026-01-02T03:04:05")
+        assert isinstance(row["span"], str)
+
     async def test_cypher_query_rejects_writes(self, app_ctx, seeded_graph):
         result = await _invoke_tool(app_ctx, "cypher_query", query="CREATE (n:Foo {name: 'bar'})")
         assert result["code"] == "WRITE_REJECTED"
@@ -168,6 +185,41 @@ class TestCypherQuery:
         """An actual (unquoted) write keyword must still be rejected."""
         result = await _invoke_tool(app_ctx, "cypher_query", query="MATCH (n) WHERE n.name = 'x' SET n.name = 'y'")
         assert result["code"] == "WRITE_REJECTED"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) WHERE n.name = 'it\\'s // set' RETURN n.name AS name",
+            "MATCH (n) /* don't SET anything */ RETURN n.name AS name",
+            "// who calls it?\r\nMATCH (n) RETURN n.name AS name",
+            "MATCH (n) RETURN n.name AS `set`",
+            "MATCH (a)-[call:CALLS*1..3]->(b) RETURN b.name AS name",
+            "MATCH (n) RETURN count(n) AS call ORDER BY call DESC",
+            "MATCH (n) CALL { WITH n RETURN n.name AS x } RETURN x",
+            "CALL mg.procedures() YIELD name RETURN name",
+            "RETURN text.indexOf('abc', 'b') AS i",
+        ],
+    )
+    async def test_cypher_query_runs_reads_the_write_check_must_not_refuse(self, app_ctx, seeded_graph, query):
+        result = await _invoke_tool(app_ctx, "cypher_query", query=query)
+        assert "error" not in result
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) /* ' */ SET n.pwned = 1 RETURN n",
+            "MATCH (n) WHERE 1 //**/ 1 = 1 SET n.pwned = 1 RETURN n \r LIMIT 5",
+            "MATCH (n) WHERE 5 = 5SET n.pwned = 1 RETURN n",
+            "MATCH (n) CALL `create.set_property`(n, 'pwned', 1) YIELD node RETURN node",
+        ],
+    )
+    async def test_cypher_query_refuses_writes_memgraph_would_run(self, app_ctx, seeded_graph, query):
+        """The control matters: each of these is a real write to Memgraph, not just odd text."""
+        assert (await _invoke_tool(app_ctx, "cypher_query", query=query))["code"] == "WRITE_REJECTED"
+        count = "MATCH (n) WHERE n.pwned = 1 RETURN count(n) AS c"
+        assert (await app_ctx.graph.execute(count))[0]["c"] == 0
+        await app_ctx.graph.execute(query)
+        assert (await app_ctx.graph.execute(count))[0]["c"] > 0
 
     async def test_cypher_query_truncated_true_when_more_matches_than_limit(self, app_ctx, graph_client):
         await graph_client.ensure_schema()
@@ -513,7 +565,7 @@ class TestValidateCypherExplain:
         assert result["valid"] is True
 
     async def test_invalid_syntax_with_explain(self, app_ctx, seeded_graph):
-        result = await _invoke_tool(app_ctx, "validate_cypher", query="MATCHX (n) RETURN n LIMIT 10")
+        result = await _invoke_tool(app_ctx, "validate_cypher", query="MATCH (n) WHEREX n.a = 1 RETURN n LIMIT 10")
         assert result["valid"] is False
         assert any("explain" in i["message"].lower() for i in result["issues"] if i["level"] == "error")
 

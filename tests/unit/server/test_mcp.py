@@ -9,7 +9,8 @@ from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.graph.client import GraphClient, QueryTimeoutError
@@ -62,12 +63,14 @@ from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, fi
 
 
 class _FakeRequestContext:
+    request = None  # stdio: no HTTP request behind the call
+
     def __init__(self, app_ctx: AppContext) -> None:
         self.lifespan_context = app_ctx
 
 
 class _FakeCtx:
-    """Minimal stand-in for mcp.server.fastmcp.Context."""
+    """Minimal stand-in for mcp.server.mcpserver.Context."""
 
     def __init__(self, app_ctx: AppContext) -> None:
         self.request_context = _FakeRequestContext(app_ctx)
@@ -78,7 +81,7 @@ _NO_CTX_TOOLS = frozenset({"schema_info", "get_usage_guide", "plan_search_strate
 
 async def _invoke_tool(app_ctx: AppContext, tool_name: str, **kwargs: Any) -> dict[str, Any]:
     """Invoke an MCP tool function directly, bypassing the MCP transport layer."""
-    server = FastMCP(name="test")
+    server = MCPServer(name="test")
     _register_node_tools(server)
     _register_query_tools(server)
     _register_search_tools(server)
@@ -768,6 +771,71 @@ class TestCypherQueryWriteKeywordGuard:
         assert result["code"] == "WRITE_REJECTED"
         graph.execute.assert_not_awaited()
 
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) /* ' */ SET n.x = 1 RETURN n",
+            "MATCH (n) // it's\n SET n.x = 1 RETURN n",
+            "MATCH (n) WITH n AS `it's` SET `it's`.x = 1 RETURN 1",
+            "MATCH (n) WHERE n.x = 5SET n.y = 1 RETURN n",
+            "MATCH (n) RETURN n /* ' SET n.x = 1",
+            "CALL mg.create_module_file('a.py', 'x') YIELD path RETURN path",
+            "CALL `mg`.`create_module_file`('a.py', 'x') YIELD path RETURN path",
+            "CALL/**/mg.create_module_file('a.py', 'x') YIELD path RETURN path",
+            "MATCH (n) CALL { CALL mg.load_all() RETURN 1 AS x } RETURN x",
+            "LOAD CSV FROM 'http://example.test/x.csv' NO HEADER AS row RETURN row",
+            "MATCH (n) LOAD CSV FROM '/etc/passwd' NO HEADER AS row RETURN row",
+            "STORAGE MODE IN_MEMORY_ANALYTICAL // LIMIT 1",
+            "TERMINATE TRANSACTIONS '1' // LIMIT 1",
+            # To Memgraph this "//" is a division and an empty comment, because of the bare CR.
+            "MATCH (n) WHERE 1 //**/ 1 = 1 SET n.x = 1 RETURN n \r LIMIT 5",
+            "RETURN 1 AS o //x\r",
+            "WITH 1 AS c LOAD\u180eCSV FROM '/etc/passwd' NO HEADER AS row RETURN row",
+            "RETURN xml_module.parse('', false, '/tmp/x.xml') AS r",
+            "RETURN llm . complete ('hi', {api_base: 'http://example.test'}) AS r",
+            "CALL mg.`create_module``_file`('a.py', 'x') YIELD path RETURN path",
+            "CALL `mg.create_module_file`('a.py', 'x') YIELD path RETURN path",
+            "MATCH (n) CALL/**/`create.set_property`(n, 'x', 1) YIELD node RETURN node",
+        ],
+    )
+    async def test_neither_tool_accepts_a_disguised_write(self, settings, query):
+        graph = AsyncMock(spec=GraphClient)
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+
+        result = await _invoke_tool(app, "cypher_query", query=query)
+        assert result.get("code") == "WRITE_REJECTED"
+        assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is False
+        graph.execute.assert_not_awaited()  # not even as EXPLAIN
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "MATCH (n) WHERE n.name = 'set' RETURN n",
+            "MATCH (n) WHERE n.name = 'it\\'s // set' RETURN n",
+            "MATCH (n) /* don't SET anything */ RETURN n",
+            "// who calls it?\nMATCH (n) RETURN n",
+            "MATCH (n) RETURN n.x AS `set`",
+            "MATCH (a)-[:CALLS*1..3]->(b) RETURN b",
+            "MATCH (n) CALL { WITH n RETURN n.name AS x } RETURN x",
+            "CALL vector_search.show_index_info() YIELD * RETURN *",
+            "MATCH (a)-[call:CALLS]->(b) RETURN a.name, call",
+            "MATCH (n) RETURN count(n) AS call ORDER BY call DESC",
+            "MATCH (n) WHERE n.name IN ['größe'] // größe\r\nRETURN n",
+            "RETURN text.indexOf('abc', 'b') AS i",
+            "MATCH (n) CALL (n) { RETURN n.name AS x } RETURN x",
+            "USING INDEX :`Callable`(name) MATCH (n:Callable) WHERE n.name = 'a' RETURN n",
+        ],
+    )
+    async def test_both_tools_accept_a_read(self, settings, query):
+        graph = AsyncMock(spec=GraphClient)
+        graph.execute = AsyncMock(return_value=[])
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+
+        assert "error" not in await _invoke_tool(app, "cypher_query", query=query)
+        assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is True
+
 
 # ---------------------------------------------------------------------------
 # cypher_query/validate_cypher on the sqlite backend — deliberate exception
@@ -946,6 +1014,20 @@ class TestWithStaleness:
         ):
             annotated = await _with_staleness(app, {"results": []}, scope="myproject")
             assert annotated["changed_files"] == files[:10]
+
+    async def test_a_shared_server_gives_every_client_the_details(self, settings):
+        """One AppContext serves them all: "listed in an earlier reply" may be another client's reply."""
+        from code_atlas.indexing.orchestrator import StalenessInfo
+        from code_atlas.server.mcp import _describe_staleness
+
+        app = AppContext(
+            bus=AsyncMock(), graph=AsyncMock(), settings=settings, embed=None, limiter=unpaced(), shared=True
+        )
+        info = StalenessInfo(stale=True, last_indexed_commit="abc", current_commit="def", changed_files=["a.py"])
+        for _client in range(2):
+            result: dict = {}
+            _describe_staleness(app, result, info)
+            assert result == {"stale_since": "abc", "changed_files": ["a.py"]}
 
     async def test_stale_details_shown_once_then_one_line(self, settings):
         """Details once per checkpoint/HEAD pair; repeats get a one-line note; a new pair or freshness resets."""
@@ -1568,6 +1650,66 @@ class TestAppLifespanNeedsFirstIndex:
             assert app_ctx.first_index_ready.is_set() is False
 
 
+class TestEmbeddingServiceDownAtStartup:
+    """One HTTP server outlives many sessions, so a service that was down must be able to return."""
+
+    @pytest.fixture
+    def service(self, settings, monkeypatch):
+        from types import SimpleNamespace
+
+        from code_atlas.search.embeddings import EmbeddingError
+
+        state = SimpleNamespace(up=False)
+
+        async def embed_one(_self, _text):
+            if not state.up:
+                msg = "connection refused"
+                raise EmbeddingError(msg)
+            return [0.1] * 8
+
+        monkeypatch.setattr(EmbedClient, "embed_one", embed_one)
+        monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
+        graph = _FakeSchemaGraph(initial_version=SCHEMA_VERSION)
+        graph.vector_search = AsyncMock(return_value=[])  # ty: ignore[unresolved-attribute]
+        monkeypatch.setattr("code_atlas.server.mcp.assert_embedding_dimension_matches", AsyncMock())
+        _stub_backends(monkeypatch, graph)
+        return state
+
+    async def test_vector_search_names_the_service_and_recovers(self, settings, service):
+        from code_atlas.server.mcp import create_mcp_server
+
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp) as app:
+            app.staleness = None
+            down = await _invoke_tool(app, "vector_search", query="x", project="p")
+            assert down["code"] == "EMBED_ERROR", "a model mismatch would send the agent to --reset-embeddings"
+
+            service.up = True
+            assert (await _invoke_tool(app, "vector_search", query="x", project="p"))["results"] == []
+            assert app.embed_down is False
+
+    async def test_hybrid_search_gets_its_vectors_back(self, settings, service, monkeypatch):
+        from code_atlas.server.mcp import _hybrid_embed, create_mcp_server
+
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp) as app:
+            assert _hybrid_embed(app) is None
+            assert app.embed_probe is None, "the startup attempt counts: no probe until the cooldown is over"
+
+            app.embed_probe_after = 0.0
+            assert _hybrid_embed(app) is None
+            await app.embed_probe
+            assert app.embed_down is True
+
+            service.up = True
+            app.embed_probe_after = 0.0
+            assert _hybrid_embed(app) is None, "a search never waits for the probe"
+            await app.embed_probe
+            assert _hybrid_embed(app) is app.embed
+
+
 class TestFindCommunitiesBackendVisibility:
     """find_communities is Memgraph-only — its clustering is pure Python (no MAGE), but
     the module inventory / module-pair CALLS reads it clusters are still raw Cypher with
@@ -2035,7 +2177,8 @@ class TestToolTracing:
             raise RuntimeError("kaboom")
 
         tool = next(iter(server._tool_manager._tools.values()))
-        with pytest.raises(RuntimeError):
+        # A ToolError, whose text the SDK passes on; the span still records the original.
+        with pytest.raises(ToolError, match="kaboom"):
             await tool.fn()
 
         span = tracer.spans[0]
@@ -2065,12 +2208,12 @@ class TestToolTracing:
         assert latencies[0][0] >= 0
 
     async def test_tracing_and_stamping_compose_without_eating_the_schema(self):
-        """Two wrappers now sit between FastMCP and each tool. FastMCP builds schemas by
+        """Two wrappers now sit between MCPServer and each tool. MCPServer builds schemas by
         inspecting the function, so a wrapper that dropped __wrapped__ would publish
         every tool as taking no arguments -- silently, and only visible to a client."""
         server = self._server()
         tools = {t.name: t for t in await server.list_tools()}
-        params = set((tools["get_node"].inputSchema or {}).get("properties", {}))
+        params = set((tools["get_node"].input_schema or {}).get("properties", {}))
         assert {"name", "label", "limit", "offset", "detail"} <= params
 
 
@@ -2102,13 +2245,20 @@ class TestBackendStamp:
         unwrapped = [t.name for t in server._tool_manager._tools.values() if not hasattr(t.fn, "__wrapped__")]
         assert unwrapped == [], f"tools registered without the backend stamp: {unwrapped}"
 
+    async def test_every_tool_advertises_read_only(self):
+        """Clients use the hint to decide whether a call needs confirmation. A tool that
+        writes should fail here and be exempted by name."""
+        tools = await self._server().list_tools()
+        unmarked = [t.name for t in tools if t.annotations is None or t.annotations.read_only_hint is not True]
+        assert unmarked == []
+
     async def test_the_stamp_is_transparent_to_the_schema(self):
-        """The wrapper must not eat the parameters — FastMCP builds each tool's schema
+        """The wrapper must not eat the parameters — MCPServer builds each tool's schema
         by inspecting the function, and a bare *args/**kwargs wrapper would publish
         every tool as taking nothing."""
         server = self._server()
         tools = {t.name: t for t in await server.list_tools()}
-        params = set((tools["get_node"].inputSchema or {}).get("properties", {}))
+        params = set((tools["get_node"].input_schema or {}).get("properties", {}))
         assert {"name", "label", "limit"} <= params
 
     async def test_a_healthy_backend_says_nothing(self, monkeypatch):

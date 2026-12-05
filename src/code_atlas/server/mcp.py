@@ -14,16 +14,24 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import warnings
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 import orjson
 from loguru import logger
-from mcp.server.fastmcp import Context, FastMCP
+from mcp import MCPDeprecationWarning, MCPError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import NoBackChannelError
+from mcp_types import NotificationParams, ToolAnnotations
+from neo4j.graph import Path as GraphPath
 from pydantic import Field
+from pydantic_core import to_jsonable_python
 
+from code_atlas import __version__
 from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
@@ -62,6 +70,7 @@ from code_atlas.search.guidance import (
     _RELATIONSHIP_SUMMARY,
     CYPHER_EXAMPLES,
     ValidationIssue,
+    find_write_operation,
     get_guide,
     plan_strategy,
     validate_cypher_explain,
@@ -94,41 +103,8 @@ _tracer = get_tracer(__name__)
 # Application context
 # ---------------------------------------------------------------------------
 
-_WRITE_KEYWORDS = re.compile(
-    r"\b(CREATE|DELETE|SET|MERGE|REMOVE|DROP|DETACH)\b",
-    re.IGNORECASE,
-)
-
-
-def _strip_cypher_string_literals(query: str) -> str:
-    """Blank out the contents of single/double-quoted string literals.
-
-    Used before write-keyword scanning so a literal value equal to (or
-    containing) a write keyword — e.g. ``WHERE n.name = 'set'`` — doesn't
-    trigger a false-positive write rejection. Handles backslash-escaped
-    quotes inside literals.
-    """
-    out: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for ch in query:
-        if quote is None:
-            out.append(ch)
-            if ch in ("'", '"'):
-                quote = ch
-        elif escaped:
-            out.append(" ")
-            escaped = False
-        elif ch == "\\":
-            out.append(" ")
-            escaped = True
-        elif ch == quote:
-            out.append(ch)
-            quote = None
-        else:
-            out.append(" ")
-    return "".join(out)
-
+# Set per tool, not in the registration wrapper: a tool that writes must not inherit it.
+_READ_ONLY = ToolAnnotations(read_only_hint=True)
 
 _LIMIT_RE = re.compile(r"\bLIMIT\s+\d+", re.IGNORECASE)
 
@@ -167,7 +143,16 @@ class AppContext:
     daemon: DaemonManager = field(default_factory=DaemonManager)
     resolved_root: Path | None = field(default=None, repr=False)
     roots_checked: bool = field(default=False, repr=False)
+    #: False when vectors cannot be compared at all: embeddings off, or another model's.
     vector_enabled: bool = field(default=True, repr=False)
+    #: The embedding service did not answer at startup and has not since. `embed` is kept:
+    #: one server outlives many sessions over HTTP, so the service must be able to come back.
+    embed_down: bool = field(default=False, repr=False)
+    embed_probe: asyncio.Task | None = field(default=None, repr=False)
+    embed_probe_after: float = field(default=0.0, repr=False)
+    #: One context serves every client (any transport but stdio), so nothing here may
+    #: follow, or remember having told, a single one of them.
+    shared: bool = field(default=False, repr=False)
     needs_first_index: bool = field(default=False, repr=False)
     first_index_ready: asyncio.Event = field(default_factory=_ready_event, repr=False)
     #: What the process started on: its checkout's settings, and the bus bound to that
@@ -205,6 +190,9 @@ _ROOTS_TIMEOUT = 2.0  # seconds — fast fail for broken/missing clients
 # through the real five seconds -- a third of that suite's runtime in two tests.
 _STALENESS_TIMEOUT_S = 5.0
 
+# How soon after a failed attempt a search may try an unreachable embedding service again.
+_EMBED_PROBE_COOLDOWN_S = 30.0
+
 # How many of the files changed since the index checkpoint an answer lists, before "+ N more files".
 _CHANGED_FILES_SHOWN = 10
 
@@ -218,18 +206,26 @@ def _file_uri_to_path(uri: str) -> Path:
 async def _try_list_roots(ctx: Context) -> Path | None:
     """Attempt to get the first root from the MCP client, with timeout.
 
-    Returns ``None`` on any failure (timeout, no roots, no session).
+    Returns ``None`` on any failure (timeout, no roots, no session) -- and always on protocol
+    2026-07-28, which has no server-to-client requests to ask with. Only clients on an older
+    protocol answer this.
     """
     try:
-        session = ctx.session
-        result = await asyncio.wait_for(session.list_roots(), timeout=_ROOTS_TIMEOUT)
+        # The warning fires on the call, not the await, so this never holds the (process-wide)
+        # filter across a suspension point.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", MCPDeprecationWarning)
+            request = ctx.session.list_roots()
+        result = await asyncio.wait_for(request, timeout=_ROOTS_TIMEOUT)
         roots = result.roots if hasattr(result, "roots") else result
         if roots:
             uri = str(roots[0].uri)
             if uri.startswith("file://"):
                 return _file_uri_to_path(uri)
-    except Exception:
-        pass
+    except NoBackChannelError:
+        logger.debug("Client protocol has no roots/list")
+    except Exception as exc:
+        logger.debug("roots/list failed: {!r}", exc)
     return None
 
 
@@ -452,7 +448,7 @@ async def _maybe_update_root(app: AppContext, ctx: Context) -> None:
 
 def _get_app_ctx(ctx: Context) -> AppContext:
     """Extract AppContext from the MCP request context."""
-    return ctx.request_context.lifespan_context
+    return cast("AppContext", ctx.request_context.lifespan_context)
 
 
 _INDEX_READY_TIMEOUT_S = 600.0  # bounded wait for first-index catch-up before failing loudly
@@ -471,14 +467,18 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     ``_INDEX_READY_TIMEOUT_S`` so an unreachable queue fails fast instead of hanging
     forever. *require_index=False* (health_check, index_status) skips the wait so a
     caller can still see why other tools are blocked.
+
+    A shared server never moves: following one client's session or roots would change the
+    project under the others.
     """
-    app: AppContext = ctx.request_context.lifespan_context
-    try:
-        followed = await _follow_session_cwd(app)
-    except Exception:
-        followed = True  # logged; answer from where this server already is
-    if not followed:
-        await _maybe_update_root(app, ctx)
+    app = _get_app_ctx(ctx)
+    if not app.shared:
+        try:
+            followed = await _follow_session_cwd(app)
+        except Exception:
+            followed = True  # logged; answer from where this server already is
+        if not followed:
+            await _maybe_update_root(app, ctx)
     if require_index and app.needs_first_index and not app.first_index_ready.is_set():
         try:
             await asyncio.wait_for(app.first_index_ready.wait(), timeout=_INDEX_READY_TIMEOUT_S)
@@ -491,11 +491,12 @@ async def _ensure_root(ctx: Context, *, require_index: bool = True) -> AppContex
     return app
 
 
-def _serialize_value(value: Any) -> Any:
+def _serialize_value(value: Any) -> Any:  # noqa: PLR0911
     """Recursively convert neo4j graph objects to plain JSON-serializable values.
 
-    Handles Node and Relationship objects, including when nested inside lists
-    (e.g. ``collect(n)`` results) — not just top-level record values.
+    Handles Node, Relationship and Path objects, including when nested inside lists
+    (e.g. ``collect(n)`` results) — not just top-level record values — and the driver's
+    own date/time types, which no JSON encoder knows.
     """
     if isinstance(value, list):
         return [_serialize_value(v) for v in value]
@@ -511,6 +512,13 @@ def _serialize_value(value: Any) -> Any:
         return {k: _serialize_value(v) for k, v in rel_dict.items()}
     if isinstance(value, dict):
         return {k: _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, GraphPath):
+        return {
+            "nodes": [_serialize_value(n) for n in value.nodes],
+            "relationships": [_serialize_value(r) for r in value.relationships],
+        }
+    if hasattr(value, "iso_format"):  # neo4j.time.*
+        return value.iso_format()
     return value
 
 
@@ -733,12 +741,15 @@ def _unverified_staleness(result: dict[str, Any], stale_mode: str) -> dict[str, 
 
 
 def _describe_staleness(app: AppContext, result: dict[str, Any], info: StalenessInfo) -> None:
-    """Add the stale details to *result* once per checkpoint/HEAD pair, then a one-line note."""
+    """Add the stale details to *result* once per checkpoint/HEAD pair, then a one-line note.
+
+    A shared server gives the details every time: it cannot tell which client has seen them.
+    """
     if not info.stale:
         app.stale_reported = None
         return
     pair = (info.last_indexed_commit, info.current_commit)
-    if info.last_indexed_commit is not None and app.stale_reported == pair:
+    if info.last_indexed_commit is not None and app.stale_reported == pair and not app.shared:
         # Already detailed once for this pair: repeating it on every answer is noise.
         result["stale_note"] = (
             f"index behind HEAD since {info.last_indexed_commit[:8]}, "
@@ -871,6 +882,29 @@ async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], 
             r["callees"] = st.callee_names
 
 
+async def _probe_embedding_service(app: AppContext, embed: EmbedClient) -> None:
+    if await embed.health_check():
+        app.embed_down = False
+        logger.info("Embedding service is back — vector search enabled")
+
+
+def _hybrid_embed(app: AppContext) -> EmbedClient | None:
+    """The client for hybrid search's vector channel, or ``None`` to search without it.
+
+    While the service is down this answers ``None`` at once and probes in the background:
+    a probe retries for seconds, and the other channels should not wait for it.
+    """
+    if not app.vector_enabled or app.embed is None:
+        return None
+    if not app.embed_down:
+        return app.embed
+    probing = app.embed_probe is not None and not app.embed_probe.done()
+    if not probing and time.monotonic() >= app.embed_probe_after:
+        app.embed_probe_after = time.monotonic() + _EMBED_PROBE_COOLDOWN_S
+        app.embed_probe = asyncio.get_running_loop().create_task(_probe_embedding_service(app, app.embed))
+    return None
+
+
 async def _default_scope_projects(app: AppContext) -> list[str]:
     """Default project scope: the current project, any monorepo sub-projects, and extra vaults.
 
@@ -913,11 +947,10 @@ def create_mcp_server(  # noqa: PLR0915
     settings: AtlasSettings,
     *,
     strict: bool = False,
-    host: str = "127.0.0.1",
-    port: int = 8000,
     catchup: bool = True,
     auto_index: bool = True,
-) -> FastMCP:
+    shared: bool = False,
+) -> MCPServer:
     """Create and configure the Code Atlas MCP server.
 
     *catchup* (default True) runs one blocking delta index pass at startup so
@@ -928,10 +961,13 @@ def create_mcp_server(  # noqa: PLR0915
     — the server only reads, and never takes over. Several sessions on one checkout
     do not need it: only the holder of the indexer lease indexes, and the others
     stand by (see ``DaemonManager.start``).
+
+    *shared* is for every transport but stdio: one process, and so one ``AppContext``,
+    serves all clients. It stays on the project it was started in.
     """
 
     @asynccontextmanager
-    async def app_lifespan(server: FastMCP) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
+    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
         init_telemetry(settings.observability, role="mcp", project=derive_project_name(settings.project_root))
 
         # Declared type stays GraphClient (the network backend) — SqliteGraphClient
@@ -971,7 +1007,7 @@ def create_mcp_server(  # noqa: PLR0915
         # backend it's not just non-functional, it's unreachable. Drop it from tools/list
         # entirely rather than leaving it listed with a guaranteed-error response. Adding
         # those two portable backend methods removes this branch and the analysis.py guard.
-        # Safe to remove here: FastMCP's lifespan setup fully completes (Server.run enters the
+        # Safe to remove here: MCPServer's lifespan setup fully completes (Server.run enters the
         # lifespan context before creating the ServerSession) before any client request —
         # including tools/list — is processed, so there's no race with a caller listing tools
         # mid-startup.
@@ -981,6 +1017,7 @@ def create_mcp_server(  # noqa: PLR0915
         # Embedding setup — skipped entirely in lightweight mode
         vector_enabled = True
         embed: EmbedClient | None = None
+        embed_down = settings.embeddings.enabled
         if not settings.embeddings.enabled:
             vector_enabled = False
             logger.info("Lightweight mode: embeddings disabled, vector search unavailable")
@@ -1004,17 +1041,12 @@ def create_mcp_server(  # noqa: PLR0915
                     )
                     vector_enabled = False
 
-            # Implicit degradation: probe TEI, fall back to lightweight if unreachable.
-            candidate = EmbedClient(settings.embeddings, limiter=backends.limiter)
-            tei_ok = False
+            # Implicit degradation: hybrid search skips the vector channel until it answers.
+            embed = EmbedClient(settings.embeddings, limiter=backends.limiter)
             with contextlib.suppress(Exception):
-                tei_ok = await candidate.health_check()
-            if tei_ok:
-                embed = candidate
-            else:
-                logger.warning("Embedding service unreachable — running in lightweight mode. Vector search disabled.")
-                embed = None
-                vector_enabled = False
+                embed_down = not await embed.health_check()
+            if embed_down:
+                logger.warning("Embedding service unreachable — searching without vectors until it answers.")
         staleness = StalenessChecker(settings.project_root)
         daemon = DaemonManager()
         # Decided here and fixed for the life of the process, so every tool can share
@@ -1031,6 +1063,9 @@ def create_mcp_server(  # noqa: PLR0915
             daemon=daemon,
             resolved_root=settings.project_root,
             vector_enabled=vector_enabled,
+            embed_down=embed_down,
+            embed_probe_after=time.monotonic() + _EMBED_PROBE_COOLDOWN_S,
+            shared=shared,
             needs_first_index=needs_first_index,
             first_index_ready=first_index_ready,
             launch_settings=settings,
@@ -1041,19 +1076,17 @@ def create_mcp_server(  # noqa: PLR0915
             auto_index=auto_index,
         )
 
-        # Register handler for roots/list_changed notification so we re-probe
-        # on next tool call.  _mcp_server.notification_handlers is private API
-        # in FastMCP — the only way to register notification handlers today.
-        try:
-            raw = server._mcp_server  # noqa: SLF001
+        # Re-probe roots on the next tool call when a client says they changed (protocol
+        # 2025-11-25 and older; the notification is gone from 2026-07-28). `_lowlevel_server` is
+        # private, and the only way to register a notification handler on an MCPServer. Not
+        # guarded: an SDK that moves it must fail loudly, not quietly stop following roots.
+        async def _on_roots_changed(_ctx: object, _params: NotificationParams) -> None:
+            app_ctx.roots_checked = False
+            logger.debug("Received roots/list_changed — will re-probe on next tool call")
 
-            async def _on_roots_changed(*_args: object, **_kwargs: object) -> None:
-                app_ctx.roots_checked = False
-                logger.debug("Received roots/list_changed — will re-probe on next tool call")
-
-            raw.notification_handlers["notifications/roots/list_changed"] = _on_roots_changed  # ty: ignore[invalid-assignment]
-        except Exception:
-            logger.debug("Could not register roots/list_changed handler — root updates via notification disabled")
+        server._lowlevel_server.add_notification_handler(  # noqa: SLF001
+            "notifications/roots/list_changed", NotificationParams, _on_roots_changed
+        )
 
         # Auto-start watcher + pipeline if Valkey is reachable. catchup runs one
         # blocking delta index pass before consumers start — on a repo that's
@@ -1073,7 +1106,9 @@ def create_mcp_server(  # noqa: PLR0915
             first_index_ready=first_index_ready,
         )
 
-        follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
+        follower = None
+        if not shared:
+            follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
 
         try:
             yield app_ctx
@@ -1081,21 +1116,22 @@ def create_mcp_server(  # noqa: PLR0915
             # Indexing is cancelled first, before anything is awaited: a daemon start still
             # in flight that gets one more turn of the loop can open a SQLite connection the
             # teardown below never sees.
-            follower.cancel()
+            background = [t for t in (follower, app_ctx.embed_probe) if t is not None]
+            for task in background:
+                task.cancel()
             if app_ctx.indexing_task is not None:
                 app_ctx.indexing_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await app_ctx.indexing_task
             await app_ctx.daemon.stop()
-            with contextlib.suppress(asyncio.CancelledError):
-                await follower
+            await asyncio.gather(*background, return_exceptions=True)
             if app_ctx.root_queue is not None:
                 await app_ctx.root_queue.aclose()
             await stack.aclose()
             shutdown_telemetry()
             logger.info("MCP server shut down")
 
-    mcp = FastMCP(
+    mcp = MCPServer(
         name="code-atlas",
         instructions=(
             "Code Atlas — graph-powered code intelligence. "
@@ -1109,8 +1145,7 @@ def create_mcp_server(  # noqa: PLR0915
             "The search tools cannot count matches they did not fetch, so there `total` and `cut` are "
             "null with `has_more: true`: more exist, quantity unknown. Treat null as unknown, not zero."
         ),
-        host=host,
-        port=port,
+        version=__version__,
         lifespan=app_lifespan,
     )
 
@@ -1138,10 +1173,11 @@ def _keep_node_row(row: dict[str, Any], patterns: list[str]) -> bool:
     return not matches_test_pattern(node.get("file_path") or "", node.get("name") or "", patterns)
 
 
-def _register_node_tools(mcp: FastMCP) -> None:
+def _register_node_tools(mcp: MCPServer) -> None:
     """Register the get_node tool (separated for statement-count limits)."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Find code entities by name. "
             "Cascade: exact (uid + name) → partial (suffix > prefix > contains), filling any "
@@ -1306,7 +1342,7 @@ def _spawn_indexing(
     return task
 
 
-def _install_tool_tracing(mcp: FastMCP) -> None:
+def _install_tool_tracing(mcp: MCPServer) -> None:
     """Wrap tool registration so every MCP call opens a span and records a metric.
 
     `_tracer` has existed in this module since telemetry was added and was never
@@ -1324,6 +1360,10 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
     gets `record_exception` + ERROR status; a returned `{"error": ...}` payload (how
     most tools here report failure) would otherwise look like a clean span, so the
     status is set from the payload too.
+
+    A raised exception leaves here as a `ToolError`: the SDK sends only that type's text to
+    the client and reduces anything else to "Error executing tool X", which tells an agent
+    nothing about, say, an unreachable graph. The traceback is logged here in its place.
     """
     register = mcp.tool
 
@@ -1339,11 +1379,16 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
                 status = "ok"
                 with _tracer.start_as_current_span(f"mcp.tool.{tool_name}", attributes={"mcp.tool": tool_name}) as span:
                     try:
-                        result = await fn(*args, **kwargs)
+                        # Made JSON-safe here rather than by the SDK, which masks a value it
+                        # cannot convert as a bare "Error executing tool X", outside this span.
+                        result = to_jsonable_python(await fn(*args, **kwargs))
                     except Exception as exc:
                         status = "exception"
                         mark_span_error(span, exc)
-                        raise
+                        if isinstance(exc, (ToolError, MCPError)):
+                            raise
+                        logger.exception("Tool {} raised", tool_name)
+                        raise ToolError(str(exc) or type(exc).__name__) from exc
                     else:
                         if isinstance(result, dict):
                             _annotate_tool_span(span, result)
@@ -1359,7 +1404,7 @@ def _install_tool_tracing(mcp: FastMCP) -> None:
                         get_metrics().tool_latency.record(elapsed, {"tool": tool_name})
 
             # functools.wraps sets __wrapped__, which inspect.signature follows, so
-            # FastMCP still builds the schema from the real parameters.
+            # MCPServer still builds the schema from the real parameters.
             return decorate(traced)
 
         return wrap
@@ -1379,7 +1424,7 @@ def _annotate_tool_span(span: Any, result: dict[str, Any]) -> None:
             span.set_attribute(f"mcp.{key}", value)
 
 
-def _install_backend_stamp(mcp: FastMCP) -> None:
+def _install_backend_stamp(mcp: MCPServer) -> None:
     """Wrap tool registration so every dict answer carries the backend note.
 
     One interception instead of 23 edits. `_backend_note` had a single caller, and only
@@ -1406,7 +1451,7 @@ def _install_backend_stamp(mcp: FastMCP) -> None:
                 return {**result, **_BACKEND_NOTE}
 
             # functools.wraps sets __wrapped__, which inspect.signature follows, so
-            # FastMCP still builds the schema from the real parameters.
+            # MCPServer still builds the schema from the real parameters.
             return decorate(stamped)
 
         return wrap
@@ -1414,10 +1459,11 @@ def _install_backend_stamp(mcp: FastMCP) -> None:
     mcp.tool = stamping_tool  # ty: ignore[invalid-assignment]
 
 
-def _register_query_tools(mcp: FastMCP) -> None:
+def _register_query_tools(mcp: MCPServer) -> None:
     """Register cypher_query and get_context tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Execute read-only Cypher against the graph. "
             "LIMIT auto-applied; write operations rejected. "
@@ -1436,8 +1482,8 @@ def _register_query_tools(mcp: FastMCP) -> None:
             return _error(str(exc), code="INDEX_REQUIRED")
         clamped = _clamp_limit(limit)
 
-        if _WRITE_KEYWORDS.search(_strip_cypher_string_literals(query)):
-            return _error("Write operations are not allowed via MCP", code="WRITE_REJECTED")
+        if reason := find_write_operation(query):
+            return _error(reason, code="WRITE_REJECTED")
 
         # Deliberate exception (see graph/protocol.py, ADR-0015): arbitrary agent-authored
         # Cypher has no SQL translation, so this is the one place that still calls
@@ -1474,6 +1520,7 @@ def _register_query_tools(mcp: FastMCP) -> None:
     _register_node_tools(mcp)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Expand a node into its neighborhood: parent, siblings, callers, callees, docs. "
             "Pass a uid from get_node or hybrid_search results. docs includes both DocSection "
@@ -1530,10 +1577,11 @@ def _register_query_tools(mcp: FastMCP) -> None:
         return await _with_staleness(app, result)
 
 
-def _register_search_tools(mcp: FastMCP) -> None:
+def _register_search_tools(mcp: MCPServer) -> None:
     """Register text_search and vector_search tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "BM25 keyword search across code entities. Supports quoted phrases, "
             "field-specific queries (name:X, docstring:Y), wildcards (get*User), "
@@ -1597,6 +1645,7 @@ def _register_search_tools(mcp: FastMCP) -> None:
         )
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Semantic similarity search using vector embeddings. "
             "Finds code by meaning, not just name. "
@@ -1660,6 +1709,7 @@ def _register_search_tools(mcp: FastMCP) -> None:
             vector = await app.embed.embed_one(query)
         except EmbeddingError as exc:
             return _error(f"Embedding service unavailable: {exc}", code="EMBED_ERROR")
+        app.embed_down = False
 
         t0 = time.monotonic()
         try:
@@ -1743,10 +1793,11 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> str | None:
     return ",".join(expanded)
 
 
-def _register_hybrid_tool(mcp: FastMCP) -> None:
+def _register_hybrid_tool(mcp: MCPServer) -> None:
     """Register the hybrid_search tool."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Primary search tool — fuses graph name-matching, BM25 keyword, and vector semantic "
             "search via Reciprocal Rank Fusion (RRF). Auto-adjusts weights by query shape. "
@@ -1845,7 +1896,7 @@ def _register_hybrid_tool(mcp: FastMCP) -> None:
         try:
             results = await _hybrid_search(
                 graph=app.graph,
-                embed=app.embed if app.vector_enabled else None,
+                embed=_hybrid_embed(app),
                 settings=app.settings.search,
                 query=query,
                 search_types=types,
@@ -1918,10 +1969,11 @@ def _register_hybrid_tool(mcp: FastMCP) -> None:
         )
 
 
-def _register_info_tools(mcp: FastMCP) -> None:
+def _register_info_tools(mcp: MCPServer) -> None:
     """Register index_status and schema_info tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Show indexed projects, entity counts, and schema version. "
             "Use this to understand what data is available before querying. "
@@ -1977,6 +2029,7 @@ def _register_info_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "List all indexed projects with dependency relationships. "
             "Returns: {results: [{name, file_count, entity_count, last_indexed_at, "
@@ -2029,6 +2082,7 @@ def _register_info_tools(mcp: FastMCP) -> None:
         return _result(result_list, limit=len(result_list), query_ms=elapsed)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Graph schema reference: node labels, relationship types, kind discriminators, "
             "properties, and Cypher examples. "
@@ -2085,6 +2139,7 @@ def _register_info_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Check infrastructure health: Memgraph, TEI, Valkey, schema, config, index, pipeline. "
             "Returns: {ok: bool, degraded: bool, checks: [{name, status, message, detail, suggestion}], "
@@ -2113,10 +2168,11 @@ def _register_info_tools(mcp: FastMCP) -> None:
         }
 
 
-def _register_knowledge_tools(mcp: FastMCP) -> None:
+def _register_knowledge_tools(mcp: MCPServer) -> None:
     """Register knowledge_health (dream-mode deterministic lint report)."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Deterministic dream-mode lint report for the knowledge vault: inbox digest, "
             "orphan notes (no LINKS_TO edges), dangling LINKS_TO/DERIVED_FROM/SUPERSEDES "
@@ -2153,10 +2209,11 @@ def _register_knowledge_tools(mcp: FastMCP) -> None:
         return {**report_to_dict(report), "query_ms": round(elapsed, 1)}
 
 
-def _register_subagent_tools(mcp: FastMCP) -> None:
+def _register_subagent_tools(mcp: MCPServer) -> None:
     """Register subagent guidance tools: validate_cypher, get_usage_guide, plan_search_strategy."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Check Cypher for errors before running it. "
             "Catches write ops, invalid labels/rels, missing RETURN/LIMIT, unbalanced syntax. "
@@ -2197,6 +2254,7 @@ def _register_subagent_tools(mcp: FastMCP) -> None:
         }
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "How to use Code Atlas tools effectively. Returns: {topic, guide (markdown text), related_topics}."
         ),
@@ -2215,6 +2273,7 @@ def _register_subagent_tools(mcp: FastMCP) -> None:
         return get_guide(topic)
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Analyze a question and recommend which search tool + parameters to use. "
             "Returns: {question, recommended_tool, params, reasoning}."
@@ -2226,10 +2285,11 @@ def _register_subagent_tools(mcp: FastMCP) -> None:
         return plan_strategy(question)
 
 
-def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
+def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
     """Register repository analysis and diagram generation tools."""
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Which indexed projects depend on an external package, and at which version. "
             "Omit `package` to list every package, or set `min_projects=2` for only those "
@@ -2289,6 +2349,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
         )
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Analyze repository structure, centrality, dependencies, patterns, quality, dead code, "
             "complexity hotspots, communities, git-derived signals, or a whole-module skeleton. "
@@ -2365,6 +2426,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Diagram the codebase. Returns {type, format, node_count, query_ms} plus either "
             "`mermaid` (format='mermaid', small graphs — renders as a picture) or `outline` "
@@ -2412,6 +2474,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
     # analyze_repo with the analysis pre-set — no duplicated query logic.
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='dead_code'). Callables/TypeDefs with no incoming "
             "CALLS/USES_TYPE/IMPORTS/INHERITS/IMPLEMENTS/OVERRIDES edge and no call into their members, "
@@ -2451,6 +2514,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='complexity'). Top Callables by LOC-span "
             "(line_end - line_start) — a crude proxy, not true cyclomatic complexity. "
@@ -2484,6 +2548,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='communities'). Answers 'what subsystems does this "
             "codebase have?' — clusters MODULES, not individual callables: the callable-level CALLS "
@@ -2531,6 +2596,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='git_signals'). Commit-count hotspots, bus-factor risks "
             "(files with <=1 distinct author), and top co-change pairs (files frequently committed together) "
@@ -2567,6 +2633,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Shortcut for analyze_repo(analysis='module_summary'). Dense text skeleton of an entire "
             "module or package in one call — read this instead of opening the files. For every entity "
@@ -2616,7 +2683,7 @@ def _register_analysis_tools(mcp: FastMCP) -> None:  # noqa: PLR0915
             return _error(str(exc), code="QUERY_TIMEOUT")
 
 
-def _register_traversal_tools(mcp: FastMCP) -> None:
+def _register_traversal_tools(mcp: MCPServer) -> None:
     """Register trace_path and blast_radius — information-retrieval family (ADR-0013).
 
     Unlike analyze_repo/generate_diagram's project+path+limit signature, these
@@ -2624,6 +2691,7 @@ def _register_traversal_tools(mcp: FastMCP) -> None:
     """
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Find the shortest path between two entities, bounded by max_depth hops. "
             "Traverses CALLS|IMPORTS|USES_TYPE edges by default (override with edge_types). "
@@ -2658,6 +2726,7 @@ def _register_traversal_tools(mcp: FastMCP) -> None:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
     @mcp.tool(
+        annotations=_READ_ONLY,
         description=(
             "Depth-limited transitive closure of callers/callees/both from an entity — "
             "'what would be affected if I change this'. Traverses the dependency edges by "

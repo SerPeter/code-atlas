@@ -42,11 +42,11 @@ dependencies = [
     "loguru~=0.7",
     "pydantic~=2.12",
     "pydantic-settings~=2.12",
-    "mcp~=1.26",
+    "mcp~=2.3",
     "neo4j~=6.1",            # Bolt protocol driver (works with Memgraph)
     "aiosqlite~=0.21",       # async SQLite — in-process event queue fallback
     "sqlite-vec~=0.1.9",     # loadable SQLite extension — in-process vector search fallback
-    "litellm~=1.81,<1.92",    # >=1.92 dropped prebuilt wheels for Windows/Python 3.14 (Rust ext, no py314 PyO3 support yet)
+    "litellm~=1.108",
     "tree-sitter~=0.25",
     "tree-sitter-python~=0.23",
     "tree-sitter-markdown~=0.5",
@@ -231,6 +231,10 @@ filterwarnings = [
     "error",
     # litellm uses deprecated asyncio.iscoroutinefunction (removed in 3.16)
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:litellm",
+    # litellm >= 1.108 validates its own TypedDicts through pydantic, which warns that it cannot
+    # protect their ReadOnly items. Nothing here uses ReadOnly. It fires on the first real provider
+    # call, so only the TEI tests see it.
+    "ignore:Items? .* on TypedDict class .* using the `ReadOnly` qualifier:UserWarning",
     # aiohttp cleanup_closed deprecation on Python 3.14+
     "ignore:enable_cleanup_closed ignored:DeprecationWarning:aiohttp",
     # False positive: pyproject_toml_table_header IS read (PyprojectTomlConfigSettingsSource
