@@ -2,6 +2,68 @@
 
 <!-- version list -->
 
+## v0.16.0 (2026-12-05)
+
+### Bug Fixes
+
+- **backends**: Close an embedded database that fails to open
+  ([#39](https://github.com/SerPeter/code-atlas/pull/39),
+  [`88fcf91`](https://github.com/SerPeter/code-atlas/commit/88fcf91b8c9492c1ab5738edd4f4d344a1cbd726))
+
+- **bench**: Never delete a project the benchmark did not create
+  ([#40](https://github.com/SerPeter/code-atlas/pull/40),
+  [`efcb6fc`](https://github.com/SerPeter/code-atlas/commit/efcb6fcf01b34b526d06666ad7f042667d8451fb))
+
+- **bench**: Run in a repository that declares its own backend
+  ([#34](https://github.com/SerPeter/code-atlas/pull/34),
+  [`66e2a81`](https://github.com/SerPeter/code-atlas/commit/66e2a81acb76d0c839ead40d55f05d3dea1511da))
+
+- **events**: Give each SQLite queue writer the transaction to itself
+  ([#36](https://github.com/SerPeter/code-atlas/pull/36),
+  [`e63f55b`](https://github.com/SerPeter/code-atlas/commit/e63f55b78832872a4dca3c889978704ee0a04d6f))
+
+- **graph**: Finish a vector size switch while other processes run
+  ([#42](https://github.com/SerPeter/code-atlas/pull/42),
+  [`cc3c4b5`](https://github.com/SerPeter/code-atlas/commit/cc3c4b560dd1320c282f33625b55f57446b14104))
+
+- **graph**: Give each SQLite writer the connection's transaction to itself
+  ([#33](https://github.com/SerPeter/code-atlas/pull/33),
+  [`74b7f29`](https://github.com/SerPeter/code-atlas/commit/74b7f290c4b1a25edb66ac43ac54f46544defe72))
+
+- **graph**: Rebuild vector indices right after a delete
+  ([#37](https://github.com/SerPeter/code-atlas/pull/37),
+  [`680adf9`](https://github.com/SerPeter/code-atlas/commit/680adf98da4e48dc4bd1fef90b6ea39bb1137805))
+
+- **graph**: Stop a full disk from passing as a saved batch on SQLite
+  ([#38](https://github.com/SerPeter/code-atlas/pull/38),
+  [`3bf67d1`](https://github.com/SerPeter/code-atlas/commit/3bf67d1660ce201fb6d95fd79ccb09c6aec21499))
+
+- **mcp**: Close the holes a review found in the read-only Cypher check
+  ([`2fcb6fb`](https://github.com/SerPeter/code-atlas/commit/2fcb6fb754ebb8b8c6a9af24a3b6a840dc73e310))
+
+- **mcp**: Keep a long-lived server up to date with its project
+  ([#41](https://github.com/SerPeter/code-atlas/pull/41),
+  [`6135e5d`](https://github.com/SerPeter/code-atlas/commit/6135e5d66be13017d1d3dd095101d471ac0008b6))
+
+- **mcp**: Mark tools read-only and make cypher_query actually so
+  ([`9e4e50a`](https://github.com/SerPeter/code-atlas/commit/9e4e50a0c8f0c9a9d12179be6f8f4232586f7b43))
+
+### Build System
+
+- **deps**: Bump litellm, filelock and opentelemetry for new advisories
+  ([`c2cfd7d`](https://github.com/SerPeter/code-atlas/commit/c2cfd7d114f2050e63078321d3398c25b5509807))
+
+### Features
+
+- **mcp**: Move to the MCP Python SDK v2 ([#32](https://github.com/SerPeter/code-atlas/pull/32),
+  [`4455652`](https://github.com/SerPeter/code-atlas/commit/44556524ec050858463de0475d39b6f0d2f8c4f2))
+
+### Testing
+
+- Collect deleted nodes before each graph test
+  ([`91a82e2`](https://github.com/SerPeter/code-atlas/commit/91a82e227e56698da3d5bd8b9c2fb329b8fbe2a3))
+
+
 ## v0.15.5 (2026-10-22)
 
 ### Bug Fixes
