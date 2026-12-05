@@ -1287,6 +1287,9 @@ async def _check_model_lock(
                 ", ".join(f"{p}={c:,}" for p, c in sorted(counts.items())),
             )
         cleared = await graph.clear_embeddings(None)
+        # The rebuild records the new size itself, partway through. A run that dies after that
+        # looks finished to the next one, which would keep the old model's name for good.
+        await graph.set_embedding_config(model, stored_dim)
         await graph.rebuild_vector_indices(dimension)
         await graph.set_embedding_config(model, dimension)
         await graph.set_project_embedding_model(project, model)

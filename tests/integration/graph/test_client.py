@@ -19,6 +19,7 @@ from code_atlas.graph.client import (
     EmbeddingsPresentError,
     QueryTimeoutError,
 )
+from code_atlas.indexing.orchestrator import _check_model_lock
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship, parse_file
 from code_atlas.schema import (
     _ENTITY_LABELS,
@@ -439,6 +440,28 @@ async def test_a_process_of_the_old_size_starting_during_a_switch_does_not_undo_
     await asyncio.wait({starting})
 
     await graph_client.ensure_schema()
+    assert await _vector_dimensions(graph_client) == {old * 2}
+
+
+async def test_a_switch_that_dies_halfway_does_not_keep_the_old_models_name(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    await graph_client.ensure_schema()
+    old = graph_client._dimension
+    await graph_client.set_embedding_config("old-model", old)
+
+    async def _die(**_kw) -> None:
+        msg = "killed"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(graph_client, "_create_vector_indices", _die)
+        with pytest.raises(RuntimeError, match="killed"):
+            await _check_model_lock(graph_client, "new-model", old * 2, project="test", reindex=True)
+
+    await graph_client.ensure_schema()
+    await _check_model_lock(graph_client, "new-model", old * 2, project="test", reindex=True)
+    assert await graph_client.get_embedding_config() == ("new-model", old * 2)
     assert await _vector_dimensions(graph_client) == {old * 2}
 
 
