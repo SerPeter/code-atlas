@@ -1298,6 +1298,17 @@ async def _check_model_lock(
 
     # -- Model: per project -------------------------------------------------- #
     project_model = await graph.get_project_embedding_model(project)
+    members: list[str] = []
+    if project_model is None:
+        # A monorepo root with no files of its own has no Project node, so on Memgraph
+        # there is nowhere to record its model -- its sub-projects ("{root}/{sub}") hold
+        # the record instead. They share the root's lock and its name-or-prefix clear, so
+        # read them as one: any member indexed under another model is a model change.
+        by_project = await graph.get_embedding_models_by_project()
+        members = sorted(p for p in by_project if p.startswith(f"{project}/"))
+        recorded = {by_project[p] for p in members}
+        if recorded:
+            project_model = model if recorded == {model} else min(recorded - {model})
     if project_model == model:
         return False
 
@@ -1329,7 +1340,11 @@ async def _check_model_lock(
         raise RuntimeError(msg)
 
     cleared = await graph.clear_embeddings(project)
-    await graph.set_project_embedding_model(project, model)
+    # The clear is name-or-prefix, so every member's vectors just went with it -- a member
+    # this run does not publish (a --project scope) would otherwise keep the old record
+    # and refuse the next run for a change that has already been made.
+    for name in (project, *members):
+        await graph.set_project_embedding_model(name, model)
     logger.info(
         "Model '{}' → '{}' for project '{}': cleared {:,} vectors, other projects untouched",
         project_model,
@@ -2542,7 +2557,7 @@ async def index_project(
         )
 
 
-async def _index_project_inner(  # noqa: PLR0915
+async def _index_project_inner(  # noqa: PLR0912, PLR0915
     settings: AtlasSettings,
     graph: GraphClient,
     bus: EventBus,
@@ -2615,6 +2630,11 @@ async def _index_project_inner(  # noqa: PLR0915
     # 4. Create Project + Package hierarchy
     pkg_count = await _create_package_hierarchy(graph, project_name, project_root)
     logger.debug("Created {} package node(s)", pkg_count)
+    if embed is not None:
+        # Again, now that the node exists: on a first index (or after --reset deleted it)
+        # the lock ran before there was a Project node, and Memgraph's write is MATCH ... SET.
+        # Unrecorded, the next run adopts whatever model is configured with only a warning.
+        await graph.set_project_embedding_model(project_name, settings.embeddings.model)
 
     # 5. Sort files for optimal resolution order (deep modules before __init__.py)
     files = _sort_files_for_indexing(files)
@@ -3006,6 +3026,13 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
 
             if on_progress is not None:
                 on_progress(root_name, total, total)
+
+        if embed is not None:
+            # The lock ran before any of these Project nodes existed -- see _index_project_inner.
+            # The root is recorded only when it has files and therefore a node; otherwise its
+            # sub-projects carry the record and _check_model_lock reads them for it.
+            for pr in publish_results:
+                await graph.set_project_embedding_model(pr.project_name, settings.embeddings.model)
 
         # --- Wait for ALL stages to drain (once) ---
         drained = await _wait_for_drain(
