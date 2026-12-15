@@ -2089,10 +2089,7 @@ class GraphClient:
 
         elif stored == SCHEMA_VERSION:
             logger.debug("Schema v{} already current — no migration needed", SCHEMA_VERSION)
-            await self._reconcile_search_indices()
-            # Not covered by the migration chain: a stale writer can strip the invariant
-            # back off *after* the migration ran. See _reconcile_marker_labels.
-            await self._reconcile_marker_labels()
+            await self.reconcile_schema()
 
         elif stored < SCHEMA_VERSION:
             logger.info("Migrating schema v{} → v{}", stored, SCHEMA_VERSION)
@@ -2109,6 +2106,18 @@ class GraphClient:
                 f"Downgrade is not supported — update your Code Atlas installation."
             )
             raise RuntimeError(msg)
+
+    async def reconcile_schema(self) -> None:
+        """What ``ensure_schema`` does to a graph already at the current version.
+
+        Public so a caller can run it off its own critical path: the MCP server answers its
+        handshake first and reconciles in the background, because the marker sweep writes
+        across every entity label and costs ~0.7s on a large graph, on every start.
+        """
+        await self._reconcile_search_indices()
+        # Not covered by the migration chain: a stale writer can strip the invariant
+        # back off *after* the migration ran. See _reconcile_marker_labels.
+        await self._reconcile_marker_labels()
 
     async def get_file_content_hashes(self, project_name: str, file_path: str) -> dict[str, EntityHashData]:
         """Return ``{uid: EntityHashData}`` for non-structural nodes."""
