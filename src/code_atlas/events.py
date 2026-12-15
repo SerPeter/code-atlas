@@ -471,8 +471,30 @@ class EventBus:
             return list(result[1]) if len(result) > 1 else []
 
     async def ack(self, topic: Topic, group: str, *msg_ids: bytes) -> int:
-        """Acknowledge messages after successful processing."""
-        return await self._redis.xack(self._stream_key(topic), group, *msg_ids)
+        """Acknowledge messages after successful processing, and delete them.
+
+        XACK alone only removes an entry from the group's PEL; the entry itself stays in the
+        stream until ``MAXLEN`` trims it, so every stream of every project kept up to
+        ``stream_maxlen`` finished events. On a shared Valkey that is the per-stream cap times
+        two topics times however many worktrees ever indexed, which filled a 256MB
+        ``noeviction`` instance and blocked every write, the indexer lease's included.
+
+        Deleting on ack keeps a stream as large as its outstanding work and no larger. It is
+        sound because each stream has exactly one consumer group ("ast" on file-changed,
+        "embed" on embed-dirty) and nothing reads stream history: once that group acks an
+        entry, nobody will ever ask for it again. A second group on a stream would break this
+        -- its unread entries would vanish -- so add one only together with a different
+        retention rule. MULTI so a crash cannot leave an entry acked but still occupying memory.
+
+        Group lag stays exact: an entry is only acked after delivery, so every deletion sits at
+        or behind the group's last-delivered id, which is the region Valkey can count past.
+        """
+        key = self._stream_key(topic)
+        async with self._redis.pipeline(transaction=True) as pipe:
+            pipe.xack(key, group, *msg_ids)
+            pipe.xdel(key, *msg_ids)
+            acked, _deleted = await pipe.execute()
+        return int(acked)
 
     async def consumer_registrations(self, topic: Topic, group: str) -> list[tuple[str, int, int]]:
         """``(name, pending, idle_ms)`` for every consumer registered in *group*.

@@ -177,6 +177,36 @@ async def test_group_info_counts_pending_and_lag(bus) -> None:
     assert multi == [{"pending": 1, "lag": 1}, {"pending": 0, "lag": 0}]
 
 
+async def test_acked_entries_no_longer_occupy_the_stream(bus) -> None:
+    """A stream holds outstanding work, not history: an acked entry is gone.
+
+    On Valkey that is the memory bound -- XACK alone left every finished event in the stream
+    until MAXLEN trimmed it, and per-stream retention times every worktree's project filled a
+    shared `noeviction` instance. Acks out of publish order are the case to pin: deleting the
+    newest delivered entry first must not cost the group its lag, or the drain wait, which
+    reads an unknown lag as "not drained", would never finish.
+    """
+    await bus.ensure_group(TOPIC, "g")
+    await bus.publish_many(TOPIC, [_event("a"), _event("b"), _event("c")])
+    batch = await bus.read_batch(TOPIC, "g", "c1", count=10, block_ms=500)
+    assert len(batch) == 3
+
+    assert await bus.ack(TOPIC, "g", batch[2][0]) == 1
+    assert await bus.stream_group_info(TOPIC, "g") == {"pending": 2, "lag": 0}
+    if isinstance(bus, EventBus):
+        assert await bus._redis.xlen(bus._stream_key(TOPIC)) == 2
+
+    assert await bus.ack(TOPIC, "g", batch[0][0], batch[1][0]) == 2
+    assert await bus.stream_group_info(TOPIC, "g") == {"pending": 0, "lag": 0}
+    if isinstance(bus, EventBus):
+        assert await bus._redis.xlen(bus._stream_key(TOPIC)) == 0
+
+    # The emptied stream keeps its group, so the consumer reads on without NOGROUP.
+    await bus.publish(TOPIC, _event("d"))
+    assert _paths(await bus.read_batch(TOPIC, "g", "c1", count=10, block_ms=500)) == ["d"]
+    assert await bus.stream_group_info(TOPIC, "g") == {"pending": 1, "lag": 0}
+
+
 async def test_a_never_published_stream_reads_as_an_empty_group(bus) -> None:
     """Single and multi answer alike for a stream nothing has ever touched.
 
