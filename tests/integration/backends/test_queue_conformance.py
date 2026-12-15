@@ -459,3 +459,20 @@ async def _group_exists(bus: Any) -> bool:
     except ConsumerGroupMissingError:
         return False
     return True
+
+
+async def test_valkey_reports_its_memory_against_maxmemory(settings) -> None:
+    """The health check's input, read from a real server: the test container runs with
+    `--maxmemory 64mb --maxmemory-policy noeviction` (tests/conftest.py)."""
+    async with redis_client(settings.redis) as client:
+        bus = EventBus(client, settings.redis, project_name="test-main")
+        try:
+            await bus.ping()
+        except Exception as exc:
+            pytest.skip(f"Valkey not available: {exc}")
+        used, maxmemory, policy = await bus.memory_usage()
+
+    if maxmemory != 64 * 2**20:
+        pytest.skip(f"an external Valkey (ATLAS_TEST_VALKEY_PORT) with maxmemory={maxmemory}")
+    assert 0 < used < maxmemory
+    assert policy == "noeviction"
