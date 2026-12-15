@@ -509,8 +509,10 @@ def count_tokenizer(stats: StubStats) -> Iterator[StubStats]:
     must NOT patch `_embed_call` -- patching it is what would stop the request ever
     reaching the socket the transport stub exists to exercise.
     """
-    import litellm  # noqa: PLC0415
+    from code_atlas.search.embeddings import litellm_module  # noqa: PLC0415
 
+    # Through the accessor, so the import sees the same environment EmbedClient's does.
+    litellm = litellm_module()
     real_encode = litellm.encode
 
     def _counting_encode(*args: Any, **kwargs: Any) -> Any:
@@ -549,10 +551,9 @@ def stub_provider(dimension: int) -> Iterator[StubStats]:
     """
     from types import SimpleNamespace  # noqa: PLC0415
 
-    import litellm  # noqa: PLC0415
+    from code_atlas.search.embeddings import EmbedClient, litellm_module  # noqa: PLC0415
 
-    from code_atlas.search.embeddings import EmbedClient  # noqa: PLC0415
-
+    litellm = litellm_module()
     stats = StubStats()
     real_init = EmbedClient.__init__
     real = EmbedClient._embed_call  # noqa: SLF001 - substituting the network boundary is the point
