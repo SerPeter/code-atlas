@@ -1376,7 +1376,10 @@ def _spawn_indexing(
             return
         exc = finished.exception()
         if exc is not None:
-            logger.exception("Daemon startup failed", exc_info=exc)
+            # opt(exception=), not exception(exc_info=): loguru ignores exc_info and reads
+            # sys.exc_info(), which is empty in a done-callback, so every startup failure was
+            # logged as "NoneType: None" with the actual error dropped.
+            logger.opt(exception=exc).error("Daemon startup failed")
         elif finished.result() and daemon.standby:
             logger.info("Standing by for the indexer lease ({})", daemon.disabled_reason)
         elif finished.result():

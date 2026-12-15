@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import subprocess
 import sys
 from pathlib import Path
@@ -2184,6 +2185,44 @@ class TestNoIndexMode:
         assert calls, "daemon.start was never called"
         assert calls[0]["catchup"] is True
         assert daemon.disabled_reason == ""
+
+    async def test_a_failed_start_logs_its_actual_error(self):
+        """The done-callback runs outside any ``except``, so a loguru call that relies on
+        ``sys.exc_info()`` logs "NoneType: None" -- 231 such lines hid every real cause."""
+        from loguru import logger
+
+        from code_atlas.server.mcp import _spawn_indexing
+
+        daemon, settings, ready, auto_index = self._args(True)
+
+        async def failing_start(*_a, **_kw):
+            raise RuntimeError("valkey says OOM")
+
+        daemon.start = failing_start
+        records: list[str] = []
+        sink = logger.add(records.append, level="ERROR", format="{message}\n{exception}")
+        try:
+            task = _spawn_indexing(
+                daemon,
+                settings,
+                None,  # ty: ignore[invalid-argument-type]
+                None,  # ty: ignore[invalid-argument-type]
+                limiter=unpaced(),
+                catchup=True,
+                auto_index=auto_index,
+                first_index_ready=ready,
+            )
+            assert task is not None
+            with contextlib.suppress(RuntimeError):
+                await task
+            await asyncio.sleep(0)  # done-callbacks run on the next loop iteration
+        finally:
+            logger.remove(sink)
+
+        logged = "".join(records)
+        assert "Daemon startup failed" in logged
+        assert "valkey says OOM" in logged
+        assert "NoneType: None" not in logged
 
 
 class TestToolTracing:
