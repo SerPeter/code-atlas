@@ -9,14 +9,14 @@ from __future__ import annotations
 import asyncio
 import difflib
 import hashlib
+import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-import litellm
 import pathspec
 from loguru import logger
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
+from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from code_atlas.chunking import CHARS_PER_TOKEN_FALLBACK, SplitResult, split_embed_text
 from code_atlas.search.ratelimit import ConcurrencyGate, RateBudget
@@ -29,16 +29,62 @@ if TYPE_CHECKING:
 
 _tracer = get_tracer(__name__)
 
-# Transient provider errors worth retrying — rate limits, connection issues,
-# timeouts, 5xx. Deliberately excludes non-retryable errors (bad request, auth
-# failure) so those still fail fast.
-_RETRYABLE_ERRORS = (
-    litellm.RateLimitError,
-    litellm.APIConnectionError,
-    litellm.Timeout,
-    litellm.ServiceUnavailableError,
-    litellm.InternalServerError,
-)
+
+def litellm_module() -> Any:
+    """litellm, imported on first use.
+
+    Not a module-level import: it costs ~4s, and everything that reaches this module --
+    the MCP server, the CLI, the search engine -- paid it at startup whether it embedded
+    anything or not. The MCP handshake waited for it. Every use in this module goes through
+    here: a bare ``litellm`` name lookup would not reach the module ``__getattr__`` below.
+
+    The first call blocks for the whole import. Code on an event loop awaits
+    :func:`preload_litellm` before its first touch rather than calling this cold.
+    """
+    module = globals().get("litellm")
+    if module is None:
+        # Before the import, not after: litellm fetches its model cost map over the network
+        # *during* import (one attempt, 5s timeout), blocking whoever imports it. The bundled
+        # copy is enough -- nothing here prices calls, and max_input_tokens / rpm come from
+        # config or fall back to the registry entry the bundle already carries. setdefault,
+        # so a user who wants the live map can still ask for it.
+        os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+        import litellm as module  # noqa: PLC0415 - deferred on purpose, see above
+
+        globals()["litellm"] = module
+    return module
+
+
+def __getattr__(name: str) -> Any:
+    # `embeddings.litellm` stays an attribute -- tests patch `...embeddings.litellm.aembedding`.
+    if name == "litellm":
+        return litellm_module()
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+async def preload_litellm() -> None:
+    """Import litellm in a worker thread, so an event loop is not held for the ~4s it takes.
+
+    Await this before the first thing on a loop that touches litellm (building an
+    ``EmbedClient`` does). Awaiting it is also what makes that touch safe while another
+    preload is still running: the import lock would otherwise park the loop thread on the
+    half-finished import.
+    """
+    if "litellm" not in globals():
+        await asyncio.to_thread(litellm_module)
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Transient provider errors worth retrying — rate limits, connection issues, timeouts,
+    5xx. Deliberately excludes non-retryable errors (bad request, auth failure) so those
+    still fail fast. A function rather than a tuple of classes, which would need litellm
+    at import time.
+    """
+    lm = litellm_module()
+    return isinstance(
+        exc, (lm.RateLimitError, lm.APIConnectionError, lm.Timeout, lm.ServiceUnavailableError, lm.InternalServerError)
+    )
 
 
 _TOKEN_CACHE_SIZE = 512
@@ -156,7 +202,7 @@ class EmbedClient:
         if configured is not None:
             return configured
         try:
-            value = litellm.get_model_info(self._model).get(field)
+            value = litellm_module().get_model_info(self._model).get(field)
         except Exception:
             value = None
         if value:
@@ -178,7 +224,7 @@ class EmbedClient:
         if self._settings.max_input_tokens is not None:
             return int(self._settings.max_input_tokens * self._settings.truncate_ratio)
         try:
-            info = litellm.get_model_info(self._model)
+            info = litellm_module().get_model_info(self._model)
             limit = info.get("max_input_tokens")
             if limit and limit > 0:
                 effective = int(limit * self._settings.truncate_ratio)
@@ -232,7 +278,7 @@ class EmbedClient:
 
         if self._encode_ok is not False:
             try:
-                count = len(litellm.encode(model=self._model, text=text))
+                count = len(litellm_module().encode(model=self._model, text=text))
             except Exception:
                 self._encode_ok = False
             else:
@@ -277,7 +323,7 @@ class EmbedClient:
         counts: list[int] = []
         for text in texts:
             try:
-                tokens = litellm.encode(model=self._model, text=text)
+                tokens = litellm_module().encode(model=self._model, text=text)
             except Exception:
                 result.append(text)
                 counts.append(len(text) // 4)
@@ -287,7 +333,7 @@ class EmbedClient:
                 counts.append(len(tokens))
             else:
                 try:
-                    truncated = litellm.decode(model=self._model, tokens=tokens[:limit])
+                    truncated = litellm_module().decode(model=self._model, tokens=tokens[:limit])
                 except Exception:
                     truncated = text[: limit * 4]  # ~4 chars/token fallback
                 last_nl = truncated.rfind("\n")
@@ -299,7 +345,7 @@ class EmbedClient:
         return result, counts
 
     @retry(
-        retry=retry_if_exception_type(_RETRYABLE_ERRORS),
+        retry=retry_if_exception(_is_retryable),
         stop=stop_after_attempt(4),
         wait=wait_exponential(multiplier=1, min=1, max=20),
         before_sleep=lambda rs: logger.warning(
@@ -315,9 +361,10 @@ class EmbedClient:
         connection issues, timeouts, 5xx) — a burst of embedding calls during a large
         index/catchup is exactly the pattern that trips cloud provider rate limits.
         """
+        lm = litellm_module()
         try:
-            return await litellm.aembedding(**kwargs)
-        except litellm.RateLimitError:
+            return await lm.aembedding(**kwargs)
+        except lm.RateLimitError:
             # Tell every process, not just this one: the scale factor lives in Valkey, so
             # a single 429 damps the whole fleet's buckets and concurrency before the
             # retry above sleeps. Without it the sibling processes keep pushing at the
