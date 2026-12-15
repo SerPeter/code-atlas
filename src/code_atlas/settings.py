@@ -842,11 +842,11 @@ class RedisSettings(StrictSection):
     stream_prefix: str = Field(default="atlas", description="Prefix for Redis Stream keys.")
     stream_maxlen: int = Field(
         default=100_000,
-        description="Max entries per Redis Stream (XADD maxlen, approximate). "
-        "Must exceed the largest expected publish backlog, but a retained entry costs ~227 bytes: "
-        "the ceiling is a memory budget, not just a backlog guard. At 100k a single stream tops out "
-        "near 23MB, so one flooding project cannot exhaust the shared bus and OOM every other "
-        "project's streams. 0 disables trimming.",
+        description="Max entries per Redis Stream (XADD maxlen, approximate). Acked entries are "
+        "deleted on ack, so this bounds only work not yet processed: a backstop against one project "
+        "flooding the shared bus, not the steady-state size. Must exceed the largest expected publish "
+        "backlog, because anything trimmed past it was never indexed. An entry costs ~227 bytes, so at "
+        "100k a backlogged stream tops out near 23MB. 0 disables trimming.",
     )
 
 

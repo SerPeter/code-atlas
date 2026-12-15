@@ -66,6 +66,14 @@ async def _wait_for(
     return False
 
 
+async def _entries_added(event_bus: EventBus, key: str) -> int:
+    """How many entries were ever added to stream *key* (0 before it exists)."""
+    if not await event_bus._redis.exists(key):
+        return 0
+    info = await event_bus._redis.xinfo_stream(key)
+    return int(info.get(b"entries-added", info.get("entries-added", 0)))
+
+
 async def test_live_update_body_only_edit_reaches_graph_and_embed_stream(  # noqa: PLR0915
     settings: AtlasSettings,
     graph_client: GraphClient,
@@ -105,7 +113,9 @@ async def test_live_update_body_only_edit_reaches_graph_and_embed_stream(  # noq
     # Baselines: everything published from here on comes from the live pipeline
     fc_key = event_bus._stream_key(Topic.FILE_CHANGED)
     ed_key = event_bus._stream_key(Topic.EMBED_DIRTY)
-    fc_len_before = await event_bus._redis.xlen(fc_key)
+    # Counted by entries ever added, not XLEN: the AST consumer deletes what it acks, so
+    # a FileChanged can come and go between two polls and leave the length unchanged.
+    fc_added_before = await _entries_added(event_bus, fc_key)
     ed_len_before = await event_bus._redis.xlen(ed_key)
 
     # --- Phase 2: live watcher + AST consumer, wired like DaemonManager ---
@@ -133,7 +143,7 @@ async def test_live_update_body_only_edit_reaches_graph_and_embed_stream(  # noq
 
         # --- Phase 3: body-only edit (signature/docstring unchanged) ---
         async def _fc_grew() -> bool:
-            return await event_bus._redis.xlen(fc_key) > fc_len_before
+            return await _entries_added(event_bus, fc_key) > fc_added_before
 
         published = False
         for _attempt in range(3):
