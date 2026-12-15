@@ -109,6 +109,39 @@ def valkey_verdict(
     return CheckResult(name, CheckStatus.OK, f"Connected — {backend}")
 
 
+VALKEY_MEMORY_WARN = 0.80
+VALKEY_MEMORY_FAIL = 0.95
+
+
+def valkey_memory_verdict(addr: str, *, used: int, maxmemory: int, policy: str = "") -> CheckResult | None:
+    """Valkey's memory against its ``maxmemory``; None when there is no limit to measure against.
+
+    Worth its own check because a full Valkey is silent everywhere else: it still answers
+    PING, so the queue reads as connected, while under ``noeviction`` it refuses every write.
+    That took the indexer lease, every catch-up and every consumer down with it for 8 days,
+    for every project sharing the instance, before anyone noticed.
+    """
+    if maxmemory <= 0:
+        return None
+    name = "valkey_memory"
+    share = used / maxmemory
+    message = f"{share:.0%} of maxmemory ({used / 2**20:.0f} of {maxmemory / 2**20:.0f} MiB) — Valkey ({addr})"
+    if share < VALKEY_MEMORY_WARN:
+        return CheckResult(name, CheckStatus.OK, message)
+    detail = (
+        f"maxmemory-policy {policy or 'unknown'}. Once full, Valkey refuses writes: the indexer lease "
+        "cannot be taken or renewed, catch-up cannot publish and consumers cannot ack -- indexing stops "
+        "for every project on this instance, while queries keep answering."
+    )
+    suggestion = (
+        "Free it: run 'atlas project rm <name>' for projects nobody uses (an indexer restart also sweeps "
+        "queues of projects no longer in the graph), find large keys with 'valkey-cli --bigkeys', "
+        "or raise maxmemory."
+    )
+    status = CheckStatus.FAIL if share >= VALKEY_MEMORY_FAIL else CheckStatus.WARN
+    return CheckResult(name, status, message, detail=detail, suggestion=suggestion)
+
+
 def schema_verdict(stored: int | None, current: int, *, error: str = "") -> CheckResult:
     """The graph's schema version against the one this install writes."""
     name = "schema"

@@ -360,6 +360,16 @@ class EventBus:
         """Health check — returns True if Redis is reachable."""
         return await self._redis.ping()  # ty: ignore[invalid-await]  # stub widened to Awaitable[bool] | bool
 
+    async def memory_usage(self) -> tuple[int, int, str]:
+        """``(used_memory, maxmemory, maxmemory_policy)`` from ``INFO memory``; maxmemory 0 is unlimited."""
+        info = await self._redis.info("memory")
+        policy = info.get("maxmemory_policy", "")
+        return (
+            int(info.get("used_memory", 0)),
+            int(info.get("maxmemory", 0)),
+            policy.decode() if isinstance(policy, bytes) else str(policy),
+        )
+
     async def ensure_group(self, topic: Topic, group: str) -> None:
         """Idempotently create a consumer group (starts reading new messages)."""
         try:

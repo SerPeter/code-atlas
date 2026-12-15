@@ -16,6 +16,7 @@ from code_atlas.server.health import (
     check_pipeline,
     check_schema,
     check_valkey,
+    check_valkey_memory,
     run_health_checks,
 )
 from code_atlas.settings import AtlasSettings, EmbeddingSettings, MemgraphSettings, RedisSettings
@@ -407,6 +408,73 @@ async def test_check_valkey_warns_when_the_sqlite_fallback_is_active(tmp_path):
         assert "SQLite" in result.message
         assert "NOT Valkey" in result.message
         assert result.suggestion
+
+
+# ---------------------------------------------------------------------------
+# check_valkey_memory
+# ---------------------------------------------------------------------------
+
+_MIB = 2**20
+
+
+def _valkey_using(used_mib: float, max_mib: float) -> AsyncMock:
+    bus = AsyncMock()
+    bus.memory_usage = AsyncMock(return_value=(int(used_mib * _MIB), int(max_mib * _MIB), "noeviction"))
+    return bus
+
+
+async def test_valkey_memory_is_ok_below_eighty_percent():
+    result = await check_valkey_memory(_valkey_using(100, 256), RedisSettings())
+    assert result is not None
+    assert result.status == CheckStatus.OK
+    assert "39%" in result.message
+
+
+async def test_valkey_memory_warns_from_eighty_percent():
+    result = await check_valkey_memory(_valkey_using(205, 256), RedisSettings())
+    assert result is not None
+    assert result.status == CheckStatus.WARN
+
+
+async def test_a_nearly_full_valkey_fails_and_says_what_stops_and_how_to_fix_it():
+    """A full `noeviction` Valkey still answers PING: the queue check alone reads it as healthy
+    while every write -- the indexer lease included -- is refused."""
+    result = await check_valkey_memory(_valkey_using(250, 256), RedisSettings())
+    assert result is not None
+    assert result.status == CheckStatus.FAIL
+    assert "lease" in result.detail
+    assert "noeviction" in result.detail
+    assert "atlas project rm" in result.suggestion
+    assert "maxmemory" in result.suggestion
+
+
+async def test_an_unlimited_valkey_gets_no_memory_verdict():
+    assert await check_valkey_memory(_valkey_using(4096, 0), RedisSettings()) is None
+
+
+async def test_no_memory_verdict_for_sql_queues_or_an_unreadable_valkey(tmp_path):
+    from code_atlas.backends.sqlite_queue import SqliteEventBus
+
+    async with SqliteEventBus(tmp_path / "queue.sqlite3") as bus:
+        assert await check_valkey_memory(bus, RedisSettings()) is None
+    down = AsyncMock()
+    down.memory_usage = AsyncMock(side_effect=ConnectionRefusedError("refused"))
+    assert await check_valkey_memory(down, RedisSettings()) is None
+    assert await check_valkey_memory(None, RedisSettings()) is None
+
+
+async def test_run_health_checks_reports_valkey_memory(tmp_path):
+    (tmp_path / ".git").mkdir()
+    settings = AtlasSettings(project_root=tmp_path)
+    graph = AsyncMock()
+    graph.ping = AsyncMock(side_effect=ConnectionRefusedError("refused"))
+    bus = _valkey_using(250, 256)
+    bus.read_indexer_lease.return_value = None
+    bus.ping = AsyncMock(return_value=True)
+
+    report = await run_health_checks(settings, graph=graph, embed=AsyncMock(), bus=bus)
+
+    assert {c.name: c.status for c in report.checks}["valkey_memory"] == CheckStatus.FAIL
 
 
 # ---------------------------------------------------------------------------

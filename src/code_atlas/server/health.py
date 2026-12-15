@@ -16,6 +16,7 @@ from code_atlas.health_verdicts import (
     embeddings_verdict,
     memgraph_verdict,
     schema_verdict,
+    valkey_memory_verdict,
     valkey_verdict,
 )
 from code_atlas.indexing.orchestrator import StalenessChecker
@@ -152,6 +153,28 @@ async def check_valkey(
         return valkey_verdict(addr, reachable=False, embedded=embedded, postgres=postgres, detail=str(exc))
     detail = "" if ok else "ping returned false"
     return valkey_verdict(addr, reachable=bool(ok), embedded=embedded, postgres=postgres, chosen=chosen, detail=detail)
+
+
+async def check_valkey_memory(
+    bus: EventBus | SqliteEventBus | PostgresEventBus | None,
+    redis_settings: RedisSettings,
+    *,
+    timeout_s: float = _DEFAULTS.connect_timeout_s,
+) -> CheckResult | None:
+    """Report how close Valkey is to its ``maxmemory`` (:func:`valkey_memory_verdict`).
+
+    ``None`` for the SQL queues, which have no such limit, for an unlimited Valkey, and when
+    the INFO read fails -- reachability is :func:`check_valkey`'s to report, once.
+    """
+    if bus is None or isinstance(bus, SqliteEventBus | PostgresEventBus):
+        return None
+    try:
+        used, maxmemory, policy = await asyncio.wait_for(bus.memory_usage(), timeout=timeout_s)
+    except Exception:
+        return None
+    return valkey_memory_verdict(
+        f"{redis_settings.host}:{redis_settings.port}", used=used, maxmemory=maxmemory, policy=policy
+    )
 
 
 async def check_config(settings: AtlasSettings) -> CheckResult:
@@ -378,7 +401,7 @@ async def run_health_checks(
     # Phase 1: independent checks
     # The lease read belongs here too: it only needs the bus, and run after this phase it waited,
     # unbounded, on a Valkey that check_valkey had already found down.
-    config_res, mg_res, embed_res, valkey_res, lease_res = await asyncio.gather(
+    config_res, mg_res, embed_res, valkey_res, memory_res, lease_res = await asyncio.gather(
         check_config(settings),
         check_memgraph(
             graph,
@@ -393,6 +416,7 @@ async def run_health_checks(
             timeout_s=settings.health.connect_timeout_s,
             chosen=settings.backend.queue_choice == "sqlite",
         ),
+        check_valkey_memory(bus, settings.redis, timeout_s=settings.health.connect_timeout_s),
         check_indexer_lease(
             bus,
             timeout_s=settings.health.connect_timeout_s,
@@ -401,6 +425,9 @@ async def run_health_checks(
     )
 
     results = [mode_res, config_res, mg_res, embed_res, valkey_res]
+
+    if memory_res is not None:
+        results.append(memory_res)
 
     if lease_res is not None:
         results.append(lease_res)
