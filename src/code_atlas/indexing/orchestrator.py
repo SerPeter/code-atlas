@@ -40,6 +40,7 @@ from code_atlas.settings import (
     EmbeddingSettings,
     derive_project_name,
     extraction_key,
+    find_git_root,
     get_worktree_branch,
     resolve_git_dir,
 )
@@ -3377,9 +3378,49 @@ class _WorktreeCheckout:
     members: tuple[str, ...]
     main_root: Path | None
     last_used: float | None
+    # The linked worktree's own directory. Equal to root_path except for a monorepo
+    # sub-project whose top project is no longer in the graph: its root is a directory
+    # *inside* the worktree, which git never lists and which carries no ``.git`` of its own.
+    checkout_root: str
+
+    @property
+    def orphaned_sub_project(self) -> bool:
+        return self.checkout_root != self.root_path
 
 
-def _worktree_main_root(node: dict[str, Any], roots_by_name: dict[str, str]) -> Path | None:
+def _claude_worktree_dir(root: PurePosixPath) -> PurePosixPath | None:
+    """The nearest ``<main>/.claude/worktrees/<name>`` at or above *root*, or None."""
+    for candidate in (root, *root.parents):
+        if candidate.parent.name == "worktrees" and candidate.parent.parent.name == ".claude":
+            return candidate
+    return None
+
+
+def _checkout_dir(root_path: str) -> str:
+    """The worktree directory a project at *root_path* was indexed from.
+
+    While the directory is there, the filesystem answers: the nearest ancestor holding a
+    ``.git`` *file* -- what makes a directory a linked worktree. A main checkout's ``.git``
+    directory ends the search: nothing there is a worktree's. The filesystem goes first
+    because a linked worktree may itself sit inside a Claude worktree; read from the path,
+    it would be judged as that worktree's sub-project and deleted as "switched".
+
+    Only a checkout that no longer exists falls back to Claude Code's layout, read from the
+    path alone at any depth.
+    """
+    root = Path(root_path)
+    if root.is_dir():
+        git_root = find_git_root(root)
+        if git_root is None or git_root == root.resolve() or not (git_root / ".git").is_file():
+            return root_path
+        return git_root.as_posix()
+    stored = PurePosixPath(root_path)
+    if (claude := _claude_worktree_dir(stored)) is not None:
+        return root_path if claude == stored else str(claude)
+    return root_path
+
+
+def _worktree_main_root(node: dict[str, Any], checkout_root: str, roots_by_name: dict[str, str]) -> Path | None:
     """The main checkout behind a worktree project, or None when nothing ties it to one.
 
     ``main_root`` is stamped by ``_create_package_hierarchy``; a checkout indexed before
@@ -3388,16 +3429,19 @@ def _worktree_main_root(node: dict[str, Any], roots_by_name: dict[str, str]) -> 
     prefix happens to match. The name alone is not enough: a worktree is named after
     *its own* directory, so ``agent-1@agent-1`` names no project at all, which is how
     every Claude Code worktree used to be skipped by this sweep forever.
+
+    Both lookups go through *checkout_root*, not the project's own root: a sub-project's
+    root has no ``.git`` to ask, and its ``.claude/worktrees/<name>`` is an ancestor further
+    up than the immediate parent. Missing that kept every orphaned sub-project forever.
     """
     stored = node.get("main_root")
     if stored:
         return Path(stored)
-    root = Path(node["root_path"])
+    root = Path(checkout_root)
     if root.is_dir():
         return main_checkout(root)
-    stored_root = PurePosixPath(node["root_path"])
-    if stored_root.parent.name == "worktrees" and stored_root.parent.parent.name == ".claude":
-        return Path(str(stored_root.parent.parent.parent))
+    if (claude := _claude_worktree_dir(PurePosixPath(checkout_root))) is not None:
+        return Path(str(claude.parent.parent.parent))
     base_root = roots_by_name.get(node["project_name"].rpartition("@")[0])
     return Path(base_root) if base_root else None
 
@@ -3425,13 +3469,15 @@ def _worktree_checkouts(records: list[dict[str, Any]]) -> list[_WorktreeCheckout
             continue
         members = [top, *(n for n in worktree if inside(n, top))]
         stamps = [s for m in members for s in (m.get("last_indexed_at"), m.get("last_used_at")) if s is not None]
+        checkout_root = _checkout_dir(top["root_path"])
         checkouts.append(
             _WorktreeCheckout(
                 name=top["project_name"],
                 root_path=top["root_path"],
                 members=tuple(m["project_name"] for m in members),
-                main_root=_worktree_main_root(top, roots_by_name),
+                main_root=_worktree_main_root(top, checkout_root, roots_by_name),
                 last_used=max(stamps, default=None),
+                checkout_root=checkout_root,
             )
         )
     return checkouts
@@ -3460,11 +3506,18 @@ async def _checkout_removal_reason(checkout: _WorktreeCheckout, idle_days: float
     - **Idle** only from a stamp: a checkout with none is kept.
 
     A checkout no main checkout can be found for is never touched.
+
+    An orphaned sub-project (its top project already gone from the graph) is judged by the
+    worktree it sits in, never by its own root: that root is a subdirectory, which no
+    ``git worktree list`` contains and whose derived name is not the project's, so asking
+    about it directly would delete a live worktree's sub-project as removed or switched.
+    The branch is checked against the ``<top>`` its name was built from instead.
     """
     if checkout.main_root is None:
         logger.warning("GC: no main checkout found for worktree project '{}' — keeping it", checkout.name)
         return ""
-    root = Path(checkout.root_path)
+    checkout_dir = checkout.checkout_root
+    root = Path(checkout_dir)
     if not root.is_dir():
         worktrees = (
             await asyncio.to_thread(_git_worktree_list, checkout.main_root) if checkout.main_root.is_dir() else None
@@ -3474,13 +3527,16 @@ async def _checkout_removal_reason(checkout: _WorktreeCheckout, idle_days: float
                 "GC: worktree project '{}' checkout is unreachable ({}) and its main checkout {} cannot "
                 "corroborate a removal — keeping it",
                 checkout.name,
-                checkout.root_path,
+                checkout_dir,
                 checkout.main_root,
             )
         elif root.resolve() not in worktrees:
-            return f"its checkout {checkout.root_path} was removed"
-    elif get_worktree_branch(root) is not None and (current := derive_project_name(root)) != checkout.name:
-        return f"its checkout {checkout.root_path} is now '{current}'"
+            return f"its checkout {checkout_dir} was removed"
+    elif get_worktree_branch(root) is not None:
+        current = derive_project_name(root)
+        same = checkout.name.startswith(current + "/") if checkout.orphaned_sub_project else checkout.name == current
+        if not same:
+            return f"its checkout {checkout_dir} is now '{current}'"
     if checkout.last_used is not None and now - checkout.last_used > idle_days * 86_400:
         return f"nothing has used it for {(now - checkout.last_used) / 86_400:.0f} days"
     return ""

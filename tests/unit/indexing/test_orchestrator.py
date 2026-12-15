@@ -1698,6 +1698,70 @@ class TestGcWorktreeProjectsByCheckout:
 
         assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
 
+    async def test_removes_an_orphaned_sub_project_of_a_vanished_claude_worktree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The top project went first, so the sub-project is alone, with no stamp and no
+        main_root, and its `.claude/worktrees/<name>` is two levels up rather than one. It was
+        kept forever, with a "no main checkout found" warning on every daemon start."""
+        main = tmp_path / "repo"
+        main.mkdir()
+        graph = FakeGCGraph(
+            [_project("core554-x@exp/core554-x/exploratory", main / ".claude/worktrees/core554-x/exploratory")]
+        )
+        asked: list[Path] = []
+        monkeypatch.setattr(
+            orchestrator_module, "_git_worktree_list", lambda base_root: asked.append(base_root) or [main.resolve()]
+        )
+
+        assert await gc_worktree_projects(graph, idle_days=14) == ["core554-x@exp/core554-x/exploratory"]  # ty: ignore[invalid-argument-type]
+        assert [p.resolve() for p in asked] == [main.resolve()]
+
+    async def test_keeps_an_orphaned_sub_project_while_git_still_lists_its_worktree(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Gone means the *worktree* is gone. The sub-project's own root is never in
+        `git worktree list`, so judging that path would delete it on an unmounted drive."""
+        main = tmp_path / "repo"
+        main.mkdir()
+        worktree = main / ".claude/worktrees/x"
+        graph = FakeGCGraph([_project("x@x/core", worktree / "core")])
+        monkeypatch.setattr(
+            orchestrator_module, "_git_worktree_list", lambda base_root: [main.resolve(), worktree.resolve()]
+        )
+
+        assert await gc_worktree_projects(graph, idle_days=14) == []  # ty: ignore[invalid-argument-type]
+
+    @pytest.mark.parametrize("under", [".claude/worktrees", ""], ids=["claude-layout", "any-layout"])
+    async def test_keeps_an_orphaned_sub_project_of_a_live_worktree_on_its_branch(self, tmp_path: Path, under: str):
+        """Its root is a subdirectory: no `.git` of its own, and `derive_project_name` of it is
+        `core@exp/x` -- never the project's name. Judged by its own root, a live worktree's
+        sub-project would be deleted as "switched"."""
+        main, wt = _fake_worktree(tmp_path, "repo", "wt", "exp/x", under=under)
+        (wt / "core").mkdir()
+        graph = FakeGCGraph([_project("wt@exp/x/core", wt / "core")])
+
+        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert worktree_project_counts(await graph.get_project_status()) == {str(main).replace("\\", "/"): 1}
+
+    @pytest.mark.parametrize("under", [".claude/worktrees", ""], ids=["claude-layout", "any-layout"])
+    async def test_removes_an_orphaned_sub_project_its_worktree_switched_away_from(self, tmp_path: Path, under: str):
+        _, wt = _fake_worktree(tmp_path, "repo", "wt", "new", under=under)
+        (wt / "core").mkdir()
+        graph = FakeGCGraph([_project("wt@old/core", wt / "core"), _project("wt@new", wt)])
+
+        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == ["wt@old/core"]  # ty: ignore[invalid-argument-type]
+
+    async def test_keeps_a_linked_worktree_nested_inside_a_claude_worktree(self, tmp_path: Path):
+        """`libwt` has its own `.git` file, so it is its own checkout. Read from the path, it
+        looks like a sub-project of the Claude worktree above it and was deleted as "now 'w@wb'"."""
+        main, _ = _fake_worktree(tmp_path, "repo", "w", "wb", under=".claude/worktrees")
+        _, libwt = _fake_worktree(tmp_path, "repo", "libwt", "lb", under=".claude/worktrees/w")
+        graph = FakeGCGraph([_project("libwt@lb", libwt)])
+
+        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert worktree_project_counts(await graph.get_project_status()) == {str(main).replace("\\", "/"): 1}
+
     def test_a_branch_containing_a_slash_is_not_a_sub_project(self, tmp_path: Path):
         """`wt@feat` and `wt@feat/x` are two checkouts unless the second's root is inside the first."""
         main, a = _fake_worktree(tmp_path, "repo", "a", "feat")
