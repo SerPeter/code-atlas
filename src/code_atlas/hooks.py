@@ -437,15 +437,7 @@ def check_embeddings_cached(settings: AtlasSettings) -> CheckResult:
     emb = settings.embeddings
     if not emb.enabled:
         return embeddings_verdict(emb, ok=True)
-    cache = _state_dir() / "embeddings-ok.json"
-    key, now = embeddings_fingerprint(settings), time.time()
-    try:
-        known = {
-            k: t for k, t in json.loads(cache.read_text(encoding="utf-8")).items() if now - t < _EMBEDDINGS_OK_TTL_S
-        }
-    except OSError, ValueError, AttributeError:
-        known = {}
-    if key in known:
+    if embeddings_known_ok(settings):
         return embeddings_verdict(emb, ok=True)
     try:
         ok, detail = _embedding_call_succeeds(settings), ""
@@ -454,12 +446,36 @@ def check_embeddings_cached(settings: AtlasSettings) -> CheckResult:
     except Exception as exc:
         ok, detail = False, f"{type(exc).__name__}: {exc}"
     if ok:
-        known[key] = now
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(known), encoding="utf-8")
-        tmp.replace(cache)
+        remember_embeddings_ok(settings)
     return embeddings_verdict(emb, ok=ok, detail=detail)
+
+
+def _known_embedding_successes(now: float) -> dict[str, float]:
+    try:
+        cached = json.loads((_state_dir() / "embeddings-ok.json").read_text(encoding="utf-8")).items()
+        return {k: t for k, t in cached if now - t < _EMBEDDINGS_OK_TTL_S}
+    except OSError, ValueError, AttributeError:
+        return {}
+
+
+def embeddings_known_ok(settings: AtlasSettings) -> bool:
+    """Whether a check of this exact embedding config succeeded within the last day.
+
+    Shared with the MCP server's startup probe, which skips its billed call on a hit.
+    """
+    return embeddings_fingerprint(settings) in _known_embedding_successes(time.time())
+
+
+def remember_embeddings_ok(settings: AtlasSettings) -> None:
+    """Record a successful embedding check for :func:`embeddings_known_ok`. Never a failure."""
+    now = time.time()
+    known = _known_embedding_successes(now)
+    known[embeddings_fingerprint(settings)] = now
+    cache = _state_dir() / "embeddings-ok.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.with_suffix(f".{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(known), encoding="utf-8")
+    tmp.replace(cache)
 
 
 def _embedding_call_succeeds(settings: AtlasSettings) -> bool:
