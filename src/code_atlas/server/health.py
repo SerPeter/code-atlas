@@ -113,8 +113,20 @@ async def check_embeddings(
     embed_settings: EmbeddingSettings,
     *,
     timeout_s: float = _DEFAULTS.check_timeout_s,
+    pending: bool = False,
 ) -> CheckResult:
-    """Verify the embedding provider answers: config, model and credentials in one real call."""
+    """Verify the embedding provider answers: config, model and credentials in one real call.
+
+    *pending* means the MCP server's own startup probe has not finished. That is not a
+    failure, and probing again alongside it would only pay for the same answer twice.
+    """
+    if pending and embed_settings.enabled:
+        return CheckResult(
+            "embeddings",
+            CheckStatus.WARN,
+            "Pending — the startup check is still running",
+            detail="Vector search waits for it. Not a failure: ask again in a few seconds.",
+        )
     if not embed_settings.enabled or embed is None:
         return embeddings_verdict(embed_settings, ok=None if embed_settings.enabled else True)
     try:
@@ -369,6 +381,7 @@ async def run_health_checks(
     graph: GraphClient | SqliteGraphClient,
     bus: EventBus | SqliteEventBus | PostgresEventBus,
     embed: EmbedClient | None = None,
+    embed_pending: bool = False,
     daemon: DaemonManager | None = None,
 ) -> HealthReport:
     """Run all health checks and return an aggregated report.
@@ -384,11 +397,12 @@ async def run_health_checks(
     server from its AppContext.
 
     *embed* stays optional because it is genuinely optional (lightweight mode has none)
-    and needs no closing.
+    and needs no closing. *embed_pending* is the MCP server's: its client is still being
+    built and probed in the background, so there is none yet and none should be made here.
     """
     t0 = time.monotonic()
 
-    if embed is None and settings.embeddings.enabled:
+    if embed is None and settings.embeddings.enabled and not embed_pending:
         # No limiter on purpose: a health probe must answer "is the provider
         # reachable" immediately. Handing it the rate limiter would let a drained
         # bucket block the check and report the provider down when it is merely busy.
@@ -409,7 +423,7 @@ async def run_health_checks(
             timeout_s=settings.health.connect_timeout_s,
             chosen=settings.backend.graph_choice == "sqlite",
         ),
-        check_embeddings(embed, settings.embeddings, timeout_s=settings.health.check_timeout_s),
+        check_embeddings(embed, settings.embeddings, timeout_s=settings.health.check_timeout_s, pending=embed_pending),
         check_valkey(
             bus,
             settings.redis,

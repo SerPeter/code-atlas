@@ -36,7 +36,7 @@ from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
 from code_atlas.graph.client import GraphClient, QueryTimeoutError
-from code_atlas.hooks import main_checkout, read_session_cwd
+from code_atlas.hooks import embeddings_known_ok, main_checkout, read_session_cwd, remember_embeddings_ok
 from code_atlas.indexing.daemon import DaemonManager
 from code_atlas.indexing.orchestrator import StalenessChecker, StalenessInfo, assert_embedding_dimension_matches
 from code_atlas.schema import (
@@ -55,7 +55,7 @@ from code_atlas.schema import (
     ValueKind,
     Visibility,
 )
-from code_atlas.search.embeddings import EmbedClient, EmbeddingError
+from code_atlas.search.embeddings import EmbedClient, EmbeddingError, preload_litellm
 from code_atlas.search.engine import (
     CompactNode,
     SearchMode,
@@ -148,6 +148,9 @@ class AppContext:
     embed_down: bool = field(default=False, repr=False)
     embed_probe: asyncio.Task | None = field(default=None, repr=False)
     embed_probe_after: float = field(default=0.0, repr=False)
+    #: The startup build of `embed` and its provider probe, run after the handshake rather
+    #: than before it. `embed` is None until it finishes; see `_embeddings_settled`.
+    embed_setup: asyncio.Task | None = field(default=None, repr=False)
     #: One context serves every client (any transport but stdio), so nothing here may
     #: follow, or remember having told, a single one of them.
     shared: bool = field(default=False, repr=False)
@@ -268,6 +271,12 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
             # A network queue connects on first use, and the new indexer gives up without one.
             if app.auto_index and bus is not None:
                 await bus.ping()
+        if settings.embeddings.enabled:
+            # On the NEW root's settings, which build the EmbedClient below: a root with its own
+            # atlas.local.toml may enable what the launch config did not, and then nothing has
+            # preloaded. Before any state changes, and before that client touches litellm: on
+            # the loop thread a cold import would hold every session for ~4s.
+            await preload_litellm()
         if app.indexing_task is not None:
             app.indexing_task.cancel()
             # Not awaited itself: suppressing its cancellation would swallow our own, and the
@@ -288,6 +297,9 @@ async def _switch_root(app: AppContext, new_root: Path) -> None:
     # The backends -- and so the limiter -- stay the process's; only the embed client, which
     # holds no connection, is rebuilt. Its service may be another one, so it starts as up.
     enabled = app.settings.embeddings.enabled
+    if app.embed_setup is not None:
+        # Still building the old root's client, which would land on top of this one.
+        app.embed_setup.cancel()
     app.embed = EmbedClient(app.settings.embeddings, limiter=app.limiter) if enabled else None
     app.embed_down = False
 
@@ -942,13 +954,71 @@ async def _probe_embedding_service(app: AppContext, embed: EmbedClient) -> None:
         logger.info("Embedding service is back — searching with vectors again")
 
 
+async def _set_up_embeddings(app: AppContext, settings: AtlasSettings) -> None:
+    """Build the query embedder and prove the provider answers -- after the handshake.
+
+    Both ran in the lifespan, so ``initialize`` waited for them: ~4s importing litellm, then a
+    billed provider call, and with the provider down its whole retry ladder (40s+ against a
+    stopped TEI). A success within the day is taken from the session-start hook's cache rather
+    than bought again, and a new one is recorded there; a failure never is.
+
+    The outcome is the one the lifespan reached: unreachable means searching without vectors,
+    with the same warning, until a later search's probe finds it back.
+    """
+    probed = False
+    try:
+        await preload_litellm()
+        embed = EmbedClient(settings.embeddings, limiter=app.limiter)
+        up = embeddings_known_ok(settings)
+        if not up:
+            with contextlib.suppress(Exception):
+                up = probed = await embed.health_check()
+    except Exception:
+        logger.exception("Embedding client failed to start — searching without vectors")
+        return
+    if not up:
+        logger.warning("Embedding service unreachable — searching without vectors until it answers.")
+    app.embed, app.embed_down = embed, not up
+    app.embed_probe_after = time.monotonic() + _EMBED_PROBE_COOLDOWN_S
+    if probed:
+        # After the client is installed, and never fatal: the cache only saves the next start a
+        # billed call. On Windows the replace fails while the session-start hook or another
+        # session has the file open, which is most likely exactly now, when they all start.
+        try:
+            remember_embeddings_ok(settings)
+        except OSError as exc:
+            logger.debug("Could not record the embedding check: {}", exc)
+
+
+async def _embeddings_settled(app: AppContext, timeout_s: float) -> bool:
+    """Wait up to *timeout_s* for the startup embedding setup. ``False`` while it is still running.
+
+    Without the wait, a search in a session's first seconds finds no client and answers
+    without vectors, which reads exactly like a provider that is down. The bound is the
+    caller's: the setup itself can run far longer -- against a provider that hangs, the
+    probe's retry ladder is four call timeouts plus its backoff, two minutes by default.
+    """
+    task = app.embed_setup
+    if task is None or task.done():
+        return True
+    done, _ = await asyncio.wait({task}, timeout=timeout_s)
+    return bool(done)
+
+
 async def _hybrid_embedder(app: AppContext) -> _QueryEmbedder | None:
     """The embedder for hybrid search's vector channel, or ``None`` to search without it.
 
     While the service is down this answers ``None`` at once and probes in the background:
-    a probe retries for seconds, and the other channels should not wait for it.
+    a probe retries for seconds, and the other channels should not wait for it. The one wait
+    is for the startup setup, whose answer nothing has yet -- and it is short, one health
+    check's worth: the search answers without vectors rather than block on a provider that
+    may be hanging. Vectors a mismatched model would drop are never waited for.
     """
-    if app.embed is None or await _stored_model_mismatch(app.graph, app.settings, _bound_project(app)):
+    if not app.settings.embeddings.enabled:
+        return None
+    if await _stored_model_mismatch(app.graph, app.settings, _bound_project(app)):
+        return None
+    if not await _embeddings_settled(app, app.settings.health.check_timeout_s) or app.embed is None:
         return None
     if not app.embed_down:
         return _QueryEmbedder(app)
@@ -1021,8 +1091,12 @@ def create_mcp_server(  # noqa: PLR0915
     """
 
     @asynccontextmanager
-    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0915
+    async def app_lifespan(server: MCPServer) -> AsyncGenerator[AppContext]:  # noqa: PLR0912, PLR0915
         init_telemetry(settings.observability, role="mcp", project=derive_project_name(settings.project_root))
+        # First, so the ~4s litellm import overlaps everything below and the handshake. In a
+        # thread: imported on the loop it would hold the handshake as the top-level import did.
+        enabled = settings.embeddings.enabled
+        preload = asyncio.get_running_loop().create_task(preload_litellm()) if enabled else None
 
         # Declared type stays GraphClient (the network backend) — SqliteGraphClient
         # is a structurally-compatible fallback, but full retyping of every
@@ -1044,13 +1118,21 @@ def create_mcp_server(  # noqa: PLR0915
         # "Never bootstrapped" must be read BEFORE ensure_schema() — ensure_schema()
         # sets the version as part of applying a fresh schema, so checking after
         # would always see a version and needs_first_index would never be True.
-        needs_first_index = await graph.get_schema_version() is None
+        schema_version = await graph.get_schema_version()
+        needs_first_index = schema_version is None
         # ATL-150 — ensure_schema rebuilds every vector index at the CONFIGURED dimension,
         # so an MCP server started from a checkout whose config disagrees with the graph
         # would orphan every stored vector just by connecting. Refuse instead: this process
         # only reads, and it has no business rewriting indices it cannot repair.
         await assert_embedding_dimension_matches(graph, settings)
-        await graph.ensure_schema()
+        # A graph already at this version only needs reconciling, and on Memgraph that is a
+        # write sweep across every entity label (~0.7s on a large graph) that nothing here
+        # waits on -- so it runs after the handshake. A fresh or older graph is set up first:
+        # every query depends on that. SQLite keeps it inline: its reconcile is local DDL that
+        # also carries the side tables' shape changes, which its queries need before they run.
+        defer_reconcile = schema_version == SCHEMA_VERSION and not isinstance(graph, SqliteGraphClient)
+        if not defer_reconcile:
+            await graph.ensure_schema()
         first_index_ready = asyncio.Event()
         if not needs_first_index:
             first_index_ready.set()
@@ -1068,10 +1150,10 @@ def create_mcp_server(  # noqa: PLR0915
         if isinstance(graph, SqliteGraphClient):
             server.remove_tool("find_communities")
 
-        # Embedding setup — skipped entirely in lightweight mode
-        embed: EmbedClient | None = None
-        embed_down = settings.embeddings.enabled
-        if not settings.embeddings.enabled:
+        # Embedding setup — skipped entirely in lightweight mode. Only the stored-model check
+        # runs here: it is one graph read, and it is what strict mode refuses on. The client
+        # and the provider probe are `_set_up_embeddings`, after the handshake.
+        if not enabled:
             logger.info("Lightweight mode: embeddings disabled, vector search unavailable")
         else:
             stored_model = await _stored_model_mismatch(graph, settings, derive_project_name(settings.project_root))
@@ -1089,13 +1171,9 @@ def create_mcp_server(  # noqa: PLR0915
                     stored_model,
                     settings.embeddings.model,
                 )
-
-            # Implicit degradation: hybrid search skips the vector channel until it answers.
-            embed = EmbedClient(settings.embeddings, limiter=backends.limiter)
-            with contextlib.suppress(Exception):
-                embed_down = not await embed.health_check()
-            if embed_down:
-                logger.warning("Embedding service unreachable — searching without vectors until it answers.")
+        reconcile = (
+            asyncio.get_running_loop().create_task(_reconcile_schema_in_background(graph)) if defer_reconcile else None
+        )
         staleness = StalenessChecker(settings.project_root)
         daemon = DaemonManager()
         # Decided here and fixed for the life of the process, so every tool can share
@@ -1106,13 +1184,11 @@ def create_mcp_server(  # noqa: PLR0915
             graph=graph,
             bus=bus,
             settings=settings,
-            embed=embed,
+            embed=None,
             staleness=staleness,
             limiter=backends.limiter,
             daemon=daemon,
             resolved_root=settings.project_root,
-            embed_down=embed_down,
-            embed_probe_after=time.monotonic() + _EMBED_PROBE_COOLDOWN_S,
             shared=shared,
             needs_first_index=needs_first_index,
             first_index_ready=first_index_ready,
@@ -1154,6 +1230,10 @@ def create_mcp_server(  # noqa: PLR0915
             first_index_ready=first_index_ready,
         )
 
+        if enabled:
+            # Implicit degradation: hybrid search skips the vector channel until it answers.
+            app_ctx.embed_setup = asyncio.get_running_loop().create_task(_set_up_embeddings(app_ctx, settings))
+
         follower = asyncio.get_running_loop().create_task(_follow_session_cwd_forever(app_ctx))
 
         try:
@@ -1162,7 +1242,9 @@ def create_mcp_server(  # noqa: PLR0915
             # Indexing is cancelled first, before anything is awaited: a daemon start still
             # in flight that gets one more turn of the loop can open a SQLite connection the
             # teardown below never sees.
-            background = [t for t in (follower, app_ctx.embed_probe) if t is not None]
+            background = [
+                t for t in (follower, app_ctx.embed_probe, app_ctx.embed_setup, reconcile, preload) if t is not None
+            ]
             for task in background:
                 task.cancel()
             if app_ctx.indexing_task is not None:
@@ -1341,6 +1423,14 @@ def _register_node_tools(mcp: MCPServer) -> None:
 _BACKEND_NOTE: dict[str, Any] = {}
 
 
+async def _reconcile_schema_in_background(graph: GraphClient) -> None:
+    """``GraphClient.reconcile_schema``, logged rather than raised: nothing awaits it."""
+    try:
+        await graph.reconcile_schema()
+    except Exception as exc:
+        logger.warning("Schema reconcile failed; the next start tries again: {}", exc)
+
+
 def _spawn_indexing(
     daemon: DaemonManager,
     settings: AtlasSettings,
@@ -1367,9 +1457,17 @@ def _spawn_indexing(
         )
         return None
 
-    task = asyncio.get_running_loop().create_task(
-        daemon.start(settings, graph, bus, limiter=limiter, catchup=catchup, first_index_ready=first_index_ready)
-    )
+    async def start() -> bool:
+        if settings.embeddings.enabled:
+            # The daemon builds an EmbedClient on this loop, and the catch-up embeds; either
+            # would import litellm cold on the loop thread and hold every tool call, the
+            # handshake included, for ~4s. The lifespan's preload is usually done by now.
+            await preload_litellm()
+        return await daemon.start(
+            settings, graph, bus, limiter=limiter, catchup=catchup, first_index_ready=first_index_ready
+        )
+
+    task = asyncio.get_running_loop().create_task(start())
 
     def _on_daemon_started(finished: asyncio.Task) -> None:
         if finished.cancelled():
@@ -1737,6 +1835,12 @@ def _register_search_tools(mcp: MCPServer) -> None:
         if label and label not in NodeLabel:
             valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
             return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
+        # The full call timeout, not hybrid's short wait: this tool has nothing but vectors.
+        if app.settings.embeddings.enabled and not await _embeddings_settled(app, app.settings.embeddings.timeout_s):
+            return _error(
+                "Vector search is not ready yet — the embedding service is still being checked. Retry shortly.",
+                code="EMBEDDINGS_STARTING",
+            )
         if app.embed is None:
             return _error("Vector search unavailable — embeddings are disabled.", code="EMBEDDINGS_DISABLED")
         try:
@@ -2200,7 +2304,10 @@ def _register_info_tools(mcp: MCPServer) -> None:
         # Exempted from the first-index gate — must stay reachable so a blocked
         # caller can see the pipeline state that's blocking the other tools.
         app = await _ensure_root(ctx, require_index=False)
-        report = await run_health_checks(app.settings, graph=app.graph, bus=app.bus, embed=app.embed, daemon=app.daemon)
+        pending = app.embed_setup is not None and not app.embed_setup.done()
+        report = await run_health_checks(
+            app.settings, graph=app.graph, bus=app.bus, embed=app.embed, embed_pending=pending, daemon=app.daemon
+        )
         return {
             "ok": report.ok,
             "degraded": report.degraded,
