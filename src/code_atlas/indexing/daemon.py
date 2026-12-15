@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any
 from loguru import logger
 
 from code_atlas.events import INDEXER_LEASE_TTL_MS, EventBus, Topic, new_lease_owner
+from code_atlas.graph.client import GraphClient
 from code_atlas.indexing.consumers import ASTConsumer, EmbedConsumer
 from code_atlas.indexing.orchestrator import (
     FileScope,
@@ -37,7 +38,6 @@ from code_atlas.telemetry import is_enabled as telemetry_enabled
 from code_atlas.telemetry import set_backlog
 
 if TYPE_CHECKING:
-    from code_atlas.graph.client import GraphClient
     from code_atlas.search.ratelimit import Limiter
     from code_atlas.settings import AtlasSettings, ExtraVaultSettings
 
@@ -77,6 +77,25 @@ _CHECKPOINT_BACKOFF_MAX_S = 900.0
 # consumers, never an index pass, so ``last_indexed_at`` alone would make a session that
 # has been editing for weeks look idle to the worktree GC ([worktrees] idle_days).
 _LAST_USED_STAMP_S = 3600.0
+
+
+async def _sweep_orphaned_queues(graph: GraphClient, bus: EventBus) -> None:
+    """Delete the Valkey queues of projects the graph no longer has (``EventBus.sweep_orphaned_queues``).
+
+    Only a shared Memgraph can vouch for which projects exist: an embedded SQLite graph knows
+    this checkout's projects and nothing of the other machines and checkouts sharing the
+    Valkey, so judged by it every one of theirs would look dead.
+    """
+    if not (isinstance(bus, EventBus) and isinstance(graph, GraphClient)):
+        return
+    try:
+        live = {n["project_name"] for r in await graph.get_project_status() if (n := r.get("n"))}
+        # An empty graph says nothing about the queue: a wiped or freshly pointed-at
+        # database would otherwise read every project on the Valkey as dead.
+        if live:
+            await bus.sweep_orphaned_queues(live)
+    except Exception:
+        logger.exception("Queue sweep failed — continuing startup")
 
 
 @dataclass
@@ -258,6 +277,9 @@ class DaemonManager:
                 logger.info("GC: removed {} worktree project(s): {}", len(removed), ", ".join(removed))
         except Exception:
             logger.exception("Worktree GC sweep failed — continuing startup")
+
+        # After the GC, so the projects it just removed are already absent from the graph.
+        await _sweep_orphaned_queues(graph, bus)
 
         # Before the watcher, not in the catch-up: a failed catch-up is logged and the live
         # pipeline starts anyway, which would build a refused project one file at a time.

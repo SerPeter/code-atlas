@@ -21,7 +21,7 @@ from loguru import logger
 from code_atlas.telemetry import get_tracer
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Collection
 
     from code_atlas.settings import RedisSettings
 
@@ -130,6 +130,26 @@ _LEASE_RENEW_S = INDEXER_LEASE_TTL_MS / 3000
 # they retry in lockstep forever, and each round the same one tends to win.
 _LEASE_POLL_S = 2.0
 _LEASE_POLL_JITTER = 0.5
+
+
+# A dead project's queue keys are swept only once nothing has touched them for this long.
+# Generous on purpose: the sweep sees every project on a shared Valkey, including ones
+# indexed into a graph this process cannot see, and what it deletes is work nobody has
+# delivered. A day of quiet with no lease is far past any index run or session restart,
+# and anything still wanted is republished by that project's next catch-up anyway.
+QUEUE_SWEEP_QUIET_S = 24 * 3600.0
+
+_PROJECT_KEY_SUFFIXES = frozenset({*(topic.value for topic in Topic), "indexer-lease", "indexer-yield"})
+
+
+def _glob_escape(text: str) -> str:
+    """*text* as a literal inside a ``SCAN MATCH`` pattern."""
+    return "".join("\\" + ch if ch in "*?[]\\" else ch for ch in text)
+
+
+def _field(info: Any, name: str) -> Any:
+    """One field of an ``XINFO`` reply, whose keys are bytes or str depending on the parser."""
+    return info.get(name.encode(), info.get(name))
 
 
 class StreamGroupInfo(TypedDict):
@@ -707,3 +727,83 @@ class EventBus:
             msg = "delete_project_queue needs a project: an unnamed bus writes streams every project shares"
             raise ValueError(msg)
         return int(await self._redis.delete(*(self._stream_key(topic) for topic in Topic)))
+
+    async def sweep_orphaned_queues(
+        self, live_projects: Collection[str], *, quiet_s: float = QUEUE_SWEEP_QUIET_S
+    ) -> dict[str, int]:
+        """Delete the queue keys of every project not in *live_projects*, across the whole prefix.
+
+        Nothing else ever removes them: the worktree GC deletes a project's graph data, and
+        ``atlas project rm`` is manual, so each abandoned worktree left two streams on the
+        shared Valkey for good -- 46k never-delivered events in one, 130 days old in another.
+
+        Only keys that parse as ``{prefix}:{project}:{suffix}`` for a suffix this bus writes,
+        and hold the type it writes there, are candidates; the rate limiter's
+        ``{prefix}:rl:{model}:*`` and anything foreign never match. A project is skipped while
+        anything says it may be alive: a held indexer lease, a pending yield request, a stream
+        entry or a consumer touch newer than *quiet_s*. The lease is checked again inside the
+        delete, atomically, so an indexer that starts in between keeps its streams.
+
+        Returns ``{project: entries removed}`` for each project whose keys were deleted.
+        """
+        # A monorepo's streams and lease are its root's, but the root gets a Project node only
+        # when it holds files outside every sub-project -- so ``mono`` may own the queue while
+        # only ``mono/a`` is in the graph. Every ``/``-prefix of a live name counts as live; a
+        # branch's own ``/`` only ever spares more, never less.
+        live = set(live_projects)
+        for name in live_projects:
+            live.update(name[:i] for i, ch in enumerate(name) if ch == "/")
+        by_project: dict[str, dict[str, bytes]] = {}
+        prefix = self._prefix + ":"
+        async for raw in self._redis.scan_iter(match=_glob_escape(prefix) + "*", count=1000):
+            key = raw.decode() if isinstance(raw, bytes) else raw
+            project, _, suffix = key[len(prefix) :].rpartition(":")
+            if project and suffix in _PROJECT_KEY_SUFFIXES and project not in live:
+                by_project.setdefault(project, {})[suffix] = raw
+
+        removed: dict[str, int] = {}
+        for project, keys in sorted(by_project.items()):
+            entries = await self._quiet_project_entries(keys, quiet_s)
+            if entries is None:
+                continue
+            lease = f"{prefix}{project}:indexer-lease"
+            script = (
+                "if redis.call('exists', KEYS[1]) == 1 then return -1 end return redis.call('del', unpack(KEYS, 2))"
+            )
+            deleted = await self._redis.eval(  # ty: ignore[invalid-await]  # stub widened to Awaitable[str] | str
+                script, 1 + len(keys), lease, *keys.values()
+            )
+            if int(deleted) < 0:
+                continue
+            logger.info(
+                "Queue sweep: removed '{}' ({} undelivered entries in {} key(s)) — no such project in the graph",
+                project,
+                entries,
+                int(deleted),
+            )
+            removed[project] = entries
+        return removed
+
+    async def _quiet_project_entries(self, keys: dict[str, bytes], quiet_s: float) -> int | None:
+        """How many entries a project's streams hold, or None if anything about it is recent
+        or not the shape this bus writes."""
+        if "indexer-lease" in keys or "indexer-yield" in keys:
+            return None  # both carry a TTL: present means someone renewed it within a minute
+        seconds, micros = await self._redis.time()
+        cutoff_ms = (seconds + micros / 1e6 - quiet_s) * 1000
+        entries = 0
+        for raw in keys.values():
+            if await self._redis.type(raw) not in (b"stream", "stream"):
+                return None
+            info = await self._redis.xinfo_stream(raw)
+            last_id = _field(info, "last-generated-id") or b"0-0"
+            last_ms = int((last_id.decode() if isinstance(last_id, bytes) else str(last_id)).partition("-")[0])
+            if last_ms > cutoff_ms:
+                return None
+            for group in await self._redis.xinfo_groups(raw):
+                name = _field(group, "name")
+                for consumer in await self._redis.xinfo_consumers(raw, name):
+                    if int(_field(consumer, "idle") or 0) < quiet_s * 1000:
+                        return None
+            entries += int(_field(info, "length") or 0)
+        return entries
