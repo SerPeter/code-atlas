@@ -609,3 +609,169 @@ class TestExcludedDirectoryAdd:
 
         assert visited == [app.as_posix()]
         assert {ev.path for _, ev in bus.published} == {"app/main.py"}
+
+
+class TestUnwatchablePath:
+    """One path the watch cannot walk must cost its own subtree, never every root.
+
+    Under polling -- which watchfiles turns on by itself under WSL -- notify walks every
+    watched tree on each poll, and a symlink that loops makes the walk report an error that
+    watchfiles raises as fatal. Retrying the same paths failed identically three times and
+    left the session watching nothing at all.
+    """
+
+    class _WatchAll(StubScope):
+        def is_watch_root(self, name: str) -> bool:
+            return True
+
+    @staticmethod
+    def _loop_error(path: Path) -> BaseException:
+        """What awatch raises on Linux polling for a self-referencing symlink (captured verbatim)."""
+        from watchfiles._rust_notify import WatchfilesRustInternalError
+
+        message = (
+            f"error in underlying watcher: IO error for operation on {path}: "
+            f'Too many levels of symbolic links (os error 40) about ["{path}"]'
+        )
+        return ExceptionGroup("unhandled errors in a TaskGroup", [WatchfilesRustInternalError(message)])
+
+    def _fake_awatch(self, monkeypatch, bad: set[Path], *, after_arming: bool = False) -> list[tuple[Path, ...]]:
+        """An awatch whose walk fails on any watched path that is, or leads to, a path in *bad*.
+
+        A directory *leading to* one fails even watched alone, as the polling walk does:
+        listing it visits the bad entry.
+        """
+        import code_atlas.indexing.watcher as watcher_module
+
+        armed: list[tuple[Path, ...]] = []
+
+        async def fake_awatch(*paths: Path, stop_event: asyncio.Event, recursive: bool = True, **_kw):
+            if not recursive:  # the root's own non-recursive watch: not under test
+                await stop_event.wait()
+                return
+            hit = next((b for b in sorted(bad) for p in paths if b == p or b.is_relative_to(p)), None)
+            if hit is not None and not after_arming:
+                raise self._loop_error(hit)
+            armed.append(paths)
+            yield set()
+            if hit is not None:
+                raise self._loop_error(hit)
+            await stop_event.wait()
+
+        monkeypatch.setattr(watcher_module, "awatch", fake_awatch)
+        return armed
+
+    def _tree(self, tmp_path: Path) -> Path:
+        for d in ("src/pkg", "training/experiments/x/cache/rung", "training/experiments/y", "docs"):
+            (tmp_path / d).mkdir(parents=True)
+        (tmp_path / "training" / "train.py").write_text("x = 1\n")
+        (tmp_path / "training" / "experiments" / "x" / "run.py").write_text("x = 1\n")
+        return tmp_path / "training" / "experiments" / "x" / "cache"
+
+    def _watcher(self, tmp_path: Path) -> FileWatcher:
+        settings = WatcherSettings(debounce_s=0.05, max_wait_s=0.5)
+        return FileWatcher(tmp_path, RecordingBus(), self._WatchAll(), settings)  # ty: ignore[invalid-argument-type]
+
+    def _expected(self, tmp_path: Path) -> set[Path]:
+        """Everything but the bad path and the directories leading to it -- whose files are watched one by one."""
+        root = tmp_path.resolve()
+        training = root / "training"
+        return {
+            root / "docs",
+            root / "src",
+            training / "train.py",
+            training / "experiments" / "y",
+            training / "experiments" / "x" / "run.py",
+        }
+
+    async def test_a_looping_path_costs_only_its_own_subtree(self, tmp_path: Path, monkeypatch) -> None:
+        bad = self._tree(tmp_path).resolve()
+        armed = self._fake_awatch(monkeypatch, {bad})
+        watcher = self._watcher(tmp_path)
+        try:
+            await watcher._rearm_tree()
+            assert watcher._tree_task is not None, "nothing is watched: one bad path took every root down"
+            assert set(armed[-1]) == self._expected(tmp_path)
+            assert watcher._unwatchable == {bad}
+        finally:
+            watcher.stop()
+            await watcher._stop_tree()
+
+    async def test_a_path_that_turns_bad_after_arming_is_routed_around(self, tmp_path: Path, monkeypatch) -> None:
+        """A training job creating the loop later killed the watcher for good: a watch that
+        dies after arming stops the watcher, and the supervisor does not restart a stopped one."""
+        bad = self._tree(tmp_path).resolve()
+        armed = self._fake_awatch(monkeypatch, {bad}, after_arming=True)
+        watcher = self._watcher(tmp_path)
+        try:
+            await watcher._rearm_tree()
+            for _ in range(100):
+                if watcher._unwatchable and watcher._tree_task is not None and not watcher._tree_task.done():
+                    break
+                await asyncio.sleep(0.02)
+            if watcher._rerouting is not None:
+                await watcher._rerouting
+            assert not watcher.stopped
+            assert set(armed[-1]) == self._expected(tmp_path)
+            assert watcher._tree_failure is None
+        finally:
+            watcher.stop()
+            await watcher._stop_tree()
+
+    async def test_a_reroute_that_cannot_rearm_stops_the_watcher(self, tmp_path: Path, monkeypatch) -> None:
+        """The watch being replaced is already dead, so a reroute that cannot arm must fail
+        loudly: "keeping" it left a watcher that looked alive and watched no subtree."""
+        import code_atlas.indexing.watcher as watcher_module
+
+        bad = self._tree(tmp_path).resolve()
+        calls = 0
+
+        async def fake_awatch(*paths: Path, stop_event: asyncio.Event, recursive: bool = True, **_kw):
+            nonlocal calls
+            if not recursive:
+                await stop_event.wait()
+                return
+            calls += 1
+            if calls > 1:
+                raise OSError(24, "Too many open files")  # unrelated to any path: no reroute
+            yield set()
+            raise self._loop_error(bad)
+
+        monkeypatch.setattr(watcher_module, "awatch", fake_awatch)
+        watcher = self._watcher(tmp_path)
+        try:
+            await watcher._rearm_tree()
+            for _ in range(100):
+                if watcher._rerouting is not None:
+                    break
+                await asyncio.sleep(0.02)
+            assert watcher._rerouting is not None
+            await watcher._rerouting
+            assert watcher.stopped, "a dead watch was kept: the watcher looks alive and watches nothing"
+            assert isinstance(watcher._tree_failure, OSError)
+        finally:
+            watcher.stop()
+            await watcher._stop_tree()
+
+    async def test_a_real_symlink_loop_under_polling(self, tmp_path: Path, monkeypatch) -> None:
+        """The real thing, where the platform can make a symlink: notify's polling walk, a
+        self-referencing link, and the watch still covering its siblings."""
+        import pytest
+
+        bad = self._tree(tmp_path)
+        (bad / "rung").rmdir()
+        bad.rmdir()
+        try:
+            bad.symlink_to(bad, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"cannot create a symlink here: {exc}")
+        monkeypatch.setenv("WATCHFILES_FORCE_POLLING", "1")
+        watcher = self._watcher(tmp_path)
+        try:
+            await watcher._rearm_tree()
+            assert watcher._tree_task is not None
+            assert watcher._unwatchable == {tmp_path.resolve() / "training" / "experiments" / "x" / "cache"}
+            assert any(p.name == "y" for p in watcher._tree_paths(watcher._tree_dirs)), "siblings lost their watch"
+        finally:
+            watcher.stop()
+            await watcher._stop_tree()

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,54 @@ _TREE_RUST_TIMEOUT_MS = 1000
 # A top-level directory can vanish between listing it and arming a watch on it, which
 # raises FileNotFoundError; each attempt re-lists.
 _ARM_ATTEMPTS = 3
+
+# What notify's walk reports when one path under a watch cannot be visited: a symlink that
+# points at itself (ELOOP) or a symlink to an ancestor. Only the polling backend reports these
+# -- watchfiles turns polling on by itself under WSL -- and it rescans on every poll, so the
+# error is not transient: watchfiles raises it as fatal, and retrying the same paths fails
+# the same way every time.
+_UNWATCHABLE_RE = re.compile(r"IO error for operation on (.+?): |File system loop found: (.+?) points to an ancestor")
+
+
+def _unwatchable_path(exc: BaseException | None) -> Path | None:
+    """The path a failed watch names as the one it could not walk, if it names one.
+
+    awatch raises from inside an anyio task group, so the watchfiles error is usually
+    wrapped in an ExceptionGroup whose own message does not carry it.
+    """
+    pending = [exc] if exc is not None else []
+    while pending:
+        current = pending.pop()
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        elif (match := _UNWATCHABLE_RE.search(str(current))) is not None:
+            return Path(match.group(1) or match.group(2))
+    return None
+
+
+def _paths_around(directory: Path, bad: set[Path]) -> list[Path]:
+    """What to watch under *directory* so that no path in *bad* is ever walked.
+
+    A directory on the way to a bad path cannot be watched itself, recursively or not: the
+    polling walk visits its entries, the bad one included. So it is descended into instead,
+    and its files are watched one by one -- edits to them still arrive, and only an entry
+    created there later goes unseen.
+    """
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return []
+    paths: list[Path] = []
+    for entry in entries:
+        path = Path(entry.path)
+        if path in bad:
+            continue
+        below = {b for b in bad if b.is_relative_to(path)}
+        if below and entry.is_dir(follow_symlinks=False):
+            paths.extend(_paths_around(path, below))
+        else:
+            paths.append(path)
+    return paths
 
 
 class FileWatcher:
@@ -113,6 +162,10 @@ class FileWatcher:
         self._tree_task: asyncio.Task[None] | None = None
         self._rearm_lock = asyncio.Lock()
         self._tree_failure: BaseException | None = None
+        # Paths a watch could not walk. Kept for the watcher's lifetime so a re-arm does not
+        # rediscover each of them one failed attempt at a time.
+        self._unwatchable: set[Path] = set()
+        self._rerouting: asyncio.Task[None] | None = None
 
     async def run(self) -> None:
         """Watch for filesystem changes until :meth:`stop` is called."""
@@ -126,6 +179,9 @@ class FileWatcher:
             if not root_task.done():
                 root_task.cancel()
                 await asyncio.gather(root_task, return_exceptions=True)
+            if self._rerouting is not None:
+                # Before the final stop, so a watch it arms is the one that gets stopped.
+                await asyncio.gather(self._rerouting, return_exceptions=True)
             async with self._rearm_lock:
                 await self._stop_tree()
 
@@ -156,11 +212,11 @@ class FileWatcher:
                 await self._rearm_tree()
             await self._on_change(changes)
 
-    async def _watch_tree(self, dirs: list[str], stop: asyncio.Event, armed: asyncio.Event) -> None:
-        """Recursive watch over *dirs*; sets *armed* once the OS watch exists."""
+    async def _watch_tree(self, paths: list[Path], stop: asyncio.Event, armed: asyncio.Event) -> None:
+        """Recursive watch over *paths*; sets *armed* once the OS watch exists."""
         try:
             async for changes in awatch(
-                *(self._root / d for d in dirs),
+                *paths,
                 debounce=200,
                 step=100,
                 stop_event=stop,
@@ -176,10 +232,16 @@ class FileWatcher:
         except Exception as exc:
             if not armed.is_set():
                 raise  # the arming loop in _rearm_tree retries
+            if self._note_unwatchable(exc):
+                # A path that became unwalkable after arming -- a job creating a looping
+                # symlink under a watched tree -- is routed around like one found at arming.
+                # From a task of its own, because _rearm_tree waits for this one to end.
+                self._rerouting = asyncio.get_running_loop().create_task(self._rearm_tree(force=True))
+                return
             # A watch that dies after arming would leave every included directory unwatched
             # while the watcher looked alive -- stop it, and let run() raise, as an awatch
             # failure did when there was only one watch.
-            logger.exception("Tree watch on {} failed", dirs)
+            logger.exception("Tree watch on {} failed", [p.name for p in paths])
             self._tree_failure = exc
             self.stop()
 
@@ -192,26 +254,62 @@ class FileWatcher:
         watched = [n for n in names if self._scope.is_watch_root(n)]
         return watched, [n for n in names if n not in watched]
 
-    async def _rearm_tree(self) -> None:
-        """Point the tree watch at the current set of top-level directories, if it changed.
+    def _tree_paths(self, dirs: list[str]) -> list[Path]:
+        """The paths to watch recursively for *dirs*, routed around every unwatchable path."""
+        paths: list[Path] = []
+        for d in dirs:
+            top = self._root / d
+            if top in self._unwatchable:
+                continue
+            bad = {u for u in self._unwatchable if u.is_relative_to(top)}
+            paths.extend(_paths_around(top, bad) if bad else [top])
+        return paths
+
+    def _note_unwatchable(self, exc: BaseException | None) -> bool:
+        """Record the path *exc* says a watch cannot walk; False if it names nothing new under the root."""
+        bad = _unwatchable_path(exc)
+        if bad is None or bad in self._unwatchable or not bad.is_relative_to(self._root) or bad == self._root:
+            return False
+        self._unwatchable.add(bad)
+        logger.warning(
+            "Not watching {} ({!r}): it cannot be walked, and one such path fails a whole recursive watch. "
+            "Everything else stays watched except entries created later in the directories leading to it "
+            "({} and above); the next catch-up index picks those up",
+            bad,
+            exc,
+            bad.parent,
+        )
+        return True
+
+    async def _rearm_tree(self, *, force: bool = False) -> None:
+        """Point the tree watch at the current set of top-level directories, if it changed (or *force*).
 
         The new watch is armed before the old one stops, so a re-arm can deliver a change
         twice (``_pending`` and the hash gate absorb that) but never miss one.
+
+        A watch that names a path it cannot walk is re-armed around that path rather than
+        retried as it was: every retry walks the same path and fails the same way, which is
+        how one looping symlink under ``training/`` used to leave the whole tree unwatched.
+        Routing around a path does not count as a failed attempt, because each one strictly
+        shrinks what is left to fail.
         """
         loop = asyncio.get_running_loop()
         async with self._rearm_lock:
-            for _ in range(_ARM_ATTEMPTS):
+            attempts = 0
+            exc: BaseException | None = None
+            while attempts < _ARM_ATTEMPTS:
                 if self._stop_event.is_set():
                     return
                 dirs, skipped = self._list_top_level_dirs()
-                if dirs == self._tree_dirs:
+                if dirs == self._tree_dirs and not force:
                     return
 
                 stop = asyncio.Event()
                 task: asyncio.Task[None] | None = None
-                if dirs:
+                paths = self._tree_paths(dirs)
+                if paths:
                     armed = asyncio.Event()
-                    task = loop.create_task(self._watch_tree(dirs, stop, armed))
+                    task = loop.create_task(self._watch_tree(paths, stop, armed))
                     armed_wait = loop.create_task(armed.wait())
                     try:
                         await asyncio.wait({task, armed_wait}, return_when=asyncio.FIRST_COMPLETED)
@@ -222,12 +320,23 @@ class FileWatcher:
                         armed_wait.cancel()
                     if not armed.is_set():
                         exc = None if task.cancelled() else task.exception()
+                        if self._note_unwatchable(exc):
+                            continue
+                        attempts += 1
                         logger.warning("Tree watch on {} did not start ({!r}) -- re-listing", dirs, exc)
                         continue
 
                 await self._stop_tree()
                 self._tree_dirs, self._tree_stop, self._tree_task = dirs, stop, task
                 logger.debug("Tree watch on {} top-level dir(s) {}; skipped {}", len(dirs), dirs, skipped)
+                return
+            if force:
+                # A forced re-arm replaces a watch that has already died, so there is nothing
+                # to keep: _tree_dirs would name dirs no task watches, and every later re-arm
+                # would see them unchanged and return. Fail as a watch dying after arming does.
+                logger.error("Tree watch could not be re-armed after {} attempts ({!r})", _ARM_ATTEMPTS, exc)
+                self._tree_failure = exc or RuntimeError("tree watch could not be re-armed")
+                self.stop()
                 return
             logger.error("Tree watch could not start after {} attempts; keeping {}", _ARM_ATTEMPTS, self._tree_dirs)
 
