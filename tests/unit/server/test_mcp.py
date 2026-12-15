@@ -1336,6 +1336,48 @@ class TestMaybeUpdateRoot:
         assert app.settings.project_root == new_root
         assert app.resolved_root == new_root
 
+    async def test_a_root_that_enables_embeddings_preloads_litellm_first(self, tmp_path, settings, monkeypatch):
+        """The launch config had them off, so nothing preloaded; the new root's client must not import cold."""
+        from contextlib import asynccontextmanager
+
+        from code_atlas.server.mcp import _switch_root
+
+        new_root = tmp_path / "other_project"
+        new_root.mkdir()
+        (new_root / ".git").mkdir()
+        (new_root / "atlas.local.toml").write_text("[embeddings]\nenabled = true\n", encoding="utf-8")
+        settings.embeddings.enabled = False
+
+        order: list[str] = []
+
+        async def preload() -> None:
+            order.append("preload")
+
+        def client(*_args: Any, **_kwargs: Any) -> MagicMock:
+            order.append("client")
+            return MagicMock()
+
+        @asynccontextmanager
+        async def queue(*_args: Any, **_kwargs: Any):
+            yield AsyncMock(), None
+
+        monkeypatch.setattr("code_atlas.server.mcp.preload_litellm", preload)
+        monkeypatch.setattr("code_atlas.server.mcp.EmbedClient", client)
+        monkeypatch.setattr("code_atlas.server.mcp.use_queue", queue)
+        app = AppContext(
+            bus=AsyncMock(),
+            graph=AsyncMock(),
+            settings=settings,
+            embed=None,
+            daemon=AsyncMock(),
+            resolved_root=settings.project_root,
+            limiter=unpaced(),
+            auto_index=False,
+        )
+        await _switch_root(app, new_root)
+        assert app.settings.embeddings.enabled
+        assert order == ["preload", "client"]
+
     async def test_ignores_non_project_root(self, tmp_path, settings):
         """A probed root that is not an Atlas project (no atlas.toml, not a git root)
         must NOT hijack the served project namespace — identity stays stable."""
@@ -1583,10 +1625,14 @@ class _FakeSchemaGraph:
         self.get_embedding_config = AsyncMock(return_value=None)
         self.get_project_embedding_model = AsyncMock(return_value=None)
 
+        self.ensure_schema_calls = 0
+        self.reconcile_schema = AsyncMock()
+
     async def get_schema_version(self) -> int | None:
         return self._version
 
     async def ensure_schema(self) -> None:
+        self.ensure_schema_calls += 1
         self._version = SCHEMA_VERSION
 
 
@@ -1652,6 +1698,88 @@ class TestAppLifespanNeedsFirstIndex:
             assert app_ctx.first_index_ready.is_set() is False
 
 
+class TestStartupStaysOffTheHandshake:
+    """What the lifespan no longer waits for: litellm's import, the schema reconcile, the daemon."""
+
+    def test_importing_the_server_does_not_import_litellm(self):
+        """litellm costs ~4s to import, and the server and CLI paid it before answering anything."""
+        code = """
+import os, sys
+os.environ.pop("LITELLM_LOCAL_MODEL_COST_MAP", None)
+import code_atlas.cli, code_atlas.server.mcp
+from code_atlas.search import embeddings
+assert "litellm" not in sys.modules, "litellm was imported at module load"
+assert embeddings.litellm.aembedding is not None, "tests patch it through this attribute"
+assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True", "the cost map fetch blocks the import"
+"""
+        result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, timeout=120)
+        assert result.returncode == 0, result.stderr[-2000:]
+
+    async def test_a_current_graph_is_reconciled_after_the_handshake(self, settings, monkeypatch):
+        from code_atlas.server.mcp import create_mcp_server
+
+        settings.embeddings.enabled = False
+        graph = _FakeSchemaGraph(initial_version=SCHEMA_VERSION)
+        hold = asyncio.Event()
+        graph.reconcile_schema = AsyncMock(side_effect=hold.wait)
+        _stub_backends(monkeypatch, graph)
+        monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
+
+        mcp = create_mcp_server(settings, catchup=False)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp):
+            assert graph.ensure_schema_calls == 0, "a current graph needs no setup before the handshake"
+            await asyncio.sleep(0)
+            graph.reconcile_schema.assert_awaited_once()
+        # Still waiting on `hold` when the server stopped, and shutdown did not hang on it.
+        assert not hold.is_set()
+
+    @pytest.mark.parametrize("version", [None, SCHEMA_VERSION - 1])
+    async def test_a_fresh_or_older_graph_is_set_up_before_the_handshake(self, settings, monkeypatch, version):
+        from code_atlas.server.mcp import create_mcp_server
+
+        settings.embeddings.enabled = False
+        graph = _FakeSchemaGraph(initial_version=version)
+        _stub_backends(monkeypatch, graph)
+        monkeypatch.setattr("code_atlas.server.mcp.DaemonManager", _FakeDaemonManager)
+
+        mcp = create_mcp_server(settings, catchup=False)
+        assert mcp.settings.lifespan is not None
+        async with mcp.settings.lifespan(mcp):
+            assert graph.ensure_schema_calls == 1
+            graph.reconcile_schema.assert_not_awaited()
+
+    async def test_the_daemon_starts_only_after_litellm_is_loaded_off_the_loop(self, settings, monkeypatch):
+        """The daemon builds an EmbedClient on the loop; a cold import there would stall the handshake."""
+        from code_atlas.server.mcp import _spawn_indexing
+
+        order: list[str] = []
+
+        async def preload() -> None:
+            await asyncio.sleep(0)
+            order.append("preload")
+
+        async def start(*_args: Any, **_kwargs: Any) -> bool:
+            order.append("start")
+            return True
+
+        monkeypatch.setattr("code_atlas.server.mcp.preload_litellm", preload)
+        daemon = MagicMock(standby=False, start=AsyncMock(side_effect=start))
+        task = _spawn_indexing(
+            daemon,
+            settings,
+            AsyncMock(),
+            AsyncMock(),
+            limiter=AsyncMock(),
+            catchup=False,
+            auto_index=True,
+            first_index_ready=asyncio.Event(),
+        )
+        assert task is not None
+        assert await task is True
+        assert order == ["preload", "start"]
+
+
 class TestEmbeddingStateOfALongLivedServer:
     """One HTTP server outlives many sessions: the service and the stored model change under it."""
 
@@ -1693,6 +1821,9 @@ class TestEmbeddingStateOfALongLivedServer:
             assert mcp.settings.lifespan is not None
             async with mcp.settings.lifespan(mcp) as app:
                 app.staleness = None
+                # The startup probe runs after the handshake; these tests start after it.
+                assert app.embed_setup is not None
+                await app.embed_setup
                 yield app
 
         return serve
@@ -1780,6 +1911,120 @@ class TestEmbeddingStateOfALongLivedServer:
                 await asyncio.sleep(0)
             assert started == [1]
         assert app.embed_probe.cancelled()
+
+    async def test_the_handshake_does_not_wait_for_the_embedding_probe(self, settings, world, monkeypatch):
+        """The lifespan is what `initialize` waits for; the provider probe runs after it."""
+        from code_atlas.server.mcp import create_mcp_server
+
+        release = asyncio.Event()
+
+        async def slow_probe(_self):
+            await release.wait()
+            return True
+
+        from code_atlas.server.mcp import _hybrid_embedder
+
+        monkeypatch.setattr(EmbedClient, "health_check", slow_probe)
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        # Bounded: a lifespan that waits for the probe would otherwise wait forever here.
+        async with asyncio.timeout(10), mcp.settings.lifespan(mcp) as app:
+            app.staleness = None
+            assert app.embed is None
+            assert app.embed_setup is not None
+            assert not app.embed_setup.done()
+
+            from code_atlas.indexing.daemon import DaemonManager
+
+            app.daemon = DaemonManager()  # health_check reads its state; never started
+            health = await _invoke_tool(app, "health_check")
+            embeddings = next(c for c in health["checks"] if c["name"] == "embeddings")
+            assert embeddings["status"] == "warn"
+            assert "Pending" in embeddings["message"], "a probe still running is not a failure"
+
+            # A search in the first seconds waits for the probe rather than reporting vectors off.
+            search = asyncio.create_task(_invoke_tool(app, "vector_search", query="x", project="p"))
+            hybrid = asyncio.create_task(_hybrid_embedder(app))
+            await asyncio.sleep(0.05)
+            assert not search.done()
+            assert not hybrid.done()
+            release.set()
+            assert (await search)["results"] == []
+            assert await hybrid is not None
+            assert app.embed is not None
+            assert app.embed_down is False
+
+    async def test_a_recent_success_is_not_bought_again(self, settings, world, serve):
+        """The session-start hook's day-long cache answers for the billed startup probe."""
+        from code_atlas.hooks import embeddings_known_ok
+
+        async with serve():
+            pass
+        assert world.calls == 1
+        assert embeddings_known_ok(settings), "a probe that succeeded is recorded for the next start"
+
+        async with serve() as app:
+            assert app.embed is not None
+            assert app.embed_down is False
+        assert world.calls == 1, "a cached success must not be probed again"
+
+    async def test_a_cache_that_cannot_be_written_does_not_cost_the_vectors(self, settings, world, serve, monkeypatch):
+        """On Windows the replace fails while the hook or another session reads the file."""
+
+        def locked(_settings):
+            raise PermissionError(13, "Access is denied")
+
+        monkeypatch.setattr("code_atlas.server.mcp.remember_embeddings_ok", locked)
+        async with serve() as app:
+            assert app.embed is not None
+            assert app.embed_down is False
+
+    async def test_hybrid_search_waits_only_briefly_for_a_hanging_probe(self, settings, world, monkeypatch):
+        """Against a hanging provider the setup runs for minutes; a search answers without vectors."""
+        from code_atlas.server.mcp import _hybrid_embedder, create_mcp_server
+
+        async def hang(_self):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(EmbedClient, "health_check", hang)
+        settings.health.check_timeout_s = 0.05
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with asyncio.timeout(10), mcp.settings.lifespan(mcp) as app:
+            app.staleness = None
+            async with asyncio.timeout(1):
+                assert await _hybrid_embedder(app) is None
+            assert app.embed_setup is not None
+            assert not app.embed_setup.done()
+            # vector_search has nothing but vectors, so it keeps the longer wait.
+            search = asyncio.create_task(_invoke_tool(app, "vector_search", query="x", project="p"))
+            await asyncio.sleep(0.2)
+            assert not search.done()
+            search.cancel()
+
+    async def test_hybrid_search_does_not_wait_for_vectors_a_mismatch_would_drop(self, settings, world, monkeypatch):
+        from code_atlas.server.mcp import _hybrid_embedder, create_mcp_server
+
+        async def hang(_self):
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(EmbedClient, "health_check", hang)
+        world.model = "another-model"
+        settings.health.check_timeout_s = 60.0
+        mcp = create_mcp_server(settings, shared=True)
+        assert mcp.settings.lifespan is not None
+        async with asyncio.timeout(10), mcp.settings.lifespan(mcp) as app:
+            app.staleness = None
+            async with asyncio.timeout(1):
+                assert await _hybrid_embedder(app) is None
+
+    async def test_a_failed_probe_is_never_cached(self, settings, world, serve):
+        from code_atlas.hooks import embeddings_known_ok
+
+        world.up = False
+        async with serve() as app:
+            assert app.embed_down is True
+        assert not embeddings_known_ok(settings)
 
     async def test_a_model_mismatch_lasts_only_as_long_as_it_is_true(self, settings, world, serve):
         """`atlas index --reset-embeddings` runs in another process, and costs money to repeat."""
