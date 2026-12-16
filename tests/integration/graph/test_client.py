@@ -1251,6 +1251,29 @@ async def test_text_search_escapes_syntax_special_chars(graph_client: GraphClien
         assert "embed_batch" in names, f"query {query!r} returned no match: {results}"
 
 
+async def test_text_search_finds_route_shaped_queries(graph_client: GraphClient):
+    """A query term wrapped in slashes (`/users/`) is a URL path, not a regex.
+
+    Memgraph 3.15 parses a term that starts and ends with `/` as a regex and rejects it
+    (#5526). text_search catches the error and returns nothing, so a route search came
+    back empty instead of finding the handler.
+    """
+    await graph_client.ensure_schema()
+
+    await graph_client.execute_write(
+        f"CREATE (:{NodeLabel.CALLABLE}:{NodeLabel.ENTITY} {{"
+        "  uid: 'bm25route:api.list_users', project_name: 'bm25route', name: 'list_users',"
+        "  qualified_name: 'api.list_users', kind: 'function', file_path: 'api.py',"
+        "  docstring: 'GET /users/ returns every user.'"
+        "})"
+    )
+
+    for query in ["/users/", "GET /users/", "/users/:id", "users /api/"]:
+        results = await graph_client.text_search(query, project="bm25route")
+        names = [node.get("name") for r in results if (node := (r.get("node") or r.get("n"))) is not None]
+        assert "list_users" in names, f"query {query!r} returned no match: {results}"
+
+
 async def test_get_text_index_info(graph_client: GraphClient):
     """get_text_index_info() returns a list (may be empty without indices)."""
     await graph_client.ensure_schema()
