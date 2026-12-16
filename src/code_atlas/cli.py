@@ -1560,16 +1560,17 @@ def project_rm(
 
 
 async def _queue_owner(graph: Any, name: str) -> str:
-    """The project whose streams and indexer lease cover *name*.
+    """The project whose streams and indexer lease cover *name* (``orchestrator.queue_owner``)."""
+    from code_atlas.indexing.orchestrator import queue_owner
 
-    A monorepo sub-project ``root/sub`` is indexed by its root's run, under the root's lease
-    and into the root's streams. A worktree branch can contain ``/`` too
-    (``base@feature/x``), so the prefix only counts when the graph knows it as a project.
-    """
     root, sep, _sub = name.rpartition("/")
-    if sep and await graph.get_project_status(root):
-        return root
-    return name
+    if not sep:
+        return name
+    roots: dict[str, str | None] = {}
+    for candidate in (name, root):
+        if rows := await graph.get_project_status(candidate):
+            roots[candidate] = rows[0]["n"].get("root_path")
+    return queue_owner(name, roots)
 
 
 async def _run_project_rm(name: str, *, skip_confirm: bool) -> None:
@@ -1623,6 +1624,160 @@ async def _run_project_rm(name: str, *, skip_confirm: bool) -> None:
             _echo(f"  Removed its queue data from {queue_label} ({queue_removed} item(s)).")
         if _output.json:
             _json_output({"removed": name, "queue_removed": queue_removed})
+
+
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86_400, "w": 7 * 86_400}
+
+
+def _parse_duration(text: str) -> float:
+    """``30m``, ``12h``, ``7d``, ``2w`` as seconds."""
+    import re
+
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([smhdw])\s*", text)
+    if match is None:
+        msg = f"not a duration: {text!r} (use a number and one of s, m, h, d, w — e.g. 7d)"
+        raise typer.BadParameter(msg)
+    return float(match.group(1)) * _DURATION_UNITS[match.group(2)]
+
+
+@project_app.command("prune")
+def project_prune(
+    worktrees: bool = typer.Option(
+        False,
+        "--worktrees",
+        help="Worktree projects the GC would remove: checkout gone, switched branch, or idle past "
+        "worktrees.idle_days (atlas.toml). The default when no selector is given.",
+    ),
+    gone: bool = typer.Option(
+        False,
+        "--gone",
+        help="Projects whose root no longer exists on this machine (in a directory that still does). "
+        "A root from another machine, such as a WSL /home/... path seen from Windows, is never gone.",
+    ),
+    name: list[str] = typer.Option(
+        [], "--name", help="Projects whose name matches this glob (repeatable), e.g. --name 'fmt' --name 'bench-*'."
+    ),
+    older_than: str | None = typer.Option(
+        None,
+        "--older-than",
+        help="Only what nothing has indexed or used for this long (30m, 12h, 7d, 2w). Narrows the "
+        "selectors above; never selects on its own.",
+    ),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Remove what is listed. Without it, only list it."),
+) -> None:
+    """List, or with --yes remove, projects nothing needs any more: their graph data and queue data.
+
+    A monorepo (its root and every '<root>/<sub>') is removed as one unit. The current
+    checkout's project and its main checkout's are never selected, and a project an
+    indexer is working on is skipped and reported.
+    """
+    older_than_s = _parse_duration(older_than) if older_than is not None else None
+    asyncio.run(_run_project_prune(worktrees=worktrees, gone=gone, names=name, older_than_s=older_than_s, apply=yes))
+
+
+def _format_stamp(stamp: float | None) -> str:
+    import datetime
+
+    if stamp is None:
+        return "never"
+    return datetime.datetime.fromtimestamp(stamp, tz=datetime.UTC).strftime("%Y-%m-%d %H:%M")
+
+
+async def _run_project_prune(
+    *, worktrees: bool, gone: bool, names: Sequence[str], older_than_s: float | None, apply: bool
+) -> None:
+    """Async implementation of ``atlas project prune``."""
+    import time
+
+    from code_atlas.backends import connected
+    from code_atlas.hooks import main_checkout
+    from code_atlas.indexing.orchestrator import (
+        PruneSelection,
+        plan_prune,
+        project_roots,
+        prune_judge,
+        queue_opener,
+        queue_owner,
+        remove_project_group,
+    )
+    from code_atlas.settings import derive_project_name
+
+    if older_than_s is not None and not (worktrees or gone or names):
+        logger.error("--older-than only narrows a selection — add --worktrees, --gone or --name. Nothing selected.")
+        raise typer.Exit(code=1)
+    settings = _load_settings()
+    root = Path(settings.project_root).resolve()
+    main_root = main_checkout(root)
+    protected_roots = {root, *([main_root] if main_root is not None else [])}
+    now = time.time()
+
+    async with connected(settings, with_bus=False, on_unreachable=_unreachable_backend) as backends:
+        graph = backends.graph
+        records = await graph.get_project_status()
+        roots = project_roots(records)
+        selection = PruneSelection(
+            worktrees=worktrees or not (gone or names),
+            gone=gone,
+            names=tuple(names),
+            older_than_s=older_than_s,
+            idle_days=settings.worktrees.idle_days,
+            protect_names=frozenset(queue_owner(derive_project_name(r), roots) for r in protected_roots),
+            protect_roots=frozenset(str(r).replace("\\", "/") for r in protected_roots),
+        )
+        planned = await plan_prune(records, selection, now=now)
+
+        rows: list[dict[str, Any]] = [
+            {
+                "name": group.name,
+                "members": list(group.members),
+                "reason": reason,
+                "root": group.root_path,
+                "last_activity": group.last_used,
+                "entities": group.entities,
+            }
+            for group, reason in planned
+        ]
+        if not planned:
+            _echo("Nothing to prune.")
+        for group, reason in planned:
+            extra = f" (+{len(group.members) - 1} sub-project(s))" if len(group.members) > 1 else ""
+            _echo(
+                f"  {group.name}{extra} | {reason} | root: {group.root_path or '?'}"
+                f" | last activity: {_format_stamp(group.last_used)} | {group.entities:,} entities"
+            )
+        if not apply:
+            if planned:
+                _echo(f"Dry run: {len(planned)} group(s) would be removed. Pass --yes to remove them.")
+            if _output.json:
+                _json_output({"applied": False, "groups": rows})
+            return
+        if not planned:
+            if _output.json:
+                _json_output({"applied": True, "groups": []})
+            return
+
+        await _confirm_destructive(
+            graph,
+            [member for group, _reason in planned for member in group.members],
+            action=f"Prune {len(planned)} project group(s)",
+            reaches_children=False,
+            skip_confirm=True,
+        )
+        open_bus = queue_opener(settings)
+        for row, (group, _reason) in zip(rows, planned, strict=True):
+            outcome = await remove_project_group(
+                graph, open_bus, group.name, prune_judge(group.name, selection, now=now)
+            )
+            row["removed"] = list(outcome.removed)
+            row["queue_removed"] = outcome.queue_removed
+            row["skipped"] = outcome.skipped
+            if outcome.skipped:
+                _echo(f"Skipped '{group.name}': {outcome.skipped}")
+            else:
+                queue = "" if outcome.queue_removed is None else f", {outcome.queue_removed} queue stream(s)"
+                _echo(f"Removed '{group.name}': {len(outcome.removed)} project(s){queue}")
+        if _output.json:
+            _json_output({"applied": True, "groups": rows})
 
 
 # ---------------------------------------------------------------------------
