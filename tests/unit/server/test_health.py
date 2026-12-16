@@ -13,6 +13,7 @@ from code_atlas.server.health import (
     check_embeddings,
     check_index,
     check_memgraph,
+    check_memgraph_memory,
     check_pipeline,
     check_schema,
     check_valkey,
@@ -475,6 +476,105 @@ async def test_run_health_checks_reports_valkey_memory(tmp_path):
     report = await run_health_checks(settings, graph=graph, embed=AsyncMock(), bus=bus)
 
     assert {c.name: c.status for c in report.checks}["valkey_memory"] == CheckStatus.FAIL
+
+
+# ---------------------------------------------------------------------------
+# check_memgraph_memory
+# ---------------------------------------------------------------------------
+
+
+def _memgraph_using(tracked_mib: float, limit_mib: float | None, vector_mib: float | None = 0) -> AsyncMock:
+    graph = AsyncMock()
+    graph.memory_usage = AsyncMock(
+        return_value=(
+            int(tracked_mib * _MIB),
+            None if limit_mib is None else int(limit_mib * _MIB),
+            None if vector_mib is None else int(vector_mib * _MIB),
+        )
+    )
+    return graph
+
+
+async def test_memgraph_memory_is_ok_below_eighty_percent():
+    result = await check_memgraph_memory(_memgraph_using(1000, 2000), MemgraphSettings())
+    assert result is not None
+    assert result.status == CheckStatus.OK
+    assert "50%" in result.message
+
+
+async def test_memgraph_memory_warns_from_eighty_percent():
+    result = await check_memgraph_memory(_memgraph_using(1600, 2000), MemgraphSettings())
+    assert result is not None
+    assert result.status == CheckStatus.WARN
+
+
+async def test_memgraph_memory_fails_from_ninety_percent():
+    """Production sat at 91% of its --memory-limit reporting healthy, then crashed at the limit."""
+    result = await check_memgraph_memory(_memgraph_using(1820, 2000, vector_mib=600), MemgraphSettings())
+    assert result is not None
+    assert result.status == CheckStatus.FAIL
+    assert "91%" in result.message
+    assert "Vector indices hold 600 MiB" in result.detail
+
+
+async def test_memgraph_memory_advice_points_at_the_batched_prune():
+    """Prune deletes in batches, so it is safe even near the limit; at FAIL the indexers pause first."""
+    fail = await check_memgraph_memory(_memgraph_using(1820, 2000), MemgraphSettings())
+    warn = await check_memgraph_memory(_memgraph_using(1600, 2000), MemgraphSettings())
+    assert fail is not None
+    assert warn is not None
+    assert "Pause the indexers" in fail.suggestion
+    assert "Pause the indexers" not in warn.suggestion
+    for result in (fail, warn):
+        assert "atlas project prune" in result.suggestion
+        assert "does not lower vector index memory" in result.suggestion
+
+
+async def test_memgraph_memory_just_under_ninety_percent_only_warns():
+    result = await check_memgraph_memory(_memgraph_using(1799, 2000), MemgraphSettings())
+    assert result is not None
+    assert result.status == CheckStatus.WARN
+    assert result.message.startswith("89%"), "a WARN must not print the 90% FAIL threshold"
+
+
+async def test_memgraph_without_a_limit_or_a_reading_gets_no_memory_verdict():
+    from code_atlas.backends.sqlite_graph import SqliteGraphClient
+
+    assert await check_memgraph_memory(_memgraph_using(4096, None), MemgraphSettings()) is None
+    assert await check_memgraph_memory(_memgraph_using(4096, 0), MemgraphSettings()) is None
+    down = AsyncMock()
+    down.memory_usage = AsyncMock(side_effect=ConnectionRefusedError("refused"))
+    assert await check_memgraph_memory(down, MemgraphSettings()) is None
+    assert await check_memgraph_memory(None, MemgraphSettings()) is None
+    sqlite = MagicMock(spec=SqliteGraphClient)
+    assert await check_memgraph_memory(sqlite, MemgraphSettings()) is None
+
+
+async def test_run_health_checks_reports_memgraph_memory(tmp_path):
+    (tmp_path / ".git").mkdir()
+    settings = AtlasSettings(project_root=tmp_path)
+    graph = _memgraph_using(1900, 2000)
+    # The reading is all this asserts on; a refused ping keeps the schema/index phase out of it.
+    graph.ping = AsyncMock(side_effect=ConnectionRefusedError("refused"))
+    bus = AsyncMock()
+    bus.read_indexer_lease.return_value = None
+    bus.ping = AsyncMock(return_value=True)
+
+    report = await run_health_checks(settings, graph=graph, embed=AsyncMock(), bus=bus)
+
+    assert {c.name: c.status for c in report.checks}["memgraph_memory"] == CheckStatus.FAIL
+
+
+def test_memgraph_storage_info_sizes_parse_to_bytes():
+    """SHOW STORAGE INFO reports sizes as rounded strings on Memgraph 3.12 and 3.15."""
+    from code_atlas.graph.client import _parse_memgraph_size
+
+    assert _parse_memgraph_size("2.00GiB") == 2 * 2**30
+    assert _parse_memgraph_size("275.25MiB") == int(275.25 * 2**20)
+    assert _parse_memgraph_size("116.88KiB") == int(116.88 * 2**10)
+    assert _parse_memgraph_size("0B") == 0
+    assert _parse_memgraph_size("unlimited") is None
+    assert _parse_memgraph_size(None) is None
 
 
 # ---------------------------------------------------------------------------

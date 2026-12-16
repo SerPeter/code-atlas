@@ -14,6 +14,7 @@ from code_atlas.health_verdicts import (
     CheckResult,
     CheckStatus,
     embeddings_verdict,
+    memgraph_memory_verdict,
     memgraph_verdict,
     schema_verdict,
     valkey_memory_verdict,
@@ -97,6 +98,31 @@ async def check_memgraph(
         return memgraph_verdict(addr, reachable=False, embedded=embedded, detail=str(exc))
     detail = "" if ok else "ping returned false"
     return memgraph_verdict(addr, reachable=bool(ok), embedded=embedded, chosen=chosen, detail=detail)
+
+
+async def check_memgraph_memory(
+    graph: GraphClient | SqliteGraphClient | None,
+    mg_settings: MemgraphSettings,
+    *,
+    timeout_s: float = _DEFAULTS.connect_timeout_s,
+) -> CheckResult | None:
+    """Report how close Memgraph is to its ``--memory-limit`` (:func:`memgraph_memory_verdict`).
+
+    ``None`` for the embedded SQLite graph, which has no such limit, when no limit or no tracked
+    figure is reported, and when the read fails -- reachability is :func:`check_memgraph`'s to
+    report, once.
+    """
+    if graph is None or isinstance(graph, SqliteGraphClient):
+        return None
+    try:
+        tracked, limit, vector_index = await asyncio.wait_for(graph.memory_usage(), timeout=timeout_s)
+    except Exception:
+        return None
+    if tracked is None:
+        return None
+    return memgraph_memory_verdict(
+        f"{mg_settings.host}:{mg_settings.port}", tracked=tracked, limit=limit, vector_index=vector_index
+    )
 
 
 async def check_schema(graph: GraphClient, *, timeout_s: float = _DEFAULTS.check_timeout_s) -> CheckResult:
@@ -386,7 +412,7 @@ async def run_health_checks(
 ) -> HealthReport:
     """Run all health checks and return an aggregated report.
 
-    Independent checks (config, memgraph, embeddings, valkey) run concurrently.
+    Independent checks (config, memgraph and its memory, embeddings, valkey) run concurrently.
     Dependent checks (schema, index) only run if the graph backend is reachable.
 
     *graph* and *bus* are required and never created here. A health check that opens
@@ -415,6 +441,10 @@ async def run_health_checks(
     # Phase 1: independent checks
     # The lease read belongs here too: it only needs the bus, and run after this phase it waited,
     # unbounded, on a Valkey that check_valkey had already found down.
+    # A task rather than a seventh gather argument: asyncio.gather is only typed up to six.
+    mg_memory_task = asyncio.create_task(
+        check_memgraph_memory(graph, settings.memgraph, timeout_s=settings.health.connect_timeout_s)
+    )
     config_res, mg_res, embed_res, valkey_res, memory_res, lease_res = await asyncio.gather(
         check_config(settings),
         check_memgraph(
@@ -438,7 +468,14 @@ async def run_health_checks(
         ),
     )
 
-    results = [mode_res, config_res, mg_res, embed_res, valkey_res]
+    mg_memory_res = await mg_memory_task
+
+    results = [mode_res, config_res, mg_res]
+
+    if mg_memory_res is not None:
+        results.append(mg_memory_res)
+
+    results += [embed_res, valkey_res]
 
     if memory_res is not None:
         results.append(memory_res)
