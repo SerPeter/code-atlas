@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import subprocess
@@ -2233,3 +2234,35 @@ def _fake_worktree(tmp_path: Path, main: str, directory: str, branch: str) -> tu
     worktree.mkdir(parents=True)
     (worktree / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
     return main_root.resolve(), worktree.resolve()
+
+
+async def test_the_lease_holder_removes_an_idle_worktree_and_its_queue_periodically(
+    settings, graph_client, event_bus, monkeypatch, tmp_path
+):
+    """Not only at startup: a main checkout's session lives for days."""
+    from code_atlas.indexing import daemon as daemon_module
+    from code_atlas.indexing.daemon import DaemonManager
+
+    main, idle = _fake_worktree(tmp_path, "testrepo", "testidle", "idle")
+    _, busy = _fake_worktree(tmp_path, "testrepo", "testbusy", "busy")
+    now = time.time()
+    await _seed_project(graph_client, "testidle@idle", idle, main_root=str(main), last_used_at=now - 8 * _DAY)
+    await _seed_project(graph_client, "testbusy@busy", busy, main_root=str(main), last_used_at=now - _DAY)
+    monkeypatch.setattr(daemon_module, "_GC_INTERVAL_S", 0.05)
+
+    manager = DaemonManager()
+    manager._settings, manager._graph, manager._bus = settings, graph_client, event_bus
+    async with _queue_of(settings, "testidle@idle") as idle_bus:
+        collector = asyncio.create_task(manager._run_collector())
+        try:
+            for _ in range(200):
+                # Both, or the cancel below can land between the graph delete and the queue's.
+                if "testidle@idle" not in await _projects(graph_client) and not await _streams_left(idle_bus):
+                    break
+                await asyncio.sleep(0.05)
+        finally:
+            collector.cancel()
+            await asyncio.gather(collector, return_exceptions=True)
+
+        assert await _projects(graph_client) == {"testbusy@busy"}, "idle past the 7-day default, not 1 day"
+        assert await _streams_left(idle_bus) == 0, "its queue went with it"

@@ -79,6 +79,11 @@ _CHECKPOINT_BACKOFF_MAX_S = 900.0
 # has been editing for weeks look idle to the worktree GC ([worktrees] idle_days).
 _LAST_USED_STAMP_S = 3600.0
 
+# How often the lease holder repeats the worktree GC and the orphaned-queue sweep it runs at
+# activation. A session lives for days, so running them only at startup left an abandoned
+# worktree in Memgraph for as long as the main checkout's session stayed open.
+_GC_INTERVAL_S = 3600.0
+
 
 async def _sweep_orphaned_queues(graph: GraphClient, bus: EventBus) -> None:
     """Delete the Valkey queues of projects the graph no longer has (``EventBus.sweep_orphaned_queues``).
@@ -132,6 +137,7 @@ class DaemonManager:
     _activation: asyncio.Task[None] | None = field(default=None, repr=False)
     _consumer_tasks: list[asyncio.Task[None]] = field(default_factory=list, repr=False)
     _checkpointer: asyncio.Task[None] | None = field(default=None, repr=False)
+    _collector: asyncio.Task[None] | None = field(default=None, repr=False)
 
     @property
     def standby(self) -> bool:
@@ -272,15 +278,7 @@ class DaemonManager:
         assert bus is not None
         assert limiter is not None
 
-        try:
-            removed = await gc_worktree_projects(graph, queue_opener(settings), idle_days=settings.worktrees.idle_days)
-            if removed:
-                logger.info("GC: removed {} worktree project(s): {}", len(removed), ", ".join(removed))
-        except Exception:
-            logger.exception("Worktree GC sweep failed — continuing startup")
-
-        # After the GC, so the projects it just removed are already absent from the graph.
-        await _sweep_orphaned_queues(graph, bus)
+        await self._collect_garbage()
 
         # Before the watcher, not in the catch-up: a failed catch-up is logged and the live
         # pipeline starts anyway, which would build a refused project one file at a time.
@@ -337,6 +335,7 @@ class DaemonManager:
 
         if self._include_watcher:
             self._checkpointer = asyncio.get_running_loop().create_task(self._run_checkpointer())
+        self._collector = asyncio.get_running_loop().create_task(self._run_collector())
 
         # Extra vaults (global vault, harness memory dir) live outside project_root,
         # so each gets its own FileWatcher instance rather than riding the main
@@ -348,6 +347,36 @@ class DaemonManager:
                 await self._start_vault(vault, settings, graph, bus, catchup=self._catchup_enabled)
             except Exception:
                 logger.exception("Failed to start extra vault '{}' — continuing without it", vault.project_name)
+
+    async def _collect_garbage(self) -> None:
+        """Remove stale worktree projects, then the queues of projects the graph no longer has.
+
+        Never raises: a failed sweep is logged, and indexing goes on without it.
+        """
+        settings, graph, bus = self._settings, self._graph, self._bus
+        assert settings is not None
+        assert graph is not None
+        assert bus is not None
+        try:
+            removed = await gc_worktree_projects(graph, queue_opener(settings), idle_days=settings.worktrees.idle_days)
+            if removed:
+                logger.info("GC: removed {} worktree project(s): {}", len(removed), ", ".join(removed))
+        except Exception:
+            logger.exception("Worktree GC sweep failed — continuing")
+
+        # After the GC, so the projects it just removed are already absent from the graph.
+        await _sweep_orphaned_queues(graph, bus)
+
+    async def _run_collector(self) -> None:
+        """Repeat :meth:`_collect_garbage` every ``_GC_INTERVAL_S`` for as long as this process indexes."""
+        while True:
+            await asyncio.sleep(_GC_INTERVAL_S)
+            try:
+                await self._collect_garbage()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Periodic GC failed — retrying next interval")
 
     def _build_consumers(self) -> list[ASTConsumer | EmbedConsumer]:
         """The AST consumer, plus the embed consumer when embeddings are on, under this process's lease."""
@@ -716,6 +745,11 @@ class DaemonManager:
         if checkpointer is not None:
             checkpointer.cancel()
             await asyncio.gather(checkpointer, return_exceptions=True)
+        # Cancelled now, awaited with the rest: it touches nothing this stops, and an
+        # interrupted removal is repeatable (delete_project_data deletes the Project node last).
+        collector, self._collector = self._collector, None
+        if collector is not None:
+            collector.cancel()
 
         if self._watcher is not None:
             self._watcher.stop()
@@ -734,6 +768,8 @@ class DaemonManager:
             for task in still_pending:
                 task.cancel()
             await asyncio.gather(*self._tasks, return_exceptions=True)
+        if collector is not None:
+            await asyncio.gather(collector, return_exceptions=True)
         self._tasks.clear()
         self._consumer_tasks = []
         self._watcher = None
