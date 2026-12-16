@@ -341,6 +341,20 @@ _INDEXED_FILE_LABELS: tuple[NodeLabel, ...] = tuple(
     )
 )
 
+# delete_project_data removes a project this many nodes per statement. One DETACH DELETE
+# of a whole project is one transaction holding every deleted node and edge until commit,
+# which on a Memgraph idling near its --memory-limit is how removing a project to free
+# memory runs out of it instead.
+DELETE_BATCH_SIZE = 5000
+# ...and collects what the deletes freed every this many batches, and once at the end.
+_DELETE_FREE_MEMORY_EVERY = 10
+# Chunks first, so no batch strands a chunk whose parent is gone; the Project node is not
+# here at all, because it is deleted last.
+_PROJECT_DELETE_LABELS: tuple[NodeLabel, ...] = (
+    NodeLabel.EMBED_CHUNK,
+    *sorted(_ENTITY_LABELS - {NodeLabel.PROJECT}, key=lambda lbl: lbl.value),
+)
+
 # Labels an in-project import may resolve onto: everything an entity can be except
 # the external stubs an unresolved import would itself mint, and the Project node.
 _IMPORT_TARGET_LABELS: tuple[NodeLabel, ...] = tuple(
@@ -2606,11 +2620,36 @@ class GraphClient:
         )
 
     async def delete_project_data(self, project_name: str) -> None:
-        """Delete all nodes belonging to a project (for full reindex)."""
-        await self.execute_write(
-            "MATCH (n {project_name: $project_name}) DETACH DELETE n",
-            {"project_name": project_name},
-        )
+        """Delete all nodes belonging to a project, in batches of :data:`DELETE_BATCH_SIZE`.
+
+        Each batch is its own auto-commit statement, label by label so it seeks the
+        per-label ``project_name`` index, then one label-free sweep for anything carrying
+        ``project_name`` under a label not listed. Every pass repeats until an existence
+        probe comes back empty: what a ``DETACH DELETE`` reports having removed is not
+        evidence (see :meth:`count_project_data`).
+
+        The Project node goes last, so a delete interrupted half-way leaves the project
+        listed, and running it again finishes the job instead of stranding nodes no
+        ``atlas status`` names.
+        """
+        params = {"p": project_name}
+        batches = 0
+        not_project = f"NOT ('{NodeLabel.PROJECT}' IN labels(n))"
+        # `IN labels(n)` rather than a `WHERE NOT n:Project` predicate: a label filter after
+        # an inline-property match is order-sensitive on this engine and silently drops rows.
+        matches = [
+            *(f"MATCH (n:{label} {{project_name: $p}})" for label in _PROJECT_DELETE_LABELS),
+            f"MATCH (n {{project_name: $p}}) WHERE {not_project}",
+            f"MATCH (n:{NodeLabel.PROJECT} {{project_name: $p}})",
+        ]
+        for match in matches:
+            while await self.execute(f"{match} RETURN 1 AS found LIMIT 1", params):
+                await self.execute_write(f"{match} WITH n LIMIT {DELETE_BATCH_SIZE} DETACH DELETE n", params)
+                batches += 1
+                if batches % _DELETE_FREE_MEMORY_EVERY == 0:
+                    await self.execute_write("FREE MEMORY")
+        if batches:
+            await self.execute_write("FREE MEMORY")
 
     async def update_project_metadata(self, project_name: str, **metadata: Any) -> None:
         """Update properties on the Project node."""

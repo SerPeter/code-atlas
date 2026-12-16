@@ -7617,6 +7617,105 @@ async def test_deleting_a_project_takes_its_chunks(graph_client: GraphClient):
     assert rows[0]["c"] == 0
 
 
+async def _seed_two_linked_projects(graph_client: GraphClient) -> None:
+    """``test-a`` (30 callables, 10 modules, 3 chunks, one node under a label no list names) and
+    ``test-b``, with CALLS edges both ways between them."""
+    await graph_client.ensure_schema()
+    for name in ("test-a", "test-b"):
+        await graph_client.merge_project_node(name, root_path=f"/src/{name}")
+    await graph_client.execute_write(
+        f"UNWIND range(1, 30) AS i CREATE (:{NodeLabel.CALLABLE}:{NodeLabel.ENTITY} "
+        "{uid: 'test-a:f' + toString(i), project_name: 'test-a', name: 'f' + toString(i)})"
+    )
+    await graph_client.execute_write(
+        f"UNWIND range(1, 10) AS i CREATE (:{NodeLabel.MODULE}:{NodeLabel.ENTITY} "
+        "{uid: 'test-a:m' + toString(i), project_name: 'test-a', name: 'm' + toString(i)})"
+    )
+    await graph_client.execute_write(
+        f"UNWIND range(1, 3) AS i CREATE (:{NodeLabel.EMBED_CHUNK} "
+        "{uid: 'test-a:c' + toString(i), parent_uid: 'test-a:f1', project_name: 'test-a'})"
+    )
+    await graph_client.execute_write("CREATE (:Leftover {uid: 'test-a:x', project_name: 'test-a'})")
+    await graph_client.execute_write(
+        f"UNWIND range(1, 5) AS i CREATE (:{NodeLabel.CALLABLE}:{NodeLabel.ENTITY} "
+        "{uid: 'test-b:g' + toString(i), project_name: 'test-b', name: 'g' + toString(i)})"
+    )
+    await graph_client.execute_write(
+        f"MATCH (a:{NodeLabel.CALLABLE} {{project_name: 'test-a'}}), "
+        f"(b:{NodeLabel.CALLABLE} {{project_name: 'test-b'}}) "
+        f"CREATE (a)-[:{RelType.CALLS}]->(b), (b)-[:{RelType.CALLS}]->(a)"
+    )
+
+
+async def _project_counts(graph_client: GraphClient) -> dict[str, int]:
+    rows = await graph_client.execute("MATCH (n) RETURN n.project_name AS p, count(n) AS c")
+    return {r["p"]: r["c"] for r in rows}
+
+
+async def test_a_project_is_deleted_in_batches_and_its_neighbour_is_untouched(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    """One DETACH DELETE of a whole project is one transaction holding all of it until commit:
+    on a Memgraph near its memory limit, freeing memory by removing a project ran out of it."""
+    import code_atlas.graph.client as client_module
+
+    await _seed_two_linked_projects(graph_client)
+    monkeypatch.setattr(client_module, "DELETE_BATCH_SIZE", 7)
+    writes: list[str] = []
+    real_write = graph_client.execute_write
+
+    async def recording_write(query: str, params=None):
+        writes.append(query)
+        await real_write(query, params)
+
+    monkeypatch.setattr(graph_client, "execute_write", recording_write)
+
+    await graph_client.delete_project_data("test-a")
+
+    counts = await _project_counts(graph_client)
+    assert "test-a" not in counts, "every node of the project, under every label, is gone"
+    assert counts["test-b"] == 6, "the other project's nodes, Project node included, are untouched"
+    edges = await graph_client.execute("MATCH ()-[r]->() RETURN count(r) AS c")
+    assert edges[0]["c"] == 0, "edges between the two projects went with test-a"
+    deletes = [q for q in writes if "DETACH DELETE" in q]
+    assert all("LIMIT 7" in q for q in deletes)
+    assert len([q for q in deletes if f":{NodeLabel.CALLABLE} " in q]) == 5, "30 callables, 7 at a time"
+    assert writes[-1] == "FREE MEMORY"
+
+
+async def test_an_interrupted_delete_keeps_the_project_listed_and_a_rerun_finishes_it(
+    graph_client: GraphClient, monkeypatch: pytest.MonkeyPatch
+):
+    import code_atlas.graph.client as client_module
+
+    await _seed_two_linked_projects(graph_client)
+    monkeypatch.setattr(client_module, "DELETE_BATCH_SIZE", 7)
+    real_write = graph_client.execute_write
+    deletes = 0
+
+    async def failing_write(query: str, params=None):
+        nonlocal deletes
+        if "DETACH DELETE" in query:
+            deletes += 1
+            if deletes == 3:
+                raise RuntimeError("connection lost mid-delete")
+        await real_write(query, params)
+
+    monkeypatch.setattr(graph_client, "execute_write", failing_write)
+    with pytest.raises(RuntimeError, match="connection lost"):
+        await graph_client.delete_project_data("test-a")
+
+    assert await graph_client.get_project_status("test-a"), "the Project node is deleted last"
+    assert 0 < (await _project_counts(graph_client))["test-a"] < 45, "it stopped part-way"
+
+    monkeypatch.setattr(graph_client, "execute_write", real_write)
+    await graph_client.delete_project_data("test-a")
+
+    counts = await _project_counts(graph_client)
+    assert "test-a" not in counts
+    assert counts["test-b"] == 6
+
+
 async def test_analysis_queries_never_see_an_embed_chunk(graph_client: GraphClient):
     """The leaf query's filter is a blocklist, and a chunk passes every clause of it.
 
