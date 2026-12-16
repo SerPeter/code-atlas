@@ -1959,6 +1959,23 @@ def _touches_destroyed_vector(exc: ClientError) -> bool:
     return "vector index" in str(exc).lower()
 
 
+_MEMGRAPH_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([KMGTP]i)?B\s*$")
+_MEMGRAPH_SIZE_UNITS = {None: 1, "Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50}
+
+
+def _parse_memgraph_size(value: object) -> int | None:
+    """Bytes from a ``SHOW STORAGE INFO`` size such as ``'2.00GiB'`` or ``'0B'``; None for anything else.
+
+    Memgraph 3.12 and 3.15 both report memory as a rounded human-readable string, not a number.
+    """
+    if isinstance(value, int):
+        return value
+    match = _MEMGRAPH_SIZE_RE.match(value) if isinstance(value, str) else None
+    if match is None:
+        return None
+    return int(float(match.group(1)) * _MEMGRAPH_SIZE_UNITS[match.group(2)])
+
+
 class GraphClient:
     """Async Memgraph client wrapping the neo4j Bolt driver.
 
@@ -2002,6 +2019,21 @@ class GraphClient:
         """Health check — returns True if Memgraph is reachable."""
         records = await self.execute("RETURN 1 AS n")
         return len(records) == 1 and records[0]["n"] == 1
+
+    async def memory_usage(self) -> tuple[int | None, int | None, int | None]:
+        """``(memory_tracked, memory_limit, vector_index_memory_tracked)`` in bytes, from ``SHOW STORAGE INFO``.
+
+        ``memory_tracked`` is what Memgraph enforces ``--memory-limit`` against (not the larger
+        resident size). A field this server does not report, or reports as a non-size such as
+        ``unlimited``, is None.
+        """
+        rows = await self.execute("SHOW STORAGE INFO")
+        info = {row["storage info"]: row["value"] for row in rows}
+        return (
+            _parse_memgraph_size(info.get("memory_tracked")),
+            _parse_memgraph_size(info.get("memory_limit")),
+            _parse_memgraph_size(info.get("vector_index_memory_tracked")),
+        )
 
     async def execute(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
         """Execute a read query and return results as a list of dicts."""

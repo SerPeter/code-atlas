@@ -142,6 +142,54 @@ def valkey_memory_verdict(addr: str, *, used: int, maxmemory: int, policy: str =
     return CheckResult(name, status, message, detail=detail, suggestion=suggestion)
 
 
+MEMGRAPH_MEMORY_WARN = 0.80
+MEMGRAPH_MEMORY_FAIL = 0.90
+
+
+def memgraph_memory_verdict(
+    addr: str, *, tracked: int, limit: int | None, vector_index: int | None = None
+) -> CheckResult | None:
+    """Memgraph's tracked memory against its ``--memory-limit``; None when there is no limit.
+
+    Like :func:`valkey_memory_verdict`, worth its own check because a nearly full Memgraph is
+    silent everywhere else: it still answers a ping, so the graph reads as connected. Production
+    sat at 91% of its limit reporting healthy, then crashed at it -- which is why FAIL starts at
+    90% here rather than Valkey's 95%. *tracked* is Memgraph's ``memory_tracked``, the figure the
+    limit is enforced against; *vector_index* is the part of it held by vector indices.
+    """
+    if limit is None or limit <= 0:
+        return None
+    name = "memgraph_memory"
+    share = tracked / limit
+    # Rounded down: 89.95% must not print as 90% under a WARN, when FAIL starts at 90%.
+    message = (
+        f"{int(share * 100)}% of memory limit ({tracked / 2**20:.0f} of {limit / 2**20:.0f} MiB) — Memgraph ({addr})"
+    )
+    vectors = (
+        f"Vector indices hold {vector_index / 2**20:.0f} MiB of that; Memgraph only gives vector memory back "
+        "after a restart or an index rebuild."
+        if vector_index is not None
+        else ""
+    )
+    if share < MEMGRAPH_MEMORY_WARN:
+        return CheckResult(name, CheckStatus.OK, message, detail=vectors)
+    detail = (
+        "At the limit Memgraph refuses allocations: queries and writes abort, so indexing stops for every "
+        "project on this instance. " + vectors
+    ).strip()
+    # Prune deletes in small batches, so it needs no headroom of its own; at FAIL the indexers'
+    # writes are what can still cross the limit while it runs.
+    prune = "'atlas project prune' lists stale worktree and leftover projects; '--yes' removes them in small batches."
+    restart = "Removing a project does not lower vector index memory; only a Memgraph restart gives that back."
+    if share >= MEMGRAPH_MEMORY_FAIL:
+        status = CheckStatus.FAIL
+        suggestion = f"Pause the indexers, then free memory: {prune} {restart}"
+    else:
+        status = CheckStatus.WARN
+        suggestion = f"Free it while there is headroom: {prune} {restart}"
+    return CheckResult(name, status, message, detail=detail, suggestion=suggestion)
+
+
 def schema_verdict(stored: int | None, current: int, *, error: str = "") -> CheckResult:
     """The graph's schema version against the one this install writes."""
     name = "schema"

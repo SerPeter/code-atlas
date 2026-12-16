@@ -57,6 +57,25 @@ async def test_ping(graph_client: GraphClient):
     assert await graph_client.ping() is True
 
 
+async def test_memgraph_memory_check_reads_a_real_server(graph_client: GraphClient, settings: AtlasSettings):
+    """The health check's input, read from a real server: SHOW STORAGE INFO reports sizes as
+    strings ('2.00GiB'), and the test container runs with `--memory-limit=2048` (tests/conftest.py)."""
+    from code_atlas.server.health import check_memgraph_memory
+
+    tracked, limit, vector_index = await graph_client.memory_usage()
+    assert limit is not None
+    assert tracked is not None
+    assert 0 < tracked < limit
+    assert vector_index is not None
+
+    result = await check_memgraph_memory(graph_client, settings.memgraph)
+    assert result is not None
+    assert result.name == "memgraph_memory"
+    assert "of memory limit" in result.message
+    if limit == 2048 * 2**20:
+        assert "of 2048 MiB" in result.message
+
+
 # ---------------------------------------------------------------------------
 # Schema lifecycle
 # ---------------------------------------------------------------------------
