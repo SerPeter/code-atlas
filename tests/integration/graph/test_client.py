@@ -355,7 +355,14 @@ async def test_a_switch_finishes_while_another_daemon_keeps_embedding(graph_clie
 
 
 async def test_a_rebuild_that_was_cut_short_is_repaired_at_the_recorded_size(graph_client: GraphClient):
-    """A process that died after a refused CREATE leaves a node no statement can read."""
+    """A process that died after a refused CREATE, which on Memgraph before 3.14 leaves a node
+    no statement can read.
+
+    Up to 3.12 the refused CREATE destroyed one vector, and the repair had to strip it so the
+    node is embedded again. Since 3.14 a refused CREATE leaves every vector as it was (#4995),
+    so nothing is destroyed. Either way, every node must end up readable, holding a vector of
+    the recorded size or queued to be embedded again.
+    """
     await graph_client.ensure_schema()
     right = graph_client._dimension
     await graph_client.set_embedding_config("m", right)
@@ -367,7 +374,13 @@ async def test_a_rebuild_that_was_cut_short_is_repaired_at_the_recorded_size(gra
 
     await graph_client.ensure_schema()
     assert await _vector_dimensions(graph_client) == {right}
-    assert len(await graph_client.find_unembedded_entities("test")) == 1, "only the destroyed one"
+    unembedded = {uid for uid, *_ in await graph_client.find_unembedded_entities("test")}
+    assert len(unembedded) <= 1, "at most the destroyed one"
+    rows = await graph_client.execute(
+        "MATCH (n:Callable {project_name: 'test'}) RETURN n.uid AS uid, size(n.embedding) AS size"
+    )
+    kept = {"test:c1", "test:c2", "test:c3"} - unembedded
+    assert {r["uid"]: r["size"] for r in rows if r["uid"] not in unembedded} == dict.fromkeys(kept, right)
 
 
 @pytest.mark.parametrize("migrating", [False, True])

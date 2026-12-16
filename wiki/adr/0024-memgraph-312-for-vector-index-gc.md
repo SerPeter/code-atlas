@@ -7,6 +7,19 @@ hard 3.12.0 minimum. Does not change any decision in [ADR-0017](./0017-calls-edg
 [ADR-0019](./0019-module-granularity-community-detection.md), both of which recorded results "verified live against
 memgraph-mage:3.7.2" — those numbers were re-checked, not re-derived.
 
+Amended 2026-12-16: the pin is now `memgraph/memgraph-mage:3.15.0`. 3.13 ships #4475 (the `Storage GC` crash below) and
+#4646 (abort at the hard memory limit), 3.14 ships #5105 (duplicate edges after an edge-delete rollback) and #4953
+(vector index recovery). The upgrade was gated on the integration suite passing against 3.15.0, and a clean 3.12.0
+snapshot (fresh graph, `CREATE SNAPSHOT`, graceful stop) was shown to recover on 3.15.0 with its vector and text indices
+working. Replaying 3.12 WAL files on 3.15 was not tested, and since 3.13 damage in a finalized WAL fails recovery
+(#4528) where 3.12 started stale — while a 3.12 WAL can carry the #5105 rollback. So an existing volume is upgraded from
+a fresh snapshot with its `wal/` moved aside and a copy of the volume kept, or rebuilt and re-indexed instead, which
+also drops duplicate edges 3.12 already stored; the steps are next to the image pin in `docker-compose.yml`. The one
+change our code needed: 3.15 treats a `/.../` term as a regex and rejects it (#5526), so `_sanitize_bm25_query` now
+escapes `/`. Since 3.14 a refused `CREATE VECTOR INDEX` no longer destroys a vector (#4995);
+`_discard_unindexable_vectors` still repairs nodes that an older server damaged. The reasons for leaving 3.7.2 below
+still stand.
+
 ## Context
 
 Two consecutive full re-indexes produced a silently incomplete graph — one with 3,282 entities where 6,045 were
