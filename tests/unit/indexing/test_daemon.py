@@ -403,6 +403,44 @@ class TestStartupCatchup:
 
         await manager.stop()
 
+    async def test_the_holder_repeats_the_gc_and_survives_a_failed_one(
+        self, tmp_path: Path, patched_daemon: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A session lives for days: GC at activation alone left abandoned worktrees in the graph
+        for as long as the main checkout's session stayed open."""
+        monkeypatch.setattr(daemon_module, "_GC_INTERVAL_S", 0.01)
+        runs: list[float] = []
+
+        async def gc(graph: object, open_bus: object, *, idle_days: float) -> list[str]:
+            runs.append(idle_days)
+            if len(runs) == 2:
+                raise RuntimeError("graph went away")
+            return []
+
+        monkeypatch.setattr(daemon_module, "gc_worktree_projects", gc)
+        manager = DaemonManager()
+        await manager.start(
+            _make_settings(tmp_path),
+            object(),  # ty: ignore[invalid-argument-type]
+            FakeBus(_make_settings(tmp_path)),  # ty: ignore[invalid-argument-type]
+            include_watcher=False,
+            limiter=unpaced(),
+        )
+        for _ in range(200):
+            if len(runs) >= 4:
+                break
+            await asyncio.sleep(0.01)
+
+        assert len(runs) >= 4, "the GC ran at activation and kept running after a failure"
+        assert runs[0] == 7.0, "[worktrees] idle_days defaults to a week"
+        collector = manager._collector
+        assert collector is not None
+        assert not collector.done()
+
+        await manager.stop()
+        assert manager._collector is None
+        assert collector.cancelled()
+
     async def test_a_refused_worktree_starts_nothing(
         self, tmp_path: Path, patched_daemon: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:

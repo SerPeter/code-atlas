@@ -737,7 +737,7 @@ class WorktreeSettings(StrictSection):
         "idle_days), then applies on_limit if the repository is still at the cap.",
     )
     idle_days: float = Field(
-        default=14.0,
+        default=7.0,
         gt=0,
         description="Remove a worktree project nothing has indexed or watched for this long. An indexing "
         "session stamps its project hourly, so this only reaches checkouts nobody has open. Rebuilding "
