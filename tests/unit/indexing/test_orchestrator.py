@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import time
@@ -30,7 +31,12 @@ from code_atlas.indexing.orchestrator import (
     assert_embedding_dimension_matches,
     check_worktree_budget,
     gc_worktree_projects,
+    project_groups,
+    queue_owner,
     register_manifest_parser,
+    remove_project_group,
+    root_is_gone,
+    root_is_local,
     scan_files,
     worktree_project_counts,
 )
@@ -1476,6 +1482,41 @@ class FakeGCGraph:
         self.deleted.append(project_name)
 
 
+class FakeLeaseBus:
+    """The lease and queue removal the GC's removal path uses, in memory."""
+
+    def __init__(self, holder: str | None = None) -> None:
+        self.holder = holder
+        self.queue_deletions = 0
+
+    async def acquire_indexer_lease(self, owner: str, ttl_ms: int) -> bool:
+        if self.holder is not None:
+            return False
+        self.holder = owner
+        return True
+
+    async def read_indexer_lease(self) -> str | None:
+        return self.holder
+
+    async def renew_indexer_lease(self, owner: str, ttl_ms: int) -> bool:
+        return self.holder == owner
+
+    async def release_indexer_lease(self, owner: str) -> bool:
+        if self.holder != owner:
+            return False
+        self.holder = None
+        return True
+
+    async def delete_project_queue(self) -> int | None:
+        self.queue_deletions += 1
+        return 2
+
+
+@contextlib.asynccontextmanager
+async def _open_fake_bus(_owner: str):
+    yield FakeLeaseBus()
+
+
 class TestGcWorktreeProjects:
     async def test_removes_worktree_project_whose_root_path_vanished(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1488,7 +1529,7 @@ class TestGcWorktreeProjects:
         )
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", lambda base_root: [tmp_path.resolve()])
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == ["code-atlas@feature-x"]
         assert graph.deleted == ["code-atlas@feature-x"]
@@ -1496,7 +1537,7 @@ class TestGcWorktreeProjects:
     async def test_spares_worktree_project_whose_root_path_still_exists(self, tmp_path: Path):
         graph = FakeGCGraph([{"n": {"project_name": "code-atlas@feature-x", "root_path": str(tmp_path)}}])
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1506,7 +1547,7 @@ class TestGcWorktreeProjects:
         with a vanished root_path (e.g. moved checkout) is not auto-GC'd."""
         graph = FakeGCGraph([{"n": {"project_name": "code-atlas", "root_path": str(tmp_path / "gone")}}])
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1515,7 +1556,7 @@ class TestGcWorktreeProjects:
         """No root_path stored (pre-orchestrator-fix data) — nothing to check against, so skip rather than guess."""
         graph = FakeGCGraph([{"n": {"project_name": "code-atlas@feature-x"}}])
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1528,7 +1569,7 @@ class TestGcWorktreeProjects:
         calls: list[Path] = []
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", calls.append)
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1547,7 +1588,7 @@ class TestGcWorktreeProjects:
         calls: list[Path] = []
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", calls.append)
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1565,7 +1606,7 @@ class TestGcWorktreeProjects:
         )
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", lambda base_root: None)
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1585,7 +1626,7 @@ class TestGcWorktreeProjects:
             orchestrator_module, "_git_worktree_list", lambda base_root: [tmp_path.resolve(), vanished.resolve()]
         )
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1593,7 +1634,7 @@ class TestGcWorktreeProjects:
     async def test_empty_project_list_is_noop(self):
         graph = FakeGCGraph([])
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == []
         assert graph.deleted == []
@@ -1639,7 +1680,7 @@ class TestGcWorktreeProjectsByCheckout:
         )
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", lambda base_root: [main.resolve()])
 
-        assert await gc_worktree_projects(graph, idle_days=14) == ["agent-1@agent-1"]  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14) == ["agent-1@agent-1"]  # ty: ignore[invalid-argument-type]
 
     async def test_finds_the_main_checkout_of_an_unstamped_claude_code_worktree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1651,8 +1692,8 @@ class TestGcWorktreeProjectsByCheckout:
         asked: list[Path] = []
         monkeypatch.setattr(orchestrator_module, "_git_worktree_list", lambda base_root: asked.append(base_root) or [])
 
-        assert await gc_worktree_projects(graph, idle_days=14) == ["agent-2@agent-2"]  # ty: ignore[invalid-argument-type]
-        assert [p.resolve() for p in asked] == [main.resolve()]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14) == ["agent-2@agent-2"]  # ty: ignore[invalid-argument-type]
+        assert {p.resolve() for p in asked} == {main.resolve()}, "planned, then re-judged inside the lease"
 
     async def test_removes_the_project_a_branch_switch_left_behind(self, tmp_path: Path):
         """`git switch` inside a worktree renames its project; the old one keeps a live directory."""
@@ -1665,7 +1706,7 @@ class TestGcWorktreeProjectsByCheckout:
             ]
         )
 
-        removed = await gc_worktree_projects(graph, idle_days=14)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
 
         assert removed == ["wt@old", "wt@old/core"], "the old branch and its sub-project go together"
 
@@ -1688,7 +1729,7 @@ class TestGcWorktreeProjectsByCheckout:
             ]
         )
 
-        removed = await gc_worktree_projects(graph, idle_days=14, now=_NOW)  # ty: ignore[invalid-argument-type]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert removed == ["old@old"]
 
@@ -1696,7 +1737,7 @@ class TestGcWorktreeProjectsByCheckout:
         main, wt = _fake_worktree(tmp_path, "repo", "wt", "wt")
         graph = FakeGCGraph([_project("wt@wt", wt, main_root=str(main))])
 
-        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
 
     async def test_removes_an_orphaned_sub_project_of_a_vanished_claude_worktree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1714,8 +1755,9 @@ class TestGcWorktreeProjectsByCheckout:
             orchestrator_module, "_git_worktree_list", lambda base_root: asked.append(base_root) or [main.resolve()]
         )
 
-        assert await gc_worktree_projects(graph, idle_days=14) == ["core554-x@exp/core554-x/exploratory"]  # ty: ignore[invalid-argument-type]
-        assert [p.resolve() for p in asked] == [main.resolve()]
+        removed = await gc_worktree_projects(graph, _open_fake_bus, idle_days=14)  # ty: ignore[invalid-argument-type]
+        assert removed == ["core554-x@exp/core554-x/exploratory"]
+        assert {p.resolve() for p in asked} == {main.resolve()}, "planned, then re-judged inside the lease"
 
     async def test_keeps_an_orphaned_sub_project_while_git_still_lists_its_worktree(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1730,7 +1772,7 @@ class TestGcWorktreeProjectsByCheckout:
             orchestrator_module, "_git_worktree_list", lambda base_root: [main.resolve(), worktree.resolve()]
         )
 
-        assert await gc_worktree_projects(graph, idle_days=14) == []  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14) == []  # ty: ignore[invalid-argument-type]
 
     @pytest.mark.parametrize("under", [".claude/worktrees", ""], ids=["claude-layout", "any-layout"])
     async def test_keeps_an_orphaned_sub_project_of_a_live_worktree_on_its_branch(self, tmp_path: Path, under: str):
@@ -1741,7 +1783,7 @@ class TestGcWorktreeProjectsByCheckout:
         (wt / "core").mkdir()
         graph = FakeGCGraph([_project("wt@exp/x/core", wt / "core")])
 
-        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
         assert worktree_project_counts(await graph.get_project_status()) == {str(main).replace("\\", "/"): 1}
 
     @pytest.mark.parametrize("under", [".claude/worktrees", ""], ids=["claude-layout", "any-layout"])
@@ -1750,7 +1792,7 @@ class TestGcWorktreeProjectsByCheckout:
         (wt / "core").mkdir()
         graph = FakeGCGraph([_project("wt@old/core", wt / "core"), _project("wt@new", wt)])
 
-        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == ["wt@old/core"]  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14, now=_NOW) == ["wt@old/core"]  # ty: ignore[invalid-argument-type]
 
     async def test_keeps_a_linked_worktree_nested_inside_a_claude_worktree(self, tmp_path: Path):
         """`libwt` has its own `.git` file, so it is its own checkout. Read from the path, it
@@ -1759,7 +1801,7 @@ class TestGcWorktreeProjectsByCheckout:
         _, libwt = _fake_worktree(tmp_path, "repo", "libwt", "lb", under=".claude/worktrees/w")
         graph = FakeGCGraph([_project("libwt@lb", libwt)])
 
-        assert await gc_worktree_projects(graph, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert await gc_worktree_projects(graph, _open_fake_bus, idle_days=14, now=_NOW) == []  # ty: ignore[invalid-argument-type]
         assert worktree_project_counts(await graph.get_project_status()) == {str(main).replace("\\", "/"): 1}
 
     def test_a_branch_containing_a_slash_is_not_a_sub_project(self, tmp_path: Path):
@@ -1792,7 +1834,7 @@ class TestWorktreeBudget:
         settings, graph = self._setup(tmp_path, max_projects=2)
 
         with pytest.raises(WorktreeBudgetError) as exc:
-            await check_worktree_budget(settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+            await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         message = str(exc.value)
         assert "new@n" in message
@@ -1802,21 +1844,21 @@ class TestWorktreeBudget:
     async def test_evict_removes_the_least_recently_used_instead(self, tmp_path: Path):
         settings, graph = self._setup(tmp_path, max_projects=2, on_limit="evict")
 
-        await check_worktree_budget(settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == ["older@o"]
 
     async def test_room_made_by_the_gc_admits_the_new_worktree(self, tmp_path: Path):
         settings, graph = self._setup(tmp_path, max_projects=2, idle_days=1.5)
 
-        await check_worktree_budget(settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == ["older@o"], "idle past 1.5 days -- removed as stale, not refused"
 
     async def test_under_the_cap_nothing_is_touched(self, tmp_path: Path):
         settings, graph = self._setup(tmp_path, max_projects=3)
 
-        await check_worktree_budget(settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == []
 
@@ -1825,7 +1867,7 @@ class TestWorktreeBudget:
         settings, graph = self._setup(tmp_path, max_projects=1)
         graph._projects.append(_project("new@n", settings.project_root))
 
-        await check_worktree_budget(settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == []
 
@@ -1833,9 +1875,170 @@ class TestWorktreeBudget:
         settings, graph = self._setup(tmp_path, max_projects=1)
         main_settings = AtlasSettings(project_root=tmp_path / "repo", worktrees=settings.worktrees)
 
-        await check_worktree_budget(main_settings, graph, now=_NOW)  # ty: ignore[invalid-argument-type]
+        await check_worktree_budget(main_settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == []
+
+
+class TestRemovalGuard:
+    """Every GC and prune removal goes through one lease-guarded, re-judged path."""
+
+    async def test_a_checkout_an_indexer_holds_is_skipped(self, tmp_path: Path):
+        main, old = _fake_worktree(tmp_path, "repo", "old", "old")
+        graph = FakeGCGraph([_project("old@old", old, main_root=str(main), last_indexed_at=_NOW - 30 * _DAY)])
+        held = FakeLeaseBus(holder="other-host:1:abcd")
+
+        @contextlib.asynccontextmanager
+        async def open_bus(_owner: str):
+            yield held
+
+        assert await gc_worktree_projects(graph, open_bus, idle_days=7, now=_NOW) == []  # ty: ignore[invalid-argument-type]
+        assert graph.deleted == []
+        assert held.holder == "other-host:1:abcd", "a live holder's lease is left alone"
+
+    async def test_the_lease_is_the_queue_owners_and_the_queue_goes_with_the_last_member(self, tmp_path: Path):
+        """`wt@wt/core` and `wt@wt/web` are indexed under `wt@wt`'s lease, which has no Project node."""
+        _, wt = _fake_worktree(tmp_path, "repo", "wt", "wt")
+        (wt / "core").mkdir()
+        (wt / "web").mkdir()
+        graph = FakeGCGraph(
+            [_project("wt@wt/core", wt / "core", last_used_at=_NOW - 30 * _DAY), _project("wt@wt/web", wt / "web")]
+        )
+        owners: list[str] = []
+        buses: list[FakeLeaseBus] = []
+
+        @contextlib.asynccontextmanager
+        async def open_bus(owner: str):
+            owners.append(owner)
+            buses.append(FakeLeaseBus())
+            yield buses[-1]
+
+        judge = _fixed_judge(("wt@wt/core",))
+        outcome = await remove_project_group(graph, open_bus, "wt@wt", judge)  # ty: ignore[invalid-argument-type]
+        assert outcome.removed == ("wt@wt/core",)
+        assert owners == ["wt@wt"]
+        assert buses[-1].queue_deletions == 0, "wt@wt/web still publishes into those streams"
+
+        judge = _fixed_judge(("wt@wt/web",))
+        outcome = await remove_project_group(graph, open_bus, "wt@wt", judge)  # ty: ignore[invalid-argument-type]
+        assert outcome.queue_removed == 2
+        assert buses[-1].queue_deletions == 1
+
+    async def test_a_group_that_no_longer_qualifies_inside_the_lease_is_kept(self):
+        graph = FakeGCGraph([{"n": {"project_name": "fmt", "root_path": "/x/fmt"}}])
+
+        async def used_since(_records):
+            return "", ("fmt",)
+
+        outcome = await remove_project_group(graph, _open_fake_bus, "fmt", used_since)  # ty: ignore[invalid-argument-type]
+
+        assert outcome.skipped == "no longer qualifies"
+        assert graph.deleted == []
+
+
+def _fixed_judge(members: tuple[str, ...]):
+    async def judge(_records):
+        return "test", members
+
+    return judge
+
+
+# A repo whose atlas.toml names it after its own directory gives its Claude worktrees that
+# name too, so the main checkout is an ancestor named like the branch's prefix.
+_NAMED_WORKTREES = {
+    "myapp": "D:/dev/myapp",
+    "myapp@feature/foo": "D:/dev/myapp/.claude/worktrees/foo",
+    "myapp@feature/bar": "D:/dev/myapp/.claude/worktrees/bar",
+}
+
+
+class TestQueueOwner:
+    def test_a_monorepo_root_without_a_project_node_still_owns_its_sub_project(self):
+        assert queue_owner("mono/a", {"mono/a": "/src/mono/packages/a"}) == "mono"
+
+    def test_a_worktree_sub_project_whose_top_is_gone_is_owned_by_the_worktree(self):
+        roots = {"wt@exp/x/core": "/src/wt/core"}
+        assert queue_owner("wt@exp/x/core", roots) == "wt@exp/x"
+
+    def test_a_slash_in_a_branch_is_not_a_sub_project(self):
+        assert queue_owner("agent-1@feature/x", {"agent-1@feature/x": "/repo/.claude/worktrees/agent-1"}) == (
+            "agent-1@feature/x"
+        )
+
+    def test_a_branch_prefix_that_is_another_checkout_does_not_own_it(self):
+        roots = {"wt@feat": "/src/a", "wt@feat/x": "/src/b"}
+        assert queue_owner("wt@feat/x", roots) == "wt@feat/x"
+
+    def test_a_root_project_containing_the_sub_project_owns_it(self):
+        assert queue_owner("mono/a", {"mono": "/src/mono", "mono/a": "/src/mono/a"}) == "mono"
+
+    def test_a_claude_worktree_on_a_slash_branch_owns_itself(self):
+        assert queue_owner("myapp@feature/foo", _NAMED_WORKTREES) == "myapp@feature/foo"
+
+    def test_claude_worktrees_sharing_a_branch_prefix_are_separate_groups(self):
+        records = [_project_at(name, root) for name, root in _NAMED_WORKTREES.items()]
+        groups = {g.name: g for g in project_groups(records)}
+
+        assert set(groups) == {"myapp", "myapp@feature/foo", "myapp@feature/bar"}
+        assert groups["myapp@feature/foo"].root_path == "D:/dev/myapp/.claude/worktrees/foo"
+
+    def test_a_checkout_on_disk_below_its_namesake_owns_itself(self, tmp_path: Path):
+        checkout = tmp_path / "myapp" / "worktrees" / "foo"
+        checkout.mkdir(parents=True)
+        (checkout / ".git").write_text("gitdir: elsewhere\n")
+        root = checkout.as_posix()
+
+        assert queue_owner("myapp@feature/foo", {"myapp@feature/foo": root}) == "myapp@feature/foo"
+
+    def test_groups_put_a_rootless_monorepo_together(self):
+        records = [
+            _project_at("mono/a", "/src/mono/a", entity_count=3, last_indexed_at=5.0),
+            _project_at("mono/b", "/src/mono/b", entity_count=4, last_used_at=9.0),
+            _project_at("fmt", "/src/fmt"),
+        ]
+        groups = {g.name: g for g in project_groups(records)}
+
+        assert set(groups) == {"mono", "fmt"}
+        assert groups["mono"].members == ("mono/a", "mono/b")
+        assert groups["mono"].root_path == "/src/mono"
+        assert groups["mono"].entities == 7
+        assert groups["mono"].last_used == 9.0
+
+
+def _project_at(name: str, root: str, **props) -> dict:
+    return {"n": {"project_name": name, "root_path": root, **props}}
+
+
+class TestRootLocality:
+    @pytest.mark.parametrize(
+        ("root", "windows", "local"),
+        [
+            ("C:/src/repo", True, True),
+            ("d:\\src\\repo", True, True),
+            ("/home/peter/repo", True, False),  # WSL, seen from Windows
+            ("//server/share/repo", True, False),  # UNC
+            ("/home/peter/repo", False, True),
+            ("C:/src/repo", False, False),  # Windows, seen from Linux
+            ("//server/share/repo", False, False),
+            ("relative/repo", False, False),
+        ],
+    )
+    def test_only_this_machines_paths_are_local(self, root: str, windows: bool, local: bool):
+        assert root_is_local(root, windows=windows) is local
+
+    def test_a_deleted_root_in_a_live_directory_is_gone(self, tmp_path: Path):
+        assert root_is_gone(str(tmp_path / "deleted")) is True
+
+    def test_a_root_whose_parent_is_missing_too_is_not_gone(self, tmp_path: Path):
+        """An unmounted drive or share looks exactly like this."""
+        assert root_is_gone(str(tmp_path / "unmounted" / "repo")) is False
+
+    def test_an_existing_root_is_not_gone(self, tmp_path: Path):
+        assert root_is_gone(str(tmp_path)) is False
+
+    def test_a_foreign_root_is_never_gone(self):
+        foreign = "C:/definitely/not/here" if os.name != "nt" else "/home/nobody/repo"
+        assert root_is_gone(foreign) is False
 
 
 # ---------------------------------------------------------------------------

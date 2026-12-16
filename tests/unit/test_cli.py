@@ -1146,6 +1146,51 @@ class TestProjectRm:
         assert "Queue data kept" in result.output
         mock_graph.delete_project_data.assert_awaited_once_with("myproject")
 
+    async def test_a_sub_project_whose_root_has_no_project_node_is_guarded_by_the_roots_lease(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        """A monorepo root holding no files of its own gets no Project node, but its run still
+        indexes `mono/a` under the `mono` lease, into the `mono` streams."""
+        from code_atlas import cli
+        from code_atlas.settings import AtlasSettings
+
+        _reset_output()
+        settings = AtlasSettings(project_root=tmp_path)
+        mock_graph = self._mock_graph()
+        node = {"name": "mono/a", "project_name": "mono/a", "root_path": "/src/mono/packages/a"}
+        mock_graph.get_project_status = AsyncMock(
+            side_effect=lambda name=None: [{"n": node}] if name == "mono/a" else []
+        )
+        monkeypatch.setattr(cli, "_load_settings", lambda: settings)
+        monkeypatch.setattr("code_atlas.backends.GraphClient", lambda s: mock_graph)
+        bus, factory = self._patch_bus(monkeypatch)
+
+        await cli._run_project_rm("mono/a", skip_confirm=True)
+
+        assert factory.await_args_list[-1].kwargs["project_name"] == "mono"
+        assert bus.deletions == 0
+
+
+class TestProjectPrune:
+    def test_older_than_alone_selects_nothing(self, tmp_path, monkeypatch) -> None:
+        from code_atlas import cli
+        from code_atlas.settings import AtlasSettings
+
+        _reset_output()
+        mock_graph = AsyncMock()
+        monkeypatch.setattr(cli, "_load_settings", lambda: AtlasSettings(project_root=tmp_path))
+        monkeypatch.setattr("code_atlas.backends.GraphClient", lambda s: mock_graph)
+
+        result = runner.invoke(app, ["project", "prune", "--older-than", "7d", "--yes"])
+
+        assert result.exit_code == 1
+        mock_graph.delete_project_data.assert_not_awaited()
+
+    def test_a_bad_duration_is_a_usage_error(self) -> None:
+        result = runner.invoke(app, ["project", "prune", "--name", "x", "--older-than", "soon"])
+
+        assert result.exit_code == 2
+
 
 class TestIndexExitCode:
     """An undrained pipeline means the graph does not match the working tree.

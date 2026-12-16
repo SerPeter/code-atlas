@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 import subprocess
+import time
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -2084,3 +2087,149 @@ class TestTheEmbeddingPolicy:
         assert after.get("config_setting", 0) == 0
         assert after.get("function", 0) == before.get("function", 0), "code must keep its vectors"
         assert provider.calls == 0, "reclaiming is pure graph work and must never reach the provider"
+
+
+# ---------------------------------------------------------------------------
+# atlas project prune, and the lease holder's periodic worktree GC
+# ---------------------------------------------------------------------------
+
+_DAY = 86_400.0
+
+
+async def _seed_project(graph_client, name: str, root: Path | str, *, entities: int = 2, **stamps) -> None:
+    await graph_client.merge_project_node(name, root_path=str(root).replace("\\", "/"), **stamps)
+    await graph_client.execute_write(
+        f"UNWIND range(1, $n) AS i CREATE (:{NodeLabel.CALLABLE}:{NodeLabel.ENTITY} "
+        "{uid: $p + ':f' + toString(i), project_name: $p, name: 'f' + toString(i)})",
+        {"p": name, "n": entities},
+    )
+
+
+async def _projects(graph_client) -> set[str]:
+    rows = await graph_client.execute("MATCH (n) RETURN DISTINCT n.project_name AS p")
+    return {r["p"] for r in rows}
+
+
+@contextlib.asynccontextmanager
+async def _queue_of(settings, project: str):
+    """The project's own bus, with both streams created as an indexer would."""
+    from code_atlas.events import EventBus, redis_client
+
+    async with redis_client(settings.redis) as redis:
+        bus = EventBus(redis, settings.redis, project_name=project)
+        for topic in Topic:
+            await bus.ensure_group(topic, "ast")
+        yield bus
+
+
+async def _streams_left(bus) -> int:
+    return int(await bus._redis.exists(*(bus._stream_key(topic) for topic in Topic)))
+
+
+async def _prune(
+    settings,
+    monkeypatch,
+    *,
+    gone: bool = False,
+    names: tuple[str, ...] = (),
+    older_than_s: float | None = None,
+    apply: bool = False,
+) -> None:
+    from code_atlas import cli
+
+    monkeypatch.setattr(cli, "_load_settings", lambda: settings)
+    await cli._run_project_prune(worktrees=False, gone=gone, names=names, older_than_s=older_than_s, apply=apply)
+
+
+class TestProjectPrune:
+    async def test_a_dry_run_lists_and_yes_removes_graph_and_queue(self, settings, graph_client, monkeypatch, tmp_path):
+        (tmp_path / "fmt").mkdir()
+        await _seed_project(graph_client, "test-fmt", tmp_path / "fmt")
+        await _seed_project(graph_client, "test-keep", tmp_path)
+        # A monorepo whose root holds no files of its own: two sub-projects, no root node.
+        await _seed_project(graph_client, "test-mono/a", tmp_path / "test-mono" / "a")
+        await _seed_project(graph_client, "test-mono/b", tmp_path / "test-mono" / "b")
+
+        async with _queue_of(settings, "test-fmt") as fmt_bus, _queue_of(settings, "test-mono") as mono_bus:
+            await _prune(settings, monkeypatch, names=("test-fmt", "test-mono"))
+
+            assert await _projects(graph_client) == {"test-fmt", "test-keep", "test-mono/a", "test-mono/b"}
+            assert await _streams_left(fmt_bus) == 2, "a dry run removes nothing"
+
+            await _prune(settings, monkeypatch, names=("test-fmt", "test-mono"), apply=True)
+
+            assert await _projects(graph_client) == {"test-keep"}, "the monorepo went as one unit"
+            assert await _streams_left(fmt_bus) == 0
+            assert await _streams_left(mono_bus) == 0, "the queue of a root with no Project node, too"
+
+    async def test_the_current_checkout_is_never_selected(self, settings, graph_client, monkeypatch, tmp_path):
+        current = derive_project_name(tmp_path)
+        assert current.startswith("test"), "the disposable-db guard needs the prefix"
+        await _seed_project(graph_client, current, tmp_path)
+
+        await _prune(settings, monkeypatch, names=("*",), apply=True)
+
+        assert await _projects(graph_client) == {current}
+
+    async def test_a_group_whose_indexer_holds_the_lease_is_skipped(
+        self, settings, graph_client, monkeypatch, tmp_path
+    ):
+        await _seed_project(graph_client, "test-fmt", tmp_path / "fmt")
+
+        async with _queue_of(settings, "test-fmt") as bus:
+            assert await bus.acquire_indexer_lease("other-host:1:abcd", 60_000)
+            await _prune(settings, monkeypatch, names=("test-fmt",), apply=True)
+
+            assert await _projects(graph_client) == {"test-fmt"}
+            assert await _streams_left(bus) == 2
+            assert await bus.read_indexer_lease() == "other-host:1:abcd", "a live holder's lease is left alone"
+
+    async def test_gone_selects_only_a_local_root_deleted_from_a_live_directory(
+        self, settings, graph_client, monkeypatch, tmp_path
+    ):
+        # Another machine's root whose parent *does* resolve to a directory here, so only the
+        # locality rule can keep it: a WSL path read on Windows (drive-relative), or a Windows
+        # path read on POSIX (cwd-relative).
+        monkeypatch.chdir(tmp_path)
+        if os.name == "nt":
+            (tmp_path / "wsl").mkdir()
+            foreign = "/" + (tmp_path / "wsl" / "repo").relative_to(tmp_path.anchor).as_posix()
+        else:
+            (tmp_path / "C:" / "Users").mkdir(parents=True)
+            foreign = "C:/Users/repo"
+        await _seed_project(graph_client, "test-deleted", tmp_path / "deleted")
+        await _seed_project(graph_client, "test-foreign", foreign)
+        await _seed_project(graph_client, "test-unmounted", tmp_path / "no-such-drive" / "repo")
+        (tmp_path / "here").mkdir()
+        await _seed_project(graph_client, "test-here", tmp_path / "here")
+
+        await _prune(settings, monkeypatch, gone=True, apply=True)
+
+        assert await _projects(graph_client) == {"test-foreign", "test-unmounted", "test-here"}
+
+    async def test_older_than_narrows_and_never_selects_alone(self, settings, graph_client, monkeypatch, tmp_path):
+        import typer
+
+        now = time.time()
+        await _seed_project(graph_client, "test-old", tmp_path / "old", last_indexed_at=now - 30 * _DAY)
+        await _seed_project(graph_client, "test-new", tmp_path / "new", last_indexed_at=now - 3600)
+
+        with pytest.raises(typer.Exit):
+            await _prune(settings, monkeypatch, older_than_s=7 * _DAY, apply=True)
+        assert await _projects(graph_client) == {"test-old", "test-new"}
+
+        await _prune(settings, monkeypatch, names=("test-*",), older_than_s=7 * _DAY, apply=True)
+        assert await _projects(graph_client) == {"test-new"}
+
+
+def _fake_worktree(tmp_path: Path, main: str, directory: str, branch: str) -> tuple[Path, Path]:
+    """A main checkout and a linked worktree of it, as git lays them out: ``(main_root, worktree)``."""
+    main_root = tmp_path / main
+    git_dir = main_root / ".git" / "worktrees" / directory
+    git_dir.mkdir(parents=True)
+    (git_dir / "HEAD").write_text(f"ref: refs/heads/{branch}\n", encoding="utf-8")
+    (git_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    worktree = tmp_path / directory
+    worktree.mkdir(parents=True)
+    (worktree / ".git").write_text(f"gitdir: {git_dir}\n", encoding="utf-8")
+    return main_root.resolve(), worktree.resolve()

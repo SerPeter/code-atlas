@@ -30,6 +30,7 @@ from code_atlas.indexing.orchestrator import (
     index_monorepo,
     index_project,
     publish_project_changes,
+    queue_opener,
 )
 from code_atlas.indexing.watcher import FileWatcher
 from code_atlas.search.embeddings import EmbedClient, EmbedPolicy
@@ -272,7 +273,7 @@ class DaemonManager:
         assert limiter is not None
 
         try:
-            removed = await gc_worktree_projects(graph, idle_days=settings.worktrees.idle_days)
+            removed = await gc_worktree_projects(graph, queue_opener(settings), idle_days=settings.worktrees.idle_days)
             if removed:
                 logger.info("GC: removed {} worktree project(s): {}", len(removed), ", ".join(removed))
         except Exception:

@@ -23,7 +23,19 @@ import pathspec
 import yaml
 from loguru import logger
 
-from code_atlas.events import EmbedDirty, EntityRef, Event, EventBus, FileChanged, Significance, Topic
+from code_atlas.backends import use_queue
+from code_atlas.backends.sqlite_queue import SqliteEventBus
+from code_atlas.events import (
+    EmbedDirty,
+    EntityRef,
+    Event,
+    EventBus,
+    FileChanged,
+    IndexerBusyError,
+    Significance,
+    Topic,
+    hold_indexer_lease,
+)
 from code_atlas.hooks import main_checkout
 from code_atlas.indexing.consumers import ASTConsumer, BatchPolicy, EmbedConsumer
 from code_atlas.indexing.stubs import read_package_stubs
@@ -47,7 +59,8 @@ from code_atlas.settings import (
 from code_atlas.telemetry import get_metrics, get_tracer
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+    from contextlib import AbstractAsyncContextManager
     from typing import Protocol
 
     from code_atlas.graph.protocol import GraphBackend
@@ -69,6 +82,13 @@ if TYPE_CHECKING:
 
     type ManifestParser = Callable[[str], dict[str, str]]
     """Parses dependency-manifest text into import-space name → version constraint."""
+
+    type OpenBus = Callable[[str], AbstractAsyncContextManager[Any]]
+    """Opens the queue bus bound to a project, given its name: whose lease and streams to use."""
+
+    # A judge, handed the graph's Project records as they are now, says why a group may still
+    # go ("" keeps it) and which projects it consists of at this moment.
+    type _Judge = Callable[[list[dict[str, Any]]], Awaitable[tuple[str, tuple[str, ...]]]]
 
 _tracer = get_tracer(__name__)
 
@@ -3542,30 +3562,185 @@ async def _checkout_removal_reason(checkout: _WorktreeCheckout, idle_days: float
     return ""
 
 
-async def _remove_checkout(graph: GraphBackend, checkout: _WorktreeCheckout, reason: str) -> list[str]:
-    logger.info("GC: removing worktree project '{}' — {}", checkout.name, reason)
-    for name in checkout.members:
-        await graph.delete_project_data(name)
-    return list(checkout.members)
+def queue_opener(settings: AtlasSettings) -> OpenBus:
+    """Open the configured queue backend bound to a given project, closing what it opened."""
+
+    @contextlib.asynccontextmanager
+    async def open_bus(project_name: str) -> AsyncGenerator[Any]:
+        async with use_queue(settings, project_name=project_name) as (bus, _limiter):
+            yield bus
+
+    return open_bus
 
 
-async def gc_worktree_projects(graph: GraphBackend, *, idle_days: float, now: float | None = None) -> list[str]:
-    """Delete worktree projects whose checkout is gone, moved to another branch, or idle.
+def _sub_project_owner_root(name: str, root_path: str) -> str | None:
+    """The directory of the monorepo root that sub-project *name* at *root_path* was indexed from, or None.
 
-    Runs at the start of every indexing daemon, for every project sharing the database,
-    and before a new worktree's first index (:func:`check_worktree_budget`). Returns the
-    project names removed.
+    A sub-project is ``<root>/<sub>``. The root's name is its directory's (``dir`` or
+    ``dir@branch``), so that directory is a proper ancestor of the sub-project's root.
+    A worktree branch with a ``/`` in it (``base@feature/x``) normally has no such ancestor:
+    its root *is* the ``base`` directory. It does when ``[project] name`` names the repo
+    after its main checkout and the worktree sits inside that (``.claude/worktrees/``), so
+    the walk stops at a checkout boundary: a monorepo root and its sub-projects are one
+    checkout, and a directory at or below the root that is a checkout of its own -- a
+    Claude worktree by its path, or anything holding ``.git`` on disk -- ends the search.
     """
-    now = time.time() if now is None else now
-    removed: list[str] = []
-    for checkout in _worktree_checkouts(await graph.get_project_status()):
+    prefix, sep, _sub = name.rpartition("/")
+    base = prefix.partition("@")[0]
+    if not sep or not base:
+        return None
+
+    def is_checkout(d: PurePosixPath) -> bool:
+        return _claude_worktree_dir(d) == d or (Path(str(d)) / ".git").exists()
+
+    root = PurePosixPath(root_path.replace("\\", "/"))
+    if is_checkout(root):
+        return None
+    for ancestor in root.parents:
+        if ancestor.name == base:
+            return str(ancestor)
+        if is_checkout(ancestor):
+            return None
+    return None
+
+
+def queue_owner(name: str, roots: Mapping[str, str | None]) -> str:
+    """The project whose streams and indexer lease cover project *name*.
+
+    A monorepo sub-project ``root/sub`` is indexed by its root's run, under the root's lease
+    and into the root's streams -- also when the root holds no files of its own and so has
+    no Project node. A worktree branch can contain ``/`` too (``base@feature/x``), so the
+    prefix counts only when it is a project whose root contains this one, or, with no such
+    project, when this root sits below a directory of that name.
+
+    *roots* maps the graph's project names to their ``root_path`` (``None`` when unknown;
+    an unknown root is trusted, as before roots were compared).
+    """
+    prefix, sep, _sub = name.rpartition("/")
+    if not sep:
+        return name
+    own_root = roots.get(name)
+    if prefix in roots:
+        parent_root = roots[prefix]
+        if own_root is None or parent_root is None:
+            return prefix
+        return prefix if PurePosixPath(own_root).is_relative_to(PurePosixPath(parent_root)) else name
+    if own_root is not None and _sub_project_owner_root(name, own_root) is not None:
+        return prefix
+    return name
+
+
+def project_roots(records: list[dict[str, Any]]) -> dict[str, str | None]:
+    """``{project_name: root_path}`` for the graph's Project records."""
+    return {n["project_name"]: n.get("root_path") for r in records if (n := r.get("n")) and n.get("project_name")}
+
+
+@dataclass(frozen=True)
+class GroupRemoval:
+    """What :func:`remove_project_group` did to one group."""
+
+    owner: str
+    reason: str = ""
+    removed: tuple[str, ...] = ()
+    #: Entries deleted from the owner's queue; None when it was kept (still in use, or a
+    #: backend with no per-project queue data).
+    queue_removed: int | None = None
+    #: Why nothing was removed, when nothing was.
+    skipped: str = ""
+
+
+async def remove_project_group(graph: GraphBackend, open_bus: OpenBus, owner: str, judge: _Judge) -> GroupRemoval:
+    """Delete one group of projects under its queue owner's indexer lease, then the owner's queue.
+
+    The one removal path for the worktree GC, the worktree budget and ``atlas project prune``.
+    The lease is taken without waiting and without asking anyone to yield: a holder is an
+    indexer at work, and its group is skipped, not interrupted. Inside the lease *judge*
+    decides again from the graph as it is now -- what qualified when the plan was made may
+    have been indexed or used since -- and names the members to delete. The owner's queue
+    goes only once no project under that owner is left in the graph.
+
+    An embedded SQLite queue holds one lease for the checkout it lives in, never the
+    target's, so there is nothing to take there; the re-judgement is the only guard.
+    """
+    async with open_bus(owner) as bus:
+        guard = (
+            contextlib.nullcontext()
+            if isinstance(bus, SqliteEventBus)
+            else hold_indexer_lease(bus, wait_s=0, request_yield=False)
+        )
+        try:
+            async with guard:
+                reason, members = await judge(await graph.get_project_status())
+                if not reason:
+                    return GroupRemoval(owner, skipped="no longer qualifies")
+                logger.info("Removing project(s) {} — {}", ", ".join(members), reason)
+                for name in members:
+                    await graph.delete_project_data(name)
+                left = project_roots(await graph.get_project_status())
+                queue_removed: int | None = None
+                if not any(queue_owner(name, left) == owner for name in left):
+                    queue_removed = await bus.delete_project_queue()
+        except IndexerBusyError as exc:
+            return GroupRemoval(owner, skipped=f"an indexer holds its lease: {exc.holder}")
+    return GroupRemoval(owner, reason=reason, removed=members, queue_removed=queue_removed)
+
+
+async def plan_worktree_gc(
+    records: list[dict[str, Any]], *, idle_days: float, now: float
+) -> list[tuple[_WorktreeCheckout, str]]:
+    """The worktree checkouts that may go, each with why: gone, switched branch, or idle."""
+    planned = []
+    for checkout in _worktree_checkouts(records):
         reason = await _checkout_removal_reason(checkout, idle_days, now)
         if reason:
-            removed += await _remove_checkout(graph, checkout, reason)
+            planned.append((checkout, reason))
+    return planned
+
+
+def _checkout_judge(name: str, *, reason: str = "", idle_days: float = 0.0, now: float = 0.0) -> _Judge:
+    """Re-find checkout *name* in fresh records; a fixed *reason* only needs it to still exist."""
+
+    async def judge(records: list[dict[str, Any]]) -> tuple[str, tuple[str, ...]]:
+        checkout = next((c for c in _worktree_checkouts(records) if c.name == name), None)
+        if checkout is None:
+            return "", ()
+        return reason or await _checkout_removal_reason(checkout, idle_days, now), checkout.members
+
+    return judge
+
+
+async def _remove_checkout(
+    graph: GraphBackend, open_bus: OpenBus, checkout: _WorktreeCheckout, records: list[dict[str, Any]], judge: _Judge
+) -> list[str]:
+    owner = queue_owner(checkout.name, project_roots(records))
+    outcome = await remove_project_group(graph, open_bus, owner, judge)
+    if outcome.skipped:
+        logger.info("GC: kept worktree project '{}' — {}", checkout.name, outcome.skipped)
+    return list(outcome.removed)
+
+
+async def gc_worktree_projects(
+    graph: GraphBackend, open_bus: OpenBus, *, idle_days: float, now: float | None = None
+) -> list[str]:
+    """Delete worktree projects whose checkout is gone, moved to another branch, or idle.
+
+    Runs at the start of every indexing daemon and hourly while it holds its lease, for
+    every project sharing the database, and before a new worktree's first index
+    (:func:`check_worktree_budget`). Each checkout goes through :func:`remove_project_group`,
+    so one an indexer is working in is skipped. Returns the project names removed.
+    """
+    now = time.time() if now is None else now
+    records = await graph.get_project_status()
+    removed: list[str] = []
+    for checkout, _reason in await plan_worktree_gc(records, idle_days=idle_days, now=now):
+        judge = _checkout_judge(checkout.name, idle_days=idle_days, now=now)
+        removed += await _remove_checkout(graph, open_bus, checkout, records, judge)
     return removed
 
 
-async def check_worktree_budget(settings: AtlasSettings, graph: GraphBackend, *, now: float | None = None) -> None:
+async def check_worktree_budget(
+    settings: AtlasSettings, graph: GraphBackend, *, open_bus: OpenBus | None = None, now: float | None = None
+) -> None:
     """Make room for this worktree's first index under ``[worktrees] max_projects``, or refuse it.
 
     Only a *new* worktree project is gated: one that already exists is never refused,
@@ -3575,6 +3750,8 @@ async def check_worktree_budget(settings: AtlasSettings, graph: GraphBackend, *,
     Must run before anything writes the project. The daemon checks before it starts its
     watcher, not inside the catch-up, because a catch-up failure is logged and the live
     pipeline starts anyway -- and would build the refused project one file at a time.
+
+    *open_bus* defaults to the queue *settings* configure.
 
     Raises :class:`WorktreeBudgetError` when ``on_limit = "error"`` and there is no room.
     """
@@ -3586,6 +3763,7 @@ async def check_worktree_budget(settings: AtlasSettings, graph: GraphBackend, *,
     if await graph.get_project_status(name):
         return
     budget = settings.worktrees
+    open_bus = open_bus or queue_opener(settings)
 
     def siblings(records: list[dict[str, Any]]) -> list[_WorktreeCheckout]:
         return [
@@ -3597,15 +3775,17 @@ async def check_worktree_budget(settings: AtlasSettings, graph: GraphBackend, *,
     taken = siblings(await graph.get_project_status())
     if len(taken) < budget.max_projects:
         return
-    await gc_worktree_projects(graph, idle_days=budget.idle_days, now=now)
-    taken = siblings(await graph.get_project_status())
+    await gc_worktree_projects(graph, open_bus, idle_days=budget.idle_days, now=now)
+    records = await graph.get_project_status()
+    taken = siblings(records)
     excess = len(taken) - budget.max_projects + 1
     if excess <= 0:
         return
     oldest_first = sorted(taken, key=lambda c: c.last_used or 0.0)
     if budget.on_limit == "evict":
         for checkout in oldest_first[:excess]:
-            await _remove_checkout(graph, checkout, f"least recently used, making room for '{name}'")
+            reason = f"least recently used, making room for '{name}'"
+            await _remove_checkout(graph, open_bus, checkout, records, _checkout_judge(checkout.name, reason=reason))
         return
     listing = "\n".join(f"  atlas project rm {c.name}   # {c.root_path}" for c in oldest_first)
     raise WorktreeBudgetError(
@@ -3614,3 +3794,139 @@ async def check_worktree_budget(settings: AtlasSettings, graph: GraphBackend, *,
         f"Remove some (least recently used first), then restart this session or run `atlas index`:\n{listing}\n"
         'Or raise max_projects, or set on_limit = "evict" to remove the oldest automatically.'
     )
+
+
+# ---------------------------------------------------------------------------
+# atlas project prune
+# ---------------------------------------------------------------------------
+
+
+def root_is_local(root_path: str, *, windows: bool | None = None) -> bool:
+    """Whether *root_path* is written the way this machine writes its own paths.
+
+    Projects from every machine sharing the database are in it. A WSL checkout's
+    ``/home/...`` read on Windows, or a Windows ``D:/...`` read on Linux, does not exist
+    *here* and says nothing about whether it exists *there*. On Windows only a
+    drive-letter path is local (a UNC share is not); elsewhere only an absolute path that
+    is not one.
+    """
+    windows = os.name == "nt" if windows is None else windows
+    path = root_path.replace("\\", "/")
+    has_drive = re.match(r"^[A-Za-z]:/", path) is not None
+    return has_drive if windows else path.startswith("/") and not path.startswith("//")
+
+
+def root_is_gone(root_path: str) -> bool:
+    """The root no longer exists on this machine, in a directory that still does.
+
+    The parent requirement is what tells a deleted checkout from an unmounted drive or
+    share: there, the parent is missing too.
+    """
+    if not root_is_local(root_path):
+        return False
+    root = Path(root_path)
+    return not root.exists() and root.parent.is_dir()
+
+
+@dataclass(frozen=True)
+class ProjectGroup:
+    """The projects that live and die together: a queue owner and every project it indexes."""
+
+    name: str
+    root_path: str
+    members: tuple[str, ...]
+    last_used: float | None
+    entities: int
+
+
+def project_groups(records: list[dict[str, Any]]) -> list[ProjectGroup]:
+    """Group the graph's projects by queue owner (:func:`queue_owner`): a monorepo is one group."""
+    nodes = {n["project_name"]: n for r in records if (n := r.get("n")) and n.get("project_name")}
+    roots = project_roots(records)
+    by_owner: dict[str, list[dict[str, Any]]] = {}
+    for name, node in nodes.items():
+        by_owner.setdefault(queue_owner(name, roots), []).append(node)
+    groups = []
+    for owner, members in sorted(by_owner.items()):
+        if owner in nodes:
+            root = nodes[owner].get("root_path") or ""
+        else:  # a monorepo root with no files of its own, so no Project node
+            root = next((r for m in members if (r := _sub_project_owner_root(m["project_name"], m["root_path"]))), "")
+        stamps = [s for m in members for s in (m.get("last_indexed_at"), m.get("last_used_at")) if s is not None]
+        groups.append(
+            ProjectGroup(
+                name=owner,
+                root_path=root,
+                members=tuple(sorted(m["project_name"] for m in members)),
+                last_used=max(stamps, default=None),
+                entities=sum(int(m.get("entity_count") or 0) for m in members),
+            )
+        )
+    return groups
+
+
+@dataclass(frozen=True)
+class PruneSelection:
+    """What ``atlas project prune`` selects. Selectors add up; *older_than_s* only narrows them."""
+
+    worktrees: bool = False
+    gone: bool = False
+    names: tuple[str, ...] = ()
+    older_than_s: float | None = None
+    idle_days: float = 7.0
+    #: Groups never selected, by name or by root: the current checkout's and its main checkout's.
+    protect_names: frozenset[str] = frozenset()
+    protect_roots: frozenset[str] = frozenset()
+
+
+def _same_path(a: str, b: str) -> bool:
+    a, b = a.replace("\\", "/").rstrip("/"), b.replace("\\", "/").rstrip("/")
+    return a.casefold() == b.casefold() if os.name == "nt" else a == b
+
+
+async def _prune_reason(
+    group: ProjectGroup, records: list[dict[str, Any]], selection: PruneSelection, now: float
+) -> str:
+    """Why *selection* selects *group*, or ``""``."""
+    if group.name in selection.protect_names or any(_same_path(group.root_path, r) for r in selection.protect_roots):
+        return ""
+    if selection.older_than_s is not None and (
+        group.last_used is None or now - group.last_used <= selection.older_than_s
+    ):
+        return ""
+    reasons = []
+    if selection.worktrees:
+        roots = project_roots(records)
+        mine = [c for c in _worktree_checkouts(records) if queue_owner(c.name, roots) == group.name]
+        why = [await _checkout_removal_reason(c, selection.idle_days, now) for c in mine]
+        if why and all(why):
+            reasons.append(why[0])
+    if selection.gone and group.root_path and root_is_gone(group.root_path):
+        reasons.append(f"its root {group.root_path} no longer exists")
+    if any(fnmatch.fnmatchcase(group.name, pattern) for pattern in selection.names):
+        reasons.append("named")
+    return "; ".join(reasons)
+
+
+async def plan_prune(
+    records: list[dict[str, Any]], selection: PruneSelection, *, now: float
+) -> list[tuple[ProjectGroup, str]]:
+    """The project groups *selection* selects, each with why."""
+    planned = []
+    for group in project_groups(records):
+        reason = await _prune_reason(group, records, selection, now)
+        if reason:
+            planned.append((group, reason))
+    return planned
+
+
+def prune_judge(owner: str, selection: PruneSelection, *, now: float) -> _Judge:
+    """Re-plan group *owner* from fresh records, for :func:`remove_project_group`."""
+
+    async def judge(records: list[dict[str, Any]]) -> tuple[str, tuple[str, ...]]:
+        group = next((g for g in project_groups(records) if g.name == owner), None)
+        if group is None:
+            return "", ()
+        return await _prune_reason(group, records, selection, now), group.members
+
+    return judge
