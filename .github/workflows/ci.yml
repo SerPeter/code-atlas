@@ -88,7 +88,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       memgraph:
-        image: memgraph/memgraph-mage:3.12.0
+        image: memgraph/memgraph-mage:3.15.0
         ports:
           # Host 7688, NOT 7687: the conftest isolation guard refuses the
           # production ports by design, and it was right to refuse them here.

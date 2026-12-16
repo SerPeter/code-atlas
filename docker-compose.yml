@@ -7,14 +7,38 @@ services:
     # leiden_community_detection.get()/community_detection.get() procedures
     # backing analyze_repo(analysis="communities")/find_communities.
     #
-    # Pinned to 3.12.0, not 3.7.2: 3.7.2 segfaults in its Storage GC thread when
-    # vector-indexed nodes are mass-deleted and re-inserted, which is exactly what
-    # a full re-index does. Reproduced on demand and fixed by 3.9.0 ("Fixed a
-    # segfault during vector index garbage collection when vertices or edges were
-    # being inserted concurrently"). See ADR-0024.
+    # Pinned to 3.15.0, not 3.12.0, for crash fixes this workload needs (release
+    # notes, memgraph.com/docs/release-notes):
+    # - 3.13: at the hard memory limit 3.12 can abort the process instead of
+    #   failing the query (#4646); a rare GC crash under heavy writes (#4475).
+    # - 3.14: a rolled-back edge delete left duplicate edges behind (#5105), and
+    #   vector indices did not recover after a crash or snapshot load (#4953).
+    # - 3.15: more write, read and snapshot-recovery paths report a memory-limit
+    #   error instead of crashing (#5140, #5146, #5147).
+    # 3.7.2 was ruled out earlier for its vector-index GC segfault (ADR-0024).
     #
-    # Upgrading an existing deployment: `docker compose pull && docker compose up -d`.
-    image: memgraph/memgraph-mage:3.12.0
+    # 3.15 changed text search: a term shaped like `/.../` is now a regex and is
+    # rejected, which is why _sanitize_bm25_query escapes `/`.
+    #
+    # Upgrading a 3.12 volume: only recovery from a clean 3.12 *snapshot* was
+    # tested (fresh graph, CREATE SNAPSHOT, graceful stop). Recovery that has to
+    # replay 3.12 WAL files was not, and since 3.13 damage in a finalized WAL is
+    # fatal (#4528) where 3.12 started stale; 3.12 can also have written the
+    # duplicate-edge rollback (#5105) into its WAL. A failed recovery exits, and
+    # `restart: unless-stopped` retries it for as long as recovery takes, while the
+    # healthcheck below still says "starting". So do not just pull and recreate:
+    # 1. Stop every writer (atlas daemon, `atlas index --watch`, MCP sessions).
+    # 2. Still on 3.12: run CREATE SNAPSHOT and wait for it (~2 min at 16 GB).
+    # 3. `docker compose stop -t 300 memgraph`, explicitly: the running 3.12
+    #    container was created with the old 10s grace, which cuts the exit snapshot.
+    # 4. Copy the whole memgraph-data volume aside, so 3.12 can be restored.
+    # 5. Move wal/ out of the volume; the snapshot from step 2 covers it.
+    # 6. `docker compose up -d memgraph` and watch `docker compose logs -f memgraph`.
+    #    If recovery fails, `docker compose stop memgraph`, then either restore the
+    #    copy under 3.12 or start from an empty volume and re-index (ADR-0024).
+    # Rebuilding instead (prune, empty volume, re-index) skips all of this and
+    # also drops any duplicate edges 3.12 already stored.
+    image: memgraph/memgraph-mage:3.15.0
     restart: unless-stopped
     ports:
       - "7687:7687" # Bolt protocol
@@ -34,14 +58,33 @@ services:
     # _reconcile_search_indices retried and failed on every single `atlas index` run --
     # so `ensure_schema` never completed and 8,569 nodes stayed invisible to semantic
     # search. One second is not a budget for a DDL statement that has to quiesce storage.
+    #
+    # --storage-snapshot-interval-sec=1800, up from 300: a 16 GB graph takes ~2m10s to
+    # snapshot, so every 5 minutes spent ~40% of the time snapshotting. The WAL stays on,
+    # so nothing committed between snapshots is lost; recovery just replays more of it.
+    #
+    # --storage-parallel-schema-recovery: off by default, so indices and constraints are
+    # rebuilt on one thread after a restart. Production recovery took 15-19 minutes. On a
+    # 200k-node graph with code-atlas's full schema (3.15.0, two runs each), Bolt came up
+    # after 296s and 294s with it off, and after 75s and 123s with it on.
     command: >
-      --log-level=WARNING --memory-limit=3800 --storage-wal-enabled=true --storage-snapshot-interval-sec=300
-      --storage-access-timeout-sec=30
+      --log-level=WARNING --memory-limit=3800 --storage-wal-enabled=true --storage-snapshot-interval-sec=1800
+      --storage-access-timeout-sec=30 --storage-parallel-schema-recovery=true
+    # The image's memgraph.conf sets --storage-snapshot-on-exit=true, and Docker's default
+    # 10s grace kills Memgraph halfway through that snapshot. Since 3.15 the partial file
+    # is a `.tmp` that the next start discards (#5492), but that start still recovers from
+    # the older snapshot and replays the WAL since.
+    stop_grace_period: 5m
     healthcheck:
       test: ["CMD-SHELL", "echo 'RETURN 1;' | mgconsole || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
+      # Recovery has to fit inside start_period: failures during it do not count, so a
+      # 15-20 minute recovery no longer reads as unhealthy. start_interval probes often
+      # meanwhile, so the container turns healthy soon after Bolt answers.
+      start_period: 30m
+      start_interval: 10s
 
   # ---------------------------------------------------------------------------
   # Valkey — event bus (Redis-compatible) for pipeline streams
@@ -81,7 +124,7 @@ services:
     profiles: [test]
     # Same MAGE-enabled image as `memgraph` — integration tests exercising
     # community detection need the query module available here too.
-    image: memgraph/memgraph-mage:3.12.0
+    image: memgraph/memgraph-mage:3.15.0
     restart: unless-stopped
     ports:
       - "7688:7687" # Bolt protocol (test)
