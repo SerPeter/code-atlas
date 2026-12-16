@@ -969,8 +969,12 @@ def _sanitize_bm25_query(query: str) -> str:
     ``std::vector``) but are reserved Tantivy query syntax; an unbalanced
     or nested occurrence raises inside Memgraph. Replaced with spaces
     (not stripped) to keep word boundaries sane.
+
+    ``/`` is escaped rather than replaced: since Memgraph 3.15 a term wrapped in
+    slashes (``/users/``) is a regex and is rejected (#5526). An escaped slash is
+    a literal one, so a URL path or file path matches exactly what it did on 3.12.
     """
-    return "".join(" " if ch in _BM25_UNSAFE_CHARS else ch for ch in query)
+    return "".join(" " if ch in _BM25_UNSAFE_CHARS else ch for ch in query).replace("/", r"\/")
 
 
 def _fuse_bm25_results(

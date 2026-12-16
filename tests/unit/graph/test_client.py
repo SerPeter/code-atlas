@@ -138,6 +138,12 @@ class TestSanitizeBm25Query:
         assert _sanitize_bm25_query("multi-word") == "multi-word"
         assert _sanitize_bm25_query("embed*") == "embed*"
 
+    def test_escapes_slashes_so_a_path_is_not_a_regex(self):
+        # Memgraph 3.15 reads `/users/` as a regex and rejects it. An escaped slash is a
+        # literal one, which returns what the raw query returned on 3.12.
+        assert _sanitize_bm25_query("GET /users/") == r"GET \/users\/"
+        assert _sanitize_bm25_query("path/to/file.py") == r"path\/to\/file.py"
+
 
 class TestFuseBm25Results:
     """_fuse_bm25_results replaces cross-index raw-score comparison with
