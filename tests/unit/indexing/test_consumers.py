@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import redis.exceptions
+from loguru import logger
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
 
 from code_atlas.events import EmbedDirty, EntityRef, FileChanged, Significance, Topic, encode_event
 from code_atlas.graph.client import UpsertResult
+from code_atlas.indexing import consumers as consumers_mod
 from code_atlas.indexing.consumers import (
     _MAX_BATCH_FAILURES,
     _RESOLVE_DUTY_RATIO,
     _RESOLVE_MAX_GAP_S,
     ASTConsumer,
     BatchPolicy,
+    EmbedConsumer,
     TierConsumer,
     _compute_file_hash,
     _next_resolve_gap,
@@ -199,6 +205,9 @@ class FakeStreamBus:
     async def publish_many(self, topic: Topic, events: list[Event]) -> list[bytes]:
         return []
 
+    async def ping(self) -> bool:
+        return True
+
 
 def _make_consumer(tmp_path: Path, *, cooldown_s: float = 0.0) -> ASTConsumer:
     return ASTConsumer(RecordingBus(), StubGraph(), AtlasSettings(project_root=tmp_path), cooldown_s=cooldown_s)  # ty: ignore[invalid-argument-type]
@@ -298,7 +307,7 @@ async def test_dedup_supersession_prunes_fail_count(tmp_path: Path) -> None:
     pending: dict[str, tuple[bytes, Event]] = {}
     ev1 = _event("src/main.py", "p")
     ev2 = _event("src/main.py", "p")
-    consumer._note_batch_failure([b"1-0"])
+    consumer._note_batch_failure([b"1-0"], "b1", RuntimeError("poison"))
     assert consumer._fail_counts == {b"1-0": 1}
 
     await consumer._dedup_put(pending, consumer.dedup_key(ev1), b"1-0", ev1)
@@ -455,6 +464,218 @@ async def test_pel_reclaimed_messages_survive_failed_first_flush() -> None:
         await asyncio.wait_for(task, timeout=5.0)
 
     assert {e.path for e in consumer.processed} == {"a.py", "b.py"}  # ty: ignore[unresolved-attribute]
+    assert bus.pel == {}
+
+
+# ---------------------------------------------------------------------------
+# A backend outage is not poison (2026-12-15: ~10k messages parked per 10 minutes)
+# ---------------------------------------------------------------------------
+
+# The message the driver gave on 2026-12-15, raised by the same exception type.
+_HANDSHAKE_LOST = "Connection to 127.0.0.1:7687 closed with incomplete handshake response"
+
+
+@pytest.fixture
+def _fast_outage_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(consumers_mod, "_OUTAGE_BACKOFF_INITIAL_S", 0.01)
+    monkeypatch.setattr(consumers_mod, "_OUTAGE_BACKOFF_MAX_S", 0.05)
+
+
+class _Outage:
+    """process_batch stand-in for a backend that is down for its first *down_for* contacts.
+
+    A contact is a batch attempt or a reachability probe, so the outage ends while the
+    consumer is probing -- exactly as a real one does.
+    """
+
+    def __init__(self, down_for: int, error: Exception) -> None:
+        self.down_for = down_for
+        self.error = error
+        self.calls = 0
+        self.probes = 0
+        self.processed: list[Event] = []
+
+    def _down(self) -> bool:
+        self.down_for -= 1
+        return self.down_for >= 0
+
+    async def __call__(self, events: list[Event], batch_id: str) -> set[str] | None:
+        self.calls += 1
+        if self._down():
+            raise self.error
+        self.processed.extend(events)
+        return None
+
+    async def ping(self) -> bool:
+        self.probes += 1
+        if self._down():
+            raise self.error
+        return True
+
+
+class _OutageBus(FakeStreamBus):
+    def __init__(self, outage: _Outage) -> None:
+        super().__init__()
+        self.outage = outage
+
+    async def ping(self) -> bool:
+        return await self.outage.ping()
+
+
+class OutageConsumer(TierConsumer):
+    def __init__(self, bus: FakeStreamBus, outage: _Outage) -> None:
+        super().__init__(
+            bus=bus,  # ty: ignore[invalid-argument-type]
+            input_topic=Topic.FILE_CHANGED,
+            group="ast",
+            consumer_name="ast-0",
+            policy=BatchPolicy(time_window_s=0, max_batch_size=10, block_ms=10),
+        )
+        self.outage = outage
+
+    async def process_batch(self, events: list[Event], batch_id: str) -> set[str] | None:
+        return await self.outage(events, batch_id)
+
+
+async def _run_until(consumer: TierConsumer, done, timeout_s: float = 5.0) -> None:
+    task = asyncio.create_task(consumer.run())
+    try:
+        async with asyncio.timeout(timeout_s):
+            while not done():
+                await asyncio.sleep(0.02)
+    finally:
+        consumer.stop()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+@pytest.mark.parametrize(
+    "error",
+    [
+        ServiceUnavailable(_HANDSHAKE_LOST),
+        SessionExpired("Failed to read from defunct connection"),
+        redis.exceptions.ConnectionError("Error 10061 connecting to localhost:6379"),
+        ConnectionRefusedError(10061, "refused"),
+        ExceptionGroup("fan-out", [ServiceUnavailable(_HANDSHAKE_LOST)]),
+    ],
+    ids=["service-unavailable", "session-expired", "valkey", "socket-refused", "exception-group"],
+)
+async def test_an_outage_longer_than_the_poison_cap_parks_nothing(error: Exception) -> None:
+    """The batch is held through the outage, probed rather than re-run, then delivered exactly once."""
+    outage = _Outage(down_for=_MAX_BATCH_FAILURES * 2, error=error)
+    bus = _OutageBus(outage)
+    bus.add(_event("a.py", "p"))
+    consumer = OutageConsumer(bus, outage)
+
+    await _run_until(consumer, lambda: outage.processed)
+
+    assert [e.path for e in outage.processed] == ["a.py"]  # ty: ignore[unresolved-attribute]
+    assert outage.calls == 2  # once into the outage, once after a probe got through
+    assert outage.probes == _MAX_BATCH_FAILURES * 2
+    assert bus.pel == {}
+    assert bus.acked == [b"1-0"]  # ACKed once, by the successful batch -- not parked
+    assert consumer._fail_counts == {}
+    assert consumer._outage_since is None
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+async def test_an_outage_is_logged_once_and_so_is_the_recovery() -> None:
+    outage = _Outage(down_for=8, error=ServiceUnavailable(_HANDSHAKE_LOST))
+    bus = _OutageBus(outage)
+    bus.add(_event("a.py", "p"))
+    consumer = OutageConsumer(bus, outage)
+    records: list[str] = []
+    sink = logger.add(lambda m: records.append(m.record["message"]), level="INFO")
+    try:
+        await _run_until(consumer, lambda: outage.processed)
+    finally:
+        logger.remove(sink)
+
+    assert sum("backend unreachable" in r for r in records) == 1
+    assert sum("backend reachable again" in r for r in records) == 1
+    assert not any("failed, will retry" in r for r in records)
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+async def test_stopping_during_an_outage_leaves_the_batch_pending_and_uncounted() -> None:
+    outage = _Outage(down_for=10**9, error=ServiceUnavailable(_HANDSHAKE_LOST))
+    bus = _OutageBus(outage)
+    bus.add(_event("a.py", "p"))
+    consumer = OutageConsumer(bus, outage)
+
+    await _run_until(consumer, lambda: outage.probes >= _MAX_BATCH_FAILURES * 2)
+
+    assert b"1-0" in bus.pel
+    assert bus.acked == []
+    assert consumer._fail_counts == {}
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+async def test_the_embed_workers_ride_out_an_outage_too() -> None:
+    """EmbedConsumer dispatches through its own _worker, a separate failure path."""
+    outage = _Outage(down_for=_MAX_BATCH_FAILURES * 2, error=ServiceUnavailable(_HANDSHAKE_LOST))
+    bus = _OutageBus(outage)
+    ref = EntityRef(qualified_name="p:mod.f", node_type="Callable", file_path="mod.py")
+    bus.stream.append((b"1-0", encode_event(EmbedDirty(entity=ref, significance=Significance.HIGH))))
+
+    class _OutageEmbedConsumer(EmbedConsumer):
+        async def process_batch(self, events: list[Event], batch_id: str) -> set[str] | None:
+            return await outage(events, batch_id)
+
+    consumer = _OutageEmbedConsumer(
+        bus,  # ty: ignore[invalid-argument-type]
+        None,  # ty: ignore[invalid-argument-type]
+        SimpleNamespace(configured_model="unused"),  # ty: ignore[invalid-argument-type]
+        policy=BatchPolicy(time_window_s=0, max_batch_size=10, block_ms=10),
+        max_concurrency=1,
+    )
+
+    await _run_until(consumer, lambda: bus.acked)
+
+    assert len(outage.processed) == 1
+    assert bus.acked == [b"1-0"]
+    assert consumer._fail_counts == {}
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+async def test_a_failure_the_message_causes_still_parks_at_the_cap() -> None:
+    """The control: an error that is not an outage keeps today's poison behaviour."""
+    bus = FakeStreamBus()
+    bus.add(_event("poison.py", "p"))
+    outage = _Outage(down_for=10**9, error=RuntimeError("poison"))
+    consumer = OutageConsumer(bus, outage)
+
+    await _run_until(consumer, lambda: bus.acked)
+
+    assert outage.processed == []
+    assert outage.calls == _MAX_BATCH_FAILURES
+    assert bus.pel == {}
+
+
+@pytest.mark.usefixtures("_fast_outage_backoff")
+@pytest.mark.parametrize("error", [ServiceUnavailable(_HANDSHAKE_LOST), SessionExpired("defunct connection")])
+async def test_a_batch_that_keeps_taking_the_server_down_still_parks(error: Exception) -> None:
+    """Review finding: the hold had no ceiling. A batch that crashes the server every time it
+    runs (OOM kill, 2026-12-15) was retried forever, crash-looping the stack. Losing the
+    backend right after a probe reached it counts toward the poison cap; at the cap it parks.
+    """
+    outage = _Outage(down_for=0, error=error)
+    bus = FakeStreamBus()  # probes always succeed: the server is back between crashes
+
+    class _CrashingConsumer(OutageConsumer):
+        async def process_batch(self, events: list[Event], batch_id: str) -> set[str] | None:
+            outage.calls += 1
+            raise error
+
+    bus.add(_event("oom.py", "p"))
+    consumer = _CrashingConsumer(bus, outage)
+
+    await _run_until(consumer, lambda: bus.acked)
+
+    # The first loss proves nothing (the server may already have been down); each loss
+    # after a successful probe counts once.
+    assert outage.calls == 1 + _MAX_BATCH_FAILURES
+    assert bus.acked == [b"1-0"]  # parked by the reclaim path
     assert bus.pel == {}
 
 

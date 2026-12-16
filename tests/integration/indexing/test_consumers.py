@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from neo4j.exceptions import ServiceUnavailable
 
 from code_atlas.chunking import SplitResult
 from code_atlas.events import (
@@ -658,6 +659,124 @@ async def test_poison_batch_parked_after_retry_cap(
     # Poison message was parked (ACKed) — nothing left pending
     assert await _pel_count(event_bus, Topic.FILE_CHANGED, "ast") == 0
     assert _MAX_BATCH_FAILURES == 5  # parking threshold pinned by the durability contract
+
+
+class _BoltProxy:
+    """A TCP hop in front of the test Memgraph that can be taken down and brought back.
+
+    Down, it accepts and closes at once, which the real driver reports exactly as it did
+    during the 2026-12-15 crash loop: ServiceUnavailable, "closed with incomplete
+    handshake response". Up, it forwards bytes both ways.
+    """
+
+    def __init__(self, host: str, port: int) -> None:
+        self._target = (host, port)
+        self.down = True
+        self.port = 0
+        self._server: asyncio.Server | None = None
+
+    async def __aenter__(self) -> _BoltProxy:
+        self._server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+        self.port = self._server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        assert self._server is not None
+        self._server.close()
+        self._server.close_clients()
+        await self._server.wait_closed()
+
+    async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.down:
+            writer.close()
+            return
+        up_reader, up_writer = await asyncio.open_connection(*self._target)
+
+        async def pipe(src: asyncio.StreamReader, dst: asyncio.StreamWriter) -> None:
+            try:
+                while data := await src.read(65536):
+                    dst.write(data)
+                    await dst.drain()
+            except ConnectionError:
+                pass
+            finally:
+                dst.close()
+
+        await asyncio.gather(pipe(reader, up_writer), pipe(up_reader, writer))
+
+
+class _OutageCountingASTConsumer(ASTConsumer):
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.unreachable = 0
+        self.failed_probes = 0
+
+    async def process_batch(self, events: list[Event], batch_id: str) -> set[str]:
+        try:
+            return await super().process_batch(events, batch_id)
+        except ServiceUnavailable:
+            self.unreachable += 1
+            raise
+
+    async def _backends_reachable(self) -> bool:
+        reachable = await super()._backends_reachable()
+        self.failed_probes += not reachable
+        return reachable
+
+
+@pytest.mark.usefixtures("_clean_streams")
+async def test_a_memgraph_outage_holds_the_batch_instead_of_parking_it(
+    event_bus: EventBus,
+    graph_client: GraphClient,
+    settings: AtlasSettings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-15: every failed connection counted toward the poison cap, and an outage
+    parked ~10,000 messages per 10 minutes. Through a real driver against a real Memgraph
+    that goes away and comes back, the change must survive the outage and land once.
+    """
+    from neo4j import AsyncGraphDatabase
+
+    from code_atlas.graph.client import GraphClient as _GraphClient
+    from code_atlas.indexing import consumers as consumers_mod
+
+    monkeypatch.setattr(consumers_mod, "_OUTAGE_BACKOFF_INITIAL_S", 0.05)
+    monkeypatch.setattr(consumers_mod, "_OUTAGE_BACKOFF_MAX_S", 0.1)
+    await graph_client.ensure_schema()
+    _write_python_file(settings.project_root, "outage.py", "def survives():\n    return 1\n")
+
+    async with _BoltProxy(settings.memgraph.host, settings.memgraph.port) as proxy:
+        # The driver's own managed-transaction retry would otherwise sit on each failure
+        # for 30s before the consumer ever sees it.
+        driver = AsyncGraphDatabase.driver(f"bolt://127.0.0.1:{proxy.port}", max_transaction_retry_time=0.2)
+        async with _GraphClient(settings, driver=driver) as proxied:
+            consumer = _OutageCountingASTConsumer(
+                event_bus,
+                proxied,
+                settings,
+                policy=BatchPolicy(time_window_s=0, max_batch_size=10, block_ms=50),
+            )
+            await event_bus.publish(Topic.FILE_CHANGED, _file_changed(settings, "outage.py"))
+            task = asyncio.create_task(consumer.run())
+            try:
+                # Held through more probes than the poison cap, without re-running the batch.
+                await _wait_until(lambda: consumer.failed_probes > _MAX_BATCH_FAILURES + 1, timeout_s=30.0)
+                assert consumer.unreachable == 1
+                assert await _pel_count(event_bus, Topic.FILE_CHANGED, "ast") == 1, "parked during the outage"
+                assert consumer.stats.files_processed == 0
+
+                proxy.down = False
+                await _wait_until(lambda: consumer.stats.files_processed >= 1, timeout_s=30.0)
+            finally:
+                consumer.stop()
+                await asyncio.wait_for(task, timeout=30.0)
+
+    assert await _pel_count(event_bus, Topic.FILE_CHANGED, "ast") == 0
+    assert consumer._fail_counts == {}
+    rows = await graph_client.execute(
+        "MATCH (n:Callable {name: 'survives'}) WHERE n.file_path ENDS WITH 'outage.py' RETURN count(n) AS c"
+    )
+    assert rows[0]["c"] == 1
 
 
 # ---------------------------------------------------------------------------

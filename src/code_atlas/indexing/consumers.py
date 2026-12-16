@@ -22,7 +22,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
+import redis.exceptions
 from loguru import logger
+from neo4j.exceptions import ServiceUnavailable, SessionExpired
 
 from code_atlas.events import (
     EmbedDirty,
@@ -165,7 +167,68 @@ class BatchPolicy:
 # ---------------------------------------------------------------------------
 
 # Batches a message may fail before it is parked (ACKed + dropped) on the next PEL reclaim.
+# Only failures the message could have caused count -- see _backend_unavailable.
 _MAX_BATCH_FAILURES = 5
+
+# Errors that mean "the backend cannot be reached", not "this message is bad". Counting
+# them toward the poison cap turned every outage into lost index work: on 2026-12-15 a
+# Memgraph crash loop parked ~10,000 messages per 10 minutes. A batch that fails with one
+# of these is held and retried instead, and parks nothing.
+#
+# neo4j raises ServiceUnavailable for a refused connect ("Couldn't connect"), every failed
+# handshake read or write ("Failed to read four byte Bolt handshake response", "closed
+# with incomplete handshake response") and a connection found defunct before use;
+# SessionExpired when a connection dies mid-transaction. IncompleteCommit is a
+# ServiceUnavailable too, and retrying it is what a PEL redelivery would do anyway.
+# redis ConnectionError covers the queue publishes a batch makes (and BusyLoadingError, a
+# Valkey still loading its dataset). The builtin ConnectionError is a socket that was
+# refused, reset or aborted. OSError as a whole is NOT here: the AST stage reads files,
+# and a missing or unreadable file is a property of the message.
+#
+# Deliberately absent: QueryTimeoutError and TransientError, which a pathological batch
+# or an MVCC conflict can produce while the server is perfectly reachable.
+_UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
+    ServiceUnavailable,
+    SessionExpired,
+    redis.exceptions.ConnectionError,
+    ConnectionError,
+)
+
+# Backoff while a backend is unreachable: doubles from the first value up to the cap between
+# reachability probes. A held batch is re-run only after a probe succeeds.
+_OUTAGE_BACKOFF_INITIAL_S = 1.0
+_OUTAGE_BACKOFF_MAX_S = 30.0
+
+
+class _BackendLostDuringBatchError(Exception):
+    """A held batch kept losing a backend it had just been shown to reach.
+
+    An outage cannot be the batch's fault while the server is down -- but a batch that
+    runs right after a successful probe and loses the connection mid-way may be what
+    took the server down (OOM kill, Storage GC segfault). Each such loss counts toward
+    the poison cap; this is raised when the cap is reached, so the batch leaves the hold
+    and parks instead of crash-looping the server forever. Not itself an "unavailable"
+    error: ``_backend_unavailable`` does not follow ``__cause__``.
+    """
+
+
+def _backend_unavailable(exc: BaseException) -> bool:
+    """Whether *exc* says a backend could not be reached, rather than that the batch is bad.
+
+    Looks inside exception groups, because a batch that fans out under a TaskGroup raises
+    one. Does not follow ``__cause__``: nothing between the driver and here re-wraps these,
+    and following it would also reach the embedding provider's connection errors, which are
+    a different outage with their own retry in EmbedClient.
+    """
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        elif isinstance(current, _UNAVAILABLE_ERRORS):
+            return True
+    return False
+
 
 # Concurrent embedding-write transactions per embed consumer. See EmbedConsumer
 # __init__ for the measurements and for why this is bounded rather than unbounded.
@@ -285,6 +348,9 @@ class TierConsumer(ABC):
         self._progress_at: float = 0.0
         self._pel_dirty = False
         self._fail_counts: dict[bytes, int] = {}  # msg_id → failed-batch count (poison cap)
+        # Loop-clock time the current backend outage was first seen; None while reachable.
+        # Shared by concurrent embed workers so an outage is logged once, not once per batch.
+        self._outage_since: float | None = None
         # Long-lived consumers (daemon, MCP server) stand down while a CLI index holds the
         # lease; a CLI index's own inline consumers hold it and must not wait on it.
         self.defer_to_lease = defer_to_lease
@@ -503,10 +569,106 @@ class TierConsumer(ABC):
         if deferred:
             self._pel_dirty = True  # deferred messages stay in PEL; reclaim re-delivers them
 
-    def _note_batch_failure(self, msg_ids: list[bytes]) -> None:
+    def _note_batch_failure(self, msg_ids: list[bytes], batch_id: str, exc: BaseException) -> None:
+        """Count a failed batch toward its messages' poison cap -- unless a backend was down.
+
+        An unavailable backend reaches here only when the consumer stopped mid-outage or
+        the ACK itself could not be sent; either way the messages stay in the PEL, uncounted.
+        """
+        self._pel_dirty = True
+        if isinstance(exc, _BackendLostDuringBatchError):
+            # Already counted, once per loss, by _process_through_outage.
+            logger.opt(exception=exc).error("{} batch {} released from the outage hold", self.consumer_name, batch_id)
+            return
+        if _backend_unavailable(exc):
+            logger.info("{} leaving batch {} in the PEL, backend unreachable", self.consumer_name, batch_id)
+            return
+        logger.opt(exception=exc).error("{} batch {} failed, will retry", self.consumer_name, batch_id)
+        self._count_failure(msg_ids)
+
+    def _count_failure(self, msg_ids: list[bytes]) -> int:
+        """Add one failed batch to each message's poison count; returns the highest count."""
         for mid in msg_ids:
             self._fail_counts[mid] = self._fail_counts.get(mid, 0) + 1
-        self._pel_dirty = True
+        return max((self._fail_counts[mid] for mid in msg_ids), default=0)
+
+    async def _backends_reachable(self) -> bool:
+        """Probe the queue and, for consumers that write one, the graph. Any error means no."""
+        graph = getattr(self, "graph", None)
+        try:
+            return bool(await self.bus.ping()) and (graph is None or bool(await graph.ping()))
+        except Exception:
+            return False
+
+    async def _process_through_outage(self, events: list[Event], msg_ids: list[bytes], batch_id: str) -> set[str]:
+        """Run ``process_batch``, holding and retrying the batch while a backend is unreachable.
+
+        Retrying in place rather than through the PEL is also the backpressure: the AST
+        loop stops reading while its batch waits, and embed workers hold their semaphore
+        slots, so nothing piles up behind an outage. ``process_batch`` already has to be
+        safe to re-run on the same events, since a PEL redelivery does exactly that.
+
+        While held, the batch is re-run only after ``_backends_reachable`` says yes, so a
+        server that is down costs probes, never attempts, and never counts. An attempt
+        that loses the backend right after a successful probe is different: the batch may
+        be what killed it (2026-12-15's OOM crash loop). Each of those counts toward the
+        poison cap, and at the cap the hold gives up with ``_BackendLostDuringBatchError``, so
+        such a batch parks after at most ``_MAX_BATCH_FAILURES`` server crashes rather
+        than crash-looping the server until someone stops the daemon.
+
+        Re-raises the outage error if the consumer is stopped while waiting.
+        """
+        loop = asyncio.get_event_loop()
+        delay = _OUTAGE_BACKOFF_INITIAL_S
+        probed = False  # this attempt follows a probe that reached every backend
+        while True:
+            try:
+                with logger.contextualize(consumer=self.consumer_name):
+                    deferred = await self.process_batch(events, batch_id) or set()
+            except Exception as exc:
+                if not _backend_unavailable(exc) or self._stop:
+                    raise
+                if probed:
+                    count = self._count_failure(msg_ids)
+                    logger.error(
+                        "{} lost the backend during batch {} right after it was reachable ({}: {}) -- "
+                        "the batch may be what brought it down ({}/{})",
+                        self.consumer_name,
+                        batch_id,
+                        type(exc).__name__,
+                        exc,
+                        count,
+                        _MAX_BATCH_FAILURES,
+                    )
+                    if count >= _MAX_BATCH_FAILURES:
+                        raise _BackendLostDuringBatchError(
+                            f"backend lost {count} times during batch {batch_id}, each right after a successful probe"
+                        ) from exc
+                if self._outage_since is None:
+                    self._outage_since = loop.time()
+                    logger.warning(
+                        "{} backend unreachable ({}: {}) -- holding batches and retrying, nothing is parked "
+                        "until it is back",
+                        self.consumer_name,
+                        type(exc).__name__,
+                        exc,
+                    )
+                probed = False
+                while not probed:
+                    deadline = loop.time() + delay
+                    while not self._stop and (left := deadline - loop.time()) > 0:
+                        await asyncio.sleep(min(left, _LEASE_POLL_S))
+                    if self._stop:
+                        raise
+                    delay = min(delay * 2, _OUTAGE_BACKOFF_MAX_S)
+                    probed = await self._backends_reachable()
+                continue
+            if self._outage_since is not None:
+                logger.info(
+                    "{} backend reachable again after {:.0f}s", self.consumer_name, loop.time() - self._outage_since
+                )
+                self._outage_since = None
+            return deferred
 
     def _record_batch(self, *, events: int, outcome: str, started: float) -> None:
         """Stage total plus batch/event counters, for one finished batch.
@@ -542,14 +704,12 @@ class TierConsumer(ABC):
         outcome = "ok"
         started = time.perf_counter()
         try:
-            with logger.contextualize(consumer=self.consumer_name):
-                deferred = await self.process_batch(events, batch_id) or set()
+            deferred = await self._process_through_outage(events, msg_ids, batch_id)
             await self._ack_processed(events, msg_ids, deferred)
             self.note_progress()
-        except Exception:
+        except Exception as exc:
             outcome = "failed"
-            logger.exception("{} batch {} failed, will retry", self.consumer_name, batch_id)
-            self._note_batch_failure(msg_ids)
+            self._note_batch_failure(msg_ids, batch_id, exc)
         finally:
             self._record_batch(events=len(events), outcome=outcome, started=started)
 
@@ -2150,8 +2310,7 @@ class EmbedConsumer(TierConsumer):
         started = time.perf_counter()
         try:
             logger.debug("{} dispatching batch {} ({} events)", self.consumer_name, batch_id, len(events))
-            with logger.contextualize(consumer=self.consumer_name):
-                deferred = await self.process_batch(events, batch_id) or set()
+            deferred = await self._process_through_outage(events, msg_ids, batch_id)
             await self._ack_processed(events, msg_ids, deferred)
             # The base class does this and the override dropped it, so `progress_at`
             # stayed 0.0 for the life of the process -- measured. Teardown reads
@@ -2159,10 +2318,9 @@ class EmbedConsumer(TierConsumer):
             # still writing contributed nothing to the "is anyone making progress"
             # decision and was indistinguishable from a wedged one.
             self.note_progress()
-        except Exception:
+        except Exception as exc:
             outcome = "failed"
-            logger.exception("{} batch {} failed, will retry via PEL", self.consumer_name, batch_id)
-            self._note_batch_failure(msg_ids)
+            self._note_batch_failure(msg_ids, batch_id, exc)
         finally:
             self._record_batch(events=len(events), outcome=outcome, started=started)
             self._sem.release()
