@@ -937,6 +937,36 @@ class TestReadGitHead:
 
         assert _read_git_head(worktree) == fake_hash
 
+    @staticmethod
+    def _linked_worktree(tmp_path):
+        """A real repo with a linked worktree on branch ``feature`` (refs live in the common dir)."""
+        main = tmp_path / "main"
+        main.mkdir()
+        _init_git_repo(main)
+        _write(main, "app.py", "x = 1")
+        _git(main, "add", ".")
+        _git(main, "commit", "-m", "initial")
+        worktree = tmp_path / "wt"
+        _git(main, "worktree", "add", "-b", "feature", str(worktree))
+        _write(worktree, "app.py", "x = 2")
+        _git(worktree, "commit", "-am", "on feature")
+        return main, worktree
+
+    def test_reads_branch_head_in_worktree(self, tmp_path):
+        """A worktree on a branch resolves its ref from the common dir, not its private git dir."""
+        main, worktree = self._linked_worktree(tmp_path)
+
+        assert _read_git_head(worktree) == _get_head(worktree)
+        assert _get_head(worktree) != _get_head(main)
+
+    def test_reads_packed_branch_head_in_worktree(self, tmp_path):
+        """After ``git pack-refs`` the worktree's branch is found in the common dir's packed-refs."""
+        main, worktree = self._linked_worktree(tmp_path)
+        _git(main, "pack-refs", "--all")
+        assert not (main / ".git" / "refs" / "heads" / "feature").exists()
+
+        assert _read_git_head(worktree) == _get_head(worktree)
+
 
 # ---------------------------------------------------------------------------
 # StalenessChecker — unit tests (no infrastructure)
@@ -983,6 +1013,18 @@ class TestStalenessChecker:
         ref_file.write_text(hash2 + "\n", encoding="utf-8")
 
         assert checker.current_head() == hash2
+
+    def test_current_head_follows_commits_in_worktree(self, tmp_path):
+        """A commit in a linked worktree moves the common-dir ref, and the cache must notice it."""
+        _main, worktree = TestReadGitHead._linked_worktree(tmp_path)
+        checker = StalenessChecker(worktree)
+        assert checker.current_head() == _get_head(worktree)
+
+        time.sleep(0.05)
+        _write(worktree, "app.py", "x = 3")
+        _git(worktree, "commit", "-am", "again")
+
+        assert checker.current_head() == _get_head(worktree)
 
     def test_current_head_non_git_dir(self, tmp_path):
         """Non-git directory returns None."""
