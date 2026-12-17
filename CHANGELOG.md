@@ -2,6 +2,70 @@
 
 <!-- version list -->
 
+## v0.16.1 (2026-12-17)
+
+### Bug Fixes
+
+- **events**: Delete stream entries when they are acked
+  ([`defd0ea`](https://github.com/SerPeter/code-atlas/commit/defd0eadef6758ad2f7876588ed099d62052150a))
+
+- **graph**: Escape slashes in BM25 queries
+  ([`863084e`](https://github.com/SerPeter/code-atlas/commit/863084ea49a1bb7cd7b6e1c5d2261d192230fa03))
+
+- **indexing**: Hold a batch through a backend outage instead of parking it
+  ([`4229019`](https://github.com/SerPeter/code-atlas/commit/42290199bd76cd2bbc1e5a49859aeb05a2b95f1f))
+
+- **indexing**: Let worktree GC remove orphaned monorepo sub-projects
+  ([`fccedb3`](https://github.com/SerPeter/code-atlas/commit/fccedb360a15c08db3d59cc2aeaa5ecbf3a41776))
+
+- **indexing**: Sweep Valkey queues of projects gone from the graph
+  ([`6fca269`](https://github.com/SerPeter/code-atlas/commit/6fca269b015068602ea63ab69174ef5e1ebcc90c))
+
+- **mcp**: Log the real cause when the indexing daemon fails to start
+  ([`9ba4f43`](https://github.com/SerPeter/code-atlas/commit/9ba4f432b169910e97546bd8acf2d340592cc352))
+
+- **watcher**: Route a tree watch around an unwatchable path
+  ([`e5f7ec5`](https://github.com/SerPeter/code-atlas/commit/e5f7ec5664e4b1b1804d834666ee8687e1dadac3))
+
+### Build System
+
+- **deps**: Upgrade Memgraph to 3.15.0 and harden its service
+  ([`4e5c5dd`](https://github.com/SerPeter/code-atlas/commit/4e5c5dd8b82c23c333ac1e30757ca9e19215f423))
+
+### Features
+
+- **cli**: Add 'atlas project prune', with one lease-guarded removal path
+  ([`4db013c`](https://github.com/SerPeter/code-atlas/commit/4db013c8282f010baa329b973b6f53f2822d71ef))
+
+- **health**: Report Memgraph memory pressure
+  ([`4f2df5d`](https://github.com/SerPeter/code-atlas/commit/4f2df5d3ed40716403d2e9842be936a87a2be7c5))
+
+- **health**: Report Valkey memory pressure
+  ([`b9f8c47`](https://github.com/SerPeter/code-atlas/commit/b9f8c470038d0e90649ae7389bd0bb680d0f7b31))
+
+- **indexing**: Collect worktree garbage hourly and after a week idle
+  ([`54fb4f5`](https://github.com/SerPeter/code-atlas/commit/54fb4f548acee4738cb49a1778b7106994ba1af9))
+
+### Performance Improvements
+
+- **graph**: Delete a project in batches, its Project node last
+  ([`961fb4e`](https://github.com/SerPeter/code-atlas/commit/961fb4eb75f247b1fff745914c3f486f0b0ffa30))
+
+- **mcp**: Answer the handshake before the slow startup work
+  ([`c980586`](https://github.com/SerPeter/code-atlas/commit/c980586dba5244d74e90613359b342b101ebe01d))
+
+- **search**: Import litellm lazily, off the event loop
+  ([`aa767b9`](https://github.com/SerPeter/code-atlas/commit/aa767b9641187a0bf3e555f31538500b3fd19227))
+
+### Refactoring
+
+- **graph**: Expose the current-version schema reconcile
+  ([`a27342d`](https://github.com/SerPeter/code-atlas/commit/a27342d36cf4df8b9ac4ab5b03e611c11b694321))
+
+- **hooks**: Share the embeddings success cache
+  ([`b35fa9f`](https://github.com/SerPeter/code-atlas/commit/b35fa9fa30f2045fa3fb0d1f68e2af71d5b7bdf3))
+
+
 ## v0.16.0 (2026-12-05)
 
 ### Bug Fixes
