@@ -2084,3 +2084,56 @@ class TestTheEmbeddingPolicy:
         assert after.get("config_setting", 0) == 0
         assert after.get("function", 0) == before.get("function", 0), "code must keep its vectors"
         assert provider.calls == 0, "reclaiming is pure graph work and must never reach the provider"
+
+
+class TestTheFirstIndexRecordsItsModel:
+    """The model lock runs before the Project node exists, and Memgraph's write is
+    ``MATCH ... SET`` -- so a first index recorded nothing, and a model changed before the
+    second run was adopted with a warning, mixing two vector spaces in one project."""
+
+    async def test_a_model_change_after_the_first_index_is_refused(self, tmp_path, graph_client, event_bus, provider):
+        _write(tmp_path, "src/app.py", 'def hello():\n    """Say hello."""\n    return "hello"\n')
+        dim = graph_client._dimension
+        await graph_client.ensure_schema()
+        project = derive_project_name(tmp_path)
+
+        settings = AtlasSettings(project_root=tmp_path, embeddings=_embedding_settings(dim))
+        await index_project(settings, graph_client, event_bus, drain_timeout_s=TEST_DRAIN_TIMEOUT_S, limiter=unpaced())
+        assert await graph_client.get_project_embedding_model(project) == _FAKE_MODEL
+
+        changed = AtlasSettings(
+            project_root=tmp_path, embeddings=EmbeddingSettings(model="atlas-test/other-embed", dimension=dim)
+        )
+        with pytest.raises(RuntimeError, match=f"model for project '{project}' changed"):
+            await index_project(
+                changed, graph_client, event_bus, drain_timeout_s=TEST_DRAIN_TIMEOUT_S, limiter=unpaced()
+            )
+
+    async def test_a_monorepo_without_root_files_is_locked_by_its_sub_projects(
+        self, tmp_path, graph_client, event_bus, provider
+    ):
+        """No root files means no root Project node: the sub-projects carry the record."""
+        _write(tmp_path, "services/auth/pyproject.toml", '[project]\nname = "auth"\n')
+        _write(tmp_path, "services/auth/auth/__init__.py", "")
+        _write(tmp_path, "services/auth/auth/service.py", "def authenticate():\n    return True\n")
+        _write(tmp_path, "libs/shared/pyproject.toml", '[project]\nname = "shared"\n')
+        _write(tmp_path, "libs/shared/shared/__init__.py", "")
+        _write(tmp_path, "libs/shared/shared/utils.py", "def validate():\n    return True\n")
+        dim = graph_client._dimension
+        await graph_client.ensure_schema()
+        root = derive_project_name(tmp_path)
+
+        settings = AtlasSettings(project_root=tmp_path, embeddings=_embedding_settings(dim))
+        await index_monorepo(settings, graph_client, event_bus, drain_timeout_s=TEST_DRAIN_TIMEOUT_S, limiter=unpaced())
+        assert await graph_client.get_embedding_models_by_project() == {
+            f"{root}/auth": _FAKE_MODEL,
+            f"{root}/shared": _FAKE_MODEL,
+        }
+
+        changed = AtlasSettings(
+            project_root=tmp_path, embeddings=EmbeddingSettings(model="atlas-test/other-embed", dimension=dim)
+        )
+        with pytest.raises(RuntimeError, match=f"model for project '{root}' changed"):
+            await index_monorepo(
+                changed, graph_client, event_bus, drain_timeout_s=TEST_DRAIN_TIMEOUT_S, limiter=unpaced()
+            )
