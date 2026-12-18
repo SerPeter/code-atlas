@@ -217,8 +217,10 @@ class TestRecordedMode:
         assert (await _project(graph_client, name))["overlay_generation"] == 1
         await graph_client.set_overlay_state(name, **state, shadow_paths=["a.py", "b.py"])
         await graph_client.set_overlay_state(name, **state)
-        node = await _project(graph_client, name)
-        assert (node["overlay_generation"], node["shadow_paths"]) == (1, ["a.py", "b.py"])
+        # The status read never carries the shadow set (plan D10); the view's inputs do.
+        inputs = await graph_client.get_view_inputs(name)
+        assert inputs is not None
+        assert (inputs["overlay_generation"], inputs["shadow_paths"]) == (1, ["a.py", "b.py"])
 
         await graph_client.set_overlay_state(name, **state, shadow_paths=["a.py"])
         await graph_client.set_overlay_state(name, mode="full", mode_reason="rebuilt", base_project=None)

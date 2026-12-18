@@ -272,6 +272,7 @@ def view_aware() -> dict[tuple[str, str], set[str]]:
 
 
 RATCHET = {(e["file"], fn) for e in ALLOWLIST["not_yet_view_aware"] for fn in e["functions"]}
+FILTERED_IN_PYTHON = {e["method"] for e in ALLOWLIST["filtered_in_python"]}
 
 
 # ---------------------------------------------------------------------------
@@ -361,7 +362,12 @@ def _query_reads_without_view() -> set[str]:
 
 class TestAllowlist:
     def test_every_entry_has_a_reason(self):
-        entries = [*ALLOWLIST["untyped"], *ALLOWLIST["physical"], *ALLOWLIST["not_yet_view_aware"]]
+        entries = [
+            *ALLOWLIST["untyped"],
+            *ALLOWLIST["physical"],
+            *ALLOWLIST["not_yet_view_aware"],
+            *ALLOWLIST["filtered_in_python"],
+        ]
         entries.append(ALLOWLIST["detach_delete"])
         assert all(str(e.get("reason", "")).strip() for e in entries)
 
@@ -573,6 +579,16 @@ async def _record(
     return recorder.queries
 
 
+class _Node(dict):
+    """A result node as the driver hands it over: properties by ``get``, plus ``labels``."""
+
+    labels = frozenset({"Callable"})
+
+
+# A row on a path _OVERLAY shadows ("p|mod.py"), shaped for both search procedures.
+_SHADOWED_ROW = {"node": _Node(uid="p:mod.fn", project_name="p", file_path="mod.py"), "score": 1.0, "similarity": 0.9}
+
+
 class TestRenderedQueries:
     """Every view-taking GraphBackend read, enumerated from the Protocol so a new read is
     covered without editing this test, called against a recording ``execute``."""
@@ -580,6 +596,24 @@ class TestRenderedQueries:
     def test_every_view_read_is_enumerated(self):
         # PR1a threaded `view` through 29 reads; fewer means the enumeration broke.
         assert len(VIEW_READS) >= 29
+
+    def test_filtered_in_python_names_converted_view_reads(self):
+        stale = [
+            m for m in FILTERED_IN_PYTHON if m not in VIEW_READS or ("graph/client.py", f"GraphClient.{m}") in RATCHET
+        ]
+        assert not stale, f"[[filtered_in_python]] entries that are not converted view reads: {stale}"
+
+    @pytest.mark.parametrize("method", sorted(FILTERED_IN_PYTHON))
+    async def test_a_python_filtered_read_drops_what_the_view_hides(self, method, tmp_path, monkeypatch):
+        """The stand-in for "the overlay view changes what is sent": the same rows, and only
+        the overlay view drops the shadowed one."""
+        answers = {}
+        for name, view in (("base", View.base(["p"])), ("overlay", _OVERLAY)):
+            client, recorder = _recording_client(tmp_path, monkeypatch, [_SHADOWED_ROW])
+            answers[name] = await getattr(client, method)(**_call_args(method), view=view)
+            assert not [p for q, _ in recorder.queries for p in overlay_form_violations(q)]
+        assert [r["node"]["uid"] for r in answers["base"]] == ["p:mod.fn"]
+        assert answers["overlay"] == []
 
     @pytest.mark.parametrize("view", [View(), View.base(["p", "p/sub"])], ids=["empty", "base"])
     @pytest.mark.parametrize("method", VIEW_READS)
@@ -593,6 +627,8 @@ class TestRenderedQueries:
     async def test_an_overlay_view_uses_the_mandatory_form(self, method, tmp_path, monkeypatch):
         if ("graph/client.py", f"GraphClient.{method}") in RATCHET:
             pytest.skip("on the [[not_yet_view_aware]] ratchet")
+        if method in FILTERED_IN_PYTHON:
+            pytest.skip("[[filtered_in_python]]: held to its result instead")
         overlay = await _record(method, _OVERLAY, tmp_path, monkeypatch)
         # Off the ratchet means converted: the overlay view must change what is sent.
         assert overlay != await _record(method, View.base(["p"]), tmp_path, monkeypatch), (

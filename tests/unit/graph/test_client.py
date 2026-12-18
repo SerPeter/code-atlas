@@ -1514,7 +1514,7 @@ class TestTheGraphSearchOrdering:
     def _q(label: str = "", project_clause: str = "", fetch_limit: int = 30) -> str:
         from code_atlas.graph.client import _build_graph_search_query
 
-        return _build_graph_search_query(label, project_clause, fetch_limit)
+        return _build_graph_search_query(label, project_clause, fetch_limit, View())
 
     def test_every_stage_is_ordered(self):
         """All three, not just the CONTAINS stage: stage 1 truncates too -- `__init__`
