@@ -24,6 +24,7 @@ import yaml
 from loguru import logger
 
 from code_atlas.backends import use_queue
+from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.backends.sqlite_queue import SqliteEventBus
 from code_atlas.events import (
     EmbedDirty,
@@ -37,7 +38,7 @@ from code_atlas.events import (
     hold_indexer_lease,
 )
 from code_atlas.hooks import main_checkout
-from code_atlas.indexing.consumers import ASTConsumer, BatchPolicy, EmbedConsumer
+from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, BatchPolicy, EmbedConsumer
 from code_atlas.indexing.stubs import read_package_stubs
 from code_atlas.parsing.ast import get_language_for_file
 from code_atlas.parsing.languages.python import module_qualified_name
@@ -49,6 +50,7 @@ from code_atlas.schema import (
 )
 from code_atlas.search.embeddings import EmbedClient, EmbeddingError, EmbedPolicy
 from code_atlas.settings import (
+    AtlasSettings,
     EmbeddingSettings,
     derive_project_name,
     extraction_key,
@@ -61,7 +63,7 @@ from code_atlas.telemetry import get_metrics, get_tracer
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
-    from typing import Protocol
+    from typing import Final, Literal, Protocol
 
     from code_atlas.graph.protocol import GraphBackend
 
@@ -78,7 +80,7 @@ if TYPE_CHECKING:
 
     from code_atlas.graph.client import GraphClient
     from code_atlas.search.ratelimit import Limiter
-    from code_atlas.settings import AtlasSettings, MonorepoSettings
+    from code_atlas.settings import MonorepoSettings
 
     type ManifestParser = Callable[[str], dict[str, str]]
     """Parses dependency-manifest text into import-space name → version constraint."""
@@ -2178,7 +2180,20 @@ async def _decide_empty_scan_deletion(graph: GraphClient, project_name: str, pro
     return _DeltaDecision("full", set(), set(), set())
 
 
-async def _decide_delta_mode(
+async def _raw_hash_recorded(graph: GraphClient, settings: AtlasSettings, project_name: str) -> bool:
+    """Whether every file of *project_name* already carries a ``raw_hash`` under the current formula.
+
+    Only a base needs one: the marker is read for a main checkout's projects and taken as
+    given for a linked worktree's (plan C19), whose files are never another project's shadow
+    key. The embedded backend never holds an overlay, so nothing there reads ``raw_hash``.
+    """
+    if isinstance(graph, SqliteGraphClient) or main_checkout(Path(settings.project_root).resolve()) is not None:
+        return True
+    records = await graph.get_project_status(project_name)
+    return bool(records) and records[0]["n"].get("raw_hash_epoch") == RAW_HASH_EPOCH
+
+
+async def _decide_delta_mode(  # noqa: PLR0911
     settings: AtlasSettings,
     graph: GraphClient,
     project_name: str,
@@ -2207,6 +2222,14 @@ async def _decide_delta_mode(
             stored_key or "none",
             current_key,
         )
+        return _DeltaDecision("full", set(), set(), set())
+
+    # The same hole for raw_hash (ADR-0057): the hash pass stamps it on every file it is
+    # handed, but a delta run hands it only what git changed, so most of a base project would
+    # never get one and its first worktree would shadow -- copy -- every file. One enumeration
+    # closes that; the hash gate still skips every unchanged file, so nothing is re-parsed.
+    if not await _raw_hash_recorded(graph, settings, project_name):
+        logger.info("Recording raw_hash for every file of '{}' — enumerating once, without a re-parse", project_name)
         return _DeltaDecision("full", set(), set(), set())
 
     stored_hash = await graph.get_project_git_hash(project_name)
@@ -2564,7 +2587,7 @@ async def index_project(
         )
 
 
-async def _index_project_inner(  # noqa: PLR0915
+async def _index_project_inner(  # noqa: PLR0912, PLR0915
     settings: AtlasSettings,
     graph: GraphClient,
     bus: EventBus,
@@ -2627,7 +2650,9 @@ async def _index_project_inner(  # noqa: PLR0915
         cleared = await graph.clear_embeddings(project_name)
         logger.info("Cleared {:,} vector(s) for project '{}'", cleared, project_name)
 
-    # 3. Decide full vs. delta mode
+    # 3. Decide overlay vs. full (ADR-0057), then full vs. delta mode
+    eligibility = await overlay_eligibility(graph, settings)
+    _require_full(eligibility)
     if full_reindex or reset:
         decision = _DeltaDecision("full", set(), set(), set())
     else:
@@ -2705,11 +2730,18 @@ async def _index_project_inner(  # noqa: PLR0915
     # run trusting stored file hashes the timed-out run never rewrote.
     if drained:
         metadata["extraction_key"] = extraction_key(settings)
+    # A drained enumeration handed every file to the hash pass, which stamped its raw_hash. A
+    # --scope run enumerates a subset only, so it proves nothing about the rest.
+    if drained and decision.mode == "full" and not scope_paths:
+        metadata["raw_hash_epoch"] = RAW_HASH_EPOCH
     if decision.mode == "delta":
         metadata["delta_files_added"] = len(decision.files_added)
         metadata["delta_files_modified"] = len(decision.files_modified)
         metadata["delta_files_deleted"] = len(decision.files_deleted)
     await graph.update_project_metadata(project_name, **metadata)
+    await graph.set_overlay_state(
+        project_name, mode=eligibility.mode, mode_reason=eligibility.reason, base_project=eligibility.base
+    )
 
     # 9. Record the architecture snapshot (ATL-121)
     await _record_architecture_snapshot(graph, project_name, git_hash or "", skipped_no_grammar)
@@ -2920,6 +2952,12 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
     # Compute the root name once — sub-projects are prefixed with it
     root_name = derive_project_name(project_root)
 
+    # One verdict for the checkout (ADR-0057): its sub-projects pair with the base's by path.
+    eligibility = await overlay_eligibility(
+        graph, settings, sub_paths={f"{root_name}/{sp.name}": sp.path for sp in sub_projects}
+    )
+    _require_full(eligibility)
+
     # Pre-scan root files to determine if there's a root project (needed for total count)
     root_scope = FileScope(project_root, settings)
     root_files = root_scope.scan()
@@ -3093,11 +3131,21 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
         # that never stores the key reads as "extraction changed" on every single run.
         if drained:
             metadata["extraction_key"] = extraction_key(settings)
+        if drained and pr.mode == "full":
+            metadata["raw_hash_epoch"] = RAW_HASH_EPOCH
         if pr.mode == "delta":
             metadata["delta_files_added"] = len(pr.decision.files_added)
             metadata["delta_files_modified"] = len(pr.decision.files_modified)
             metadata["delta_files_deleted"] = len(pr.decision.files_deleted)
         await graph.update_project_metadata(pr.project_name, **metadata)
+        await graph.set_overlay_state(
+            pr.project_name,
+            mode=eligibility.mode,
+            mode_reason=eligibility.reason,
+            base_project=eligibility.base
+            if pr.project_name == root_name
+            else eligibility.base_subs.get(pr.project_name),
+        )
 
         # Use shared start time — in monorepo mode all projects share one pipeline,
         # so per-project publish timestamps don't reflect actual processing duration.
@@ -3739,6 +3787,122 @@ async def gc_worktree_projects(
     return removed
 
 
+# ADR-0057 rollout gate. Deleted (not flipped) by the PR that ships the oracle (PR12); never configurable.
+_OVERLAY_ENABLED: Final = False
+
+
+@dataclass(frozen=True, slots=True)
+class Eligibility:
+    """How a project indexes this run (ADR-0057): as an overlay on its main checkout's project, or not.
+
+    ``wait`` means the base is being rebuilt right now: the worktree indexes nothing this run
+    and stays stale, rather than turning into a full copy for the length of a ``--reset``.
+    """
+
+    mode: Literal["overlay", "wait", "full"]
+    reason: str
+    base: str | None = None
+    base_subs: Mapping[str, str] = field(default_factory=dict)  # W/sub -> B/sub
+
+
+async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check, in order
+    graph: GraphBackend,
+    settings: AtlasSettings,
+    *,
+    sub_paths: Mapping[str, str] | None = None,
+    open_bus: OpenBus | None = None,
+) -> Eligibility:
+    """Whether the checkout at ``settings.project_root`` indexes as an overlay.
+
+    The only code that can answer ``overlay``; every check must pass, in this order:
+
+    1. the rollout gate, ``_OVERLAY_ENABLED``;
+    2. a Memgraph graph -- the embedded backend stores no overlays;
+    3. a linked worktree, whose main checkout is indexed as a ``full`` project (the base);
+    4. the same ``extraction_key``. A stored key that differs only because the base has not
+       been re-indexed under the current code yet -- its own settings give W's key -- is
+       ``wait``, as is a base that has never finished an index; either waits only while the
+       base's indexer lease is held, because nothing else will ever finish it (plan C2, C11);
+    5. the same embedding model, a missing one included (the dimension is enforced database-wide
+       by ``assert_embedding_dimension_matches``), and the same ``search.test_patterns``, which
+       steer resolution without being part of the extraction key;
+    6. every sub-project in *sub_paths* (W's sub-project name -> its checkout-relative path)
+       pairs with a ``full`` base project at the same path under the main checkout, matched
+       by ``root_path`` and never by name.
+
+    *open_bus* opens a project's queue to read its lease; it defaults to the configured queue.
+    """
+    if not _OVERLAY_ENABLED:
+        return Eligibility("full", "overlay indexing not enabled (ADR-0057 rollout)")
+    if isinstance(graph, SqliteGraphClient):
+        return Eligibility("full", "the embedded SQLite backend stores no overlays")
+    root = Path(settings.project_root).resolve()
+    main_root = main_checkout(root)
+    if main_root is None:
+        return Eligibility("full", "not a linked worktree")
+
+    nodes = [n for r in await graph.get_project_status() if (n := r.get("n")) and n.get("root_path")]
+
+    def project_at(path: Path) -> dict[str, Any] | None:
+        return next((n for n in nodes if _same_path(n["root_path"], str(path))), None)
+
+    base = project_at(main_root)
+    if base is None:
+        return Eligibility("full", f"its main checkout {main_root} is not indexed")
+    b = base["project_name"]
+    if (base.get("mode") or "full") != "full":
+        return Eligibility("full", f"base '{b}' is not a full index")
+    try:
+        base_settings = AtlasSettings(project_root=main_root)
+    except ValueError as exc:
+        return Eligibility("full", f"cannot read the settings of base '{b}': {exc}")
+
+    own_key = extraction_key(settings)
+    if base.get("extraction_key") != own_key:
+        if extraction_key(base_settings) != own_key:
+            return Eligibility("full", f"extraction settings differ from base '{b}'")
+        pending = (
+            f"base '{b}' has not finished an index"
+            if base.get("extraction_key") is None
+            else f"base '{b}' is not re-indexed under the current extraction contract yet"
+        )
+        holder = await _base_lease_holder(b, open_bus or queue_opener(settings))
+        if holder is None:
+            return Eligibility("full", f"{pending}, and nothing is indexing it")
+        return Eligibility("wait", f"{pending}; waiting while {holder} indexes it", base=b)
+
+    own_model = settings.embeddings.model if settings.embeddings.enabled else None
+    if own_model != base.get("embedding_model"):
+        base_model = base.get("embedding_model") or "none"
+        return Eligibility("full", f"embedding model {own_model or 'none'} differs from base '{b}' ({base_model})")
+    if sorted(settings.search.test_patterns) != sorted(base_settings.search.test_patterns):
+        return Eligibility("full", f"search.test_patterns differ from base '{b}'")
+
+    base_subs: dict[str, str] = {}
+    for sub_name, sub_path in (sub_paths or {}).items():
+        sub = project_at(main_root / sub_path)
+        if sub is None or (sub.get("mode") or "full") != "full":
+            return Eligibility("full", f"base '{b}' has no full sub-project at {sub_path}")
+        base_subs[sub_name] = sub["project_name"]
+    return Eligibility("overlay", f"overlay on '{b}'", base=b, base_subs=base_subs)
+
+
+async def _base_lease_holder(base: str, open_bus: OpenBus) -> str | None:
+    """Who holds *base*'s indexer lease, or None. An embedded queue lives in its own checkout's
+    ``.atlas/``, so another checkout's lease cannot be read from here: None."""
+    async with open_bus(base) as bus:
+        if isinstance(bus, SqliteEventBus):
+            return None
+        return await bus.read_indexer_lease()
+
+
+def _require_full(eligibility: Eligibility) -> None:
+    """Storing an overlay, and skipping a run to wait for the base, arrive with the overlay
+    write path (ADR-0057 PR7). Until then the rollout gate keeps any other verdict unreachable."""
+    if eligibility.mode != "full":
+        raise NotImplementedError(f"overlay indexing is not implemented yet ({eligibility.reason})")
+
+
 async def check_worktree_budget(
     settings: AtlasSettings, graph: GraphBackend, *, open_bus: OpenBus | None = None, now: float | None = None
 ) -> None:
@@ -3747,6 +3911,10 @@ async def check_worktree_budget(
     Only a *new* worktree project is gated: one that already exists is never refused,
     because refusing it would strand an index that is already paid for. Room comes from
     :func:`gc_worktree_projects` first; ``on_limit`` decides what happens after that.
+
+    The budget counts full copies of the graph (ADR-0057): a new worktree that will index as an
+    overlay (or wait for its base) is not gated, and a sibling recorded as an overlay does not
+    count. A sibling with no recorded ``mode`` was indexed before modes existed, so it is full.
 
     Must run before anything writes the project. The daemon checks before it starts its
     watcher, not inside the catch-up, because a catch-up failure is logged and the live
@@ -3765,12 +3933,18 @@ async def check_worktree_budget(
         return
     budget = settings.worktrees
     open_bus = open_bus or queue_opener(settings)
+    if (await overlay_eligibility(graph, settings, open_bus=open_bus)).mode != "full":
+        return
 
     def siblings(records: list[dict[str, Any]]) -> list[_WorktreeCheckout]:
+        overlays = {n["project_name"] for r in records if (n := r.get("n")) and n.get("mode") == "overlay"}
         return [
             c
             for c in _worktree_checkouts(records)
-            if c.name != name and c.main_root is not None and c.main_root.resolve() == main_root
+            if c.name != name
+            and c.name not in overlays
+            and c.main_root is not None
+            and c.main_root.resolve() == main_root
         ]
 
     taken = siblings(await graph.get_project_status())

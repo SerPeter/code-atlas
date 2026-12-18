@@ -148,6 +148,28 @@ def _compute_file_hash(source: bytes, *, strip_whitespace: bool = True, extracti
     return hashlib.sha256(payload).hexdigest()[:16]
 
 
+# Version of _compute_raw_hash's formula, stored on the Project node as `raw_hash_epoch` once
+# every file of the project carries a raw_hash under it. The hash pass only FILLS a missing
+# raw_hash on a file it skips (its nodes still come from the bytes the stored one names), so
+# an enumeration alone restamps nothing: a formula change must bump this AND move the
+# extraction key, which re-parses -- and so rewrites the raw_hash of -- every file.
+RAW_HASH_EPOCH = 1
+
+
+def _compute_raw_hash(content: bytes, extraction_key: str) -> str:
+    """The overlay shadow key of a file (ADR-0057): its bytes with CRLF read as LF, and nothing else.
+
+    Not ``file_hash``, which is a re-parse gate and deliberately blind to trailing whitespace
+    and blank-line runs: two files it calls equal can still put an entity on different lines,
+    and a worktree that reads base nodes for such a file answers with the base's line numbers.
+    Only CRLF is normalised, because git's autocrlf rewrites it per checkout without the
+    content having changed. The extraction key is folded in so the same bytes parsed under a
+    different contract never compare equal.
+    """
+    payload = content.replace(b"\r\n", b"\n") + b"\x00" + extraction_key.encode()
+    return hashlib.sha256(payload).hexdigest()
+
+
 # ---------------------------------------------------------------------------
 # Batch policy
 # ---------------------------------------------------------------------------
@@ -1090,6 +1112,16 @@ class ASTConsumer(TierConsumer):
         # is undiagnosable from the outside. Written by the same block in
         # _flush_deferred_resolution as the file hashes.
         self._pending_rels_hashes: dict[str, dict[str, str]] = {}  # project_name -> {file_path: rels_hash}
+        # raw_hash (the ADR-0057 shadow key), for the same files as _pending_file_hashes and
+        # written by the same statement, so a file never carries one hash without the other.
+        self._pending_raw_hashes: dict[str, dict[str, str]] = {}  # project_name -> {file_path: raw_hash}
+        # The pending raw_hashes of files the hash gate skipped: their nodes still come from
+        # the bytes the stored raw_hash describes, so the write only fills a missing one.
+        self._pending_raw_fill: dict[str, set[str]] = {}  # project_name -> {file_path}
+        # Projects whose entities this flush changed (a file parsed or deleted). Each one's
+        # content_epoch moves once, after its hashes are written. A batch the hash gate skipped
+        # entirely is not here: it rewrites the same hashes and changes nothing a reader sees.
+        self._pending_epoch_projects: set[str] = set()
 
     async def run(self) -> None:
         try:
@@ -1325,9 +1357,13 @@ class ASTConsumer(TierConsumer):
             # hash gate reprocesses the file (and regenerates the rels) on
             # the next run instead of silently skipping it forever.
             pending_hashes = self._pending_file_hashes.pop(project_name, None)
+            pending_raw_hashes = self._pending_raw_hashes.pop(project_name, None)
+            pending_raw_fill = self._pending_raw_fill.pop(project_name, set())
             pending_rels_hashes = self._pending_rels_hashes.pop(project_name, None)
             if pending_hashes:
-                await self.graph.set_batch_file_hashes(project_name, pending_hashes)
+                await self.graph.set_batch_file_hashes(
+                    project_name, pending_hashes, raw_hashes=pending_raw_hashes, raw_fill_only=pending_raw_fill
+                )
             if pending_rels_hashes:
                 # Two adjacent writes rather than one: they carry different key sets
                 # (every live file vs. only the files this batch parsed), and a crash
@@ -1335,6 +1371,13 @@ class ASTConsumer(TierConsumer):
                 # that is already committed by the time either runs. What is NOT benign
                 # is either of them landing before this flush -- see _pending_rels_hashes.
                 await self.graph.set_batch_rels_hashes(project_name, pending_rels_hashes)
+
+        # After every project's hashes, so a reader that sees the epoch move also sees the
+        # raw_hashes that moved with it (ADR-0057: a worktree re-diffs against its base when
+        # the base's epoch changes). One statement for the whole flush, not one per project.
+        if self._pending_epoch_projects:
+            await self.graph.bump_content_epoch(sorted(self._pending_epoch_projects))
+            self._pending_epoch_projects.clear()
 
         if final:
             for project_name in self._citation_projects:
@@ -1658,6 +1701,10 @@ class ASTConsumer(TierConsumer):
                     )
                     for fp in live_paths
                 }
+                # The overlay shadow key, from the same bytes and for the same files. A file the
+                # gate skips is queued fill-only: it gets one if it has none, which is how a base
+                # project backfills without a re-parse (ADR-0057), and keeps the one it has.
+                new_raw_hashes = {fp: _compute_raw_hash(file_sources[fp], self._extraction_key) for fp in live_paths}
 
                 # Only the SKIP DECISION is conditional. With the gate off there is
                 # nothing to compare against, so get_batch_file_hashes is a round trip
@@ -1682,6 +1729,8 @@ class ASTConsumer(TierConsumer):
                             len(live_paths),
                         )
                     live_paths = gate_passed
+
+                passed_gate = set(live_paths)
 
                 # 1. Parse loop (async, per-file) — no graph writes
                 parsed_files: dict[str, _ParsedFileData] = {}
@@ -1893,6 +1942,12 @@ class ASTConsumer(TierConsumer):
                 #    removes a second write rather than adding one.
                 if new_hashes:
                     self._pending_file_hashes.setdefault(project_name, {}).update(new_hashes)
+                    self._pending_raw_hashes.setdefault(project_name, {}).update(new_raw_hashes)
+                    fill = self._pending_raw_fill.setdefault(project_name, set())
+                    fill.difference_update(passed_gate)
+                    fill.update(new_raw_hashes.keys() - passed_gate)
+                if parsed_files or deleted_files:
+                    self._pending_epoch_projects.add(project_name)
                 if new_rels_hashes:
                     self._pending_rels_hashes.setdefault(project_name, {}).update(new_rels_hashes)
 
