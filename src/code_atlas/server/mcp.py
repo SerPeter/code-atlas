@@ -2944,7 +2944,8 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return type_error
         depth = _clamp_depth(max_depth)
         try:
-            return await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=View())
+            view = await _resolve_view(app)
+            return await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -3007,7 +3008,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return await _blast_radius(
                 app.graph,
                 uid,
-                view=View(),
+                view=await _resolve_view(app),
                 direction=direction,
                 max_depth=depth,
                 edge_types=types,

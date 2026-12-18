@@ -25,7 +25,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import code_atlas
-from code_atlas.graph.client import GraphClient
+from code_atlas.graph.client import _VIEW_PRELUDE, GraphClient
 from code_atlas.graph.protocol import View
 from code_atlas.settings import AtlasSettings
 
@@ -511,6 +511,54 @@ def prelude_precedes_first_match(query: str) -> bool:
     return prelude is not None and (first_match is None or prelude.start() < first_match.start())
 
 
+_EXPANSION = re.compile(r"\*(BFS|WSHORTEST)\b")
+# A filter lambda that applies the view reads a bound name: a map lookup, the edge predicate's
+# `.view = v`, or the positive membership `IN ps`.
+_READS_VIEW = re.compile(r"\b[mh]\[|\.view\s*=\s*v\b|\bIN\s+ps\b")
+
+
+def _expansion_lambdas(query: str, start: int) -> list[str]:
+    """The top-level lambdas of the expansion whose quantifier ends at *start*, up to the ``]``
+    closing its relationship pattern. Brackets inside a string literal do not count: the cost
+    lambda's assert message is ``'edge weight outside (0, 1]'``."""
+    lambdas, depth, i, opened, quote = [], 0, start, -1, ""
+    while i < len(query):
+        c = query[i]
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "]" and depth == 0:
+            break
+        elif c == "(":
+            if depth == 0 and _LAMBDA_OPEN.match(query, i):
+                opened = i
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0 and opened >= 0:
+                lambdas.append(query[opened : i + 1])
+                opened = -1
+        i += 1
+    return lambdas
+
+
+def expansion_violations(query: str) -> list[str]:
+    """Every ``*BFS`` / ``*WSHORTEST`` carries a filter lambda that reads the view. For
+    ``*WSHORTEST`` that is the *second* lambda, after the cost lambda and its total: the reverse
+    order is a parse error, and a cost lambda alone filters nothing (Phase 0, check 3)."""
+    problems = []
+    for m in _EXPANSION.finditer(query):
+        lambdas = _expansion_lambdas(query, m.end())
+        need = 2 if m.group(1) == "WSHORTEST" else 1
+        context = query[m.start() : m.start() + 80]
+        if len(lambdas) < need:
+            problems.append(f"*{m.group(1)} without a filter lambda: {context}")
+        elif not _READS_VIEW.search(lambdas[need - 1]):
+            problems.append(f"*{m.group(1)} filter lambda does not apply the view: {lambdas[need - 1]}")
+    return problems
+
+
 def overlay_form_violations(query: str) -> list[str]:
     if "$atlas_" not in query:
         return []
@@ -519,6 +567,7 @@ def overlay_form_violations(query: str) -> list[str]:
         problems.append(
             "no 'WITH $atlas_shadow_map AS m, $atlas_projects AS ps, $atlas_view AS v' before the first MATCH"
         )
+    problems.extend(expansion_violations(query))
     return problems
 
 
@@ -554,12 +603,40 @@ class TestQueryFormChecks:
     def test_a_query_that_never_reads_the_view_needs_no_prelude(self):
         assert overlay_form_violations("MATCH (n {uid: $uid}) RETURN n") == []
 
+    COST = "(r, n | -log(coalesce(r.weight, 1.0)))"
+    FILTER = "(r, n | h[n.project_name] IS NULL AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = v))"
+
+    def _q(self, expansion: str) -> str:
+        return f"{_VIEW_PRELUDE} MATCH p=(a)-[:CALLS|OVL_CALLS {expansion}]->(b) RETURN p"
+
+    def test_an_expansion_with_its_filter_lambda_passes(self):
+        assert overlay_form_violations(self._q(f"*BFS ..3 {self.FILTER}")) == []
+        assert overlay_form_violations(self._q(f"*WSHORTEST 3 {self.COST} total {self.FILTER}")) == []
+
+    def test_an_expansion_without_a_filter_lambda_is_found(self):
+        (bfs,) = overlay_form_violations(self._q("*BFS ..3"))
+        assert bfs.startswith("*BFS without a filter lambda")
+        # The cost lambda alone is not a filter.
+        (ws,) = overlay_form_violations(self._q(f"*WSHORTEST 3 {self.COST} total"))
+        assert ws.startswith("*WSHORTEST without a filter lambda")
+
+    def test_a_filter_lambda_that_ignores_the_view_is_found(self):
+        (bfs,) = overlay_form_violations(self._q("*BFS ..3 (r, n | coalesce(r.from_test, false))"))
+        assert "does not apply the view" in bfs
+        # The view lambda in front of the cost lambda: the order Memgraph refuses to parse.
+        (ws,) = overlay_form_violations(self._q(f"*WSHORTEST 3 {self.FILTER} total {self.COST}"))
+        assert "does not apply the view" in ws
+
 
 # --- Layer B tests -----------------------------------------------------------------------
 
 # Rows for reads that return early on an empty first result; everything else gets [].
 _ROWS: dict[str, list[dict[str, Any]]] = {
     "get_diagram_module_detail": [{"name": "mod", "qn": "mod", "uid": "p:mod"}],
+    # Both endpoints exist, so the traversal is sent too; the same row then reads as a path.
+    "trace_path_between": [
+        {"from_exists": True, "to_exists": True, "hops": 0, "path_nodes": [], "path_rels": [], "path_weight": 1.0}
+    ],
 }
 
 _OVERLAY = View(
@@ -638,3 +715,29 @@ class TestRenderedQueries:
         )
         problems = [p for q, _ in overlay for p in overlay_form_violations(q)]
         assert not problems, f"{method}: {problems}"
+
+
+class TestTraversalShapes:
+    """T14 Layer B for the traversal shapes the enumeration's arguments do not reach: the
+    cycle branch of ``trace_path_between``, an inbound blast radius, and depth 1."""
+
+    CASES = (
+        ("trace_path_between", {"from_uid": "p:mod.a", "to_uid": "p:mod.a", "max_depth": 3}),
+        ("trace_path_between", {"from_uid": "p:mod.a", "to_uid": "p:mod.a", "max_depth": 1}),
+        ("trace_path_between", {"from_uid": "p:mod.a", "to_uid": "p:mod.b", "max_depth": 1}),
+        ("compute_blast_radius", {"uid": "p:mod.fn", "direction_kind": "in", "max_depth": 3}),
+        ("compute_blast_radius", {"uid": "p:mod.fn", "direction_kind": "out", "max_depth": 1}),
+    )
+
+    @pytest.mark.parametrize(("method", "kwargs"), CASES, ids=lambda c: c if isinstance(c, str) else str(c))
+    async def test_every_expansion_applies_the_view(self, method, kwargs, tmp_path, monkeypatch):
+        sent = {}
+        for name, view in (("base", View.base(["p"])), ("overlay", _OVERLAY)):
+            client, recorder = _recording_client(tmp_path, monkeypatch, _ROWS.get(method))
+            await getattr(client, method)(**kwargs, edge_types=("CALLS",), view=view)
+            sent[name] = [q for q, _ in recorder.queries]
+        traversals = [q for q in sent["overlay"] if _EXPANSION.search(q)]
+        assert traversals, f"{method} sent no expansion to check"
+        assert all("CALLS|OVL_CALLS" in q for q in traversals)
+        assert not [p for q in sent["overlay"] for p in overlay_form_violations(q)]
+        assert not [q for q in sent["base"] if "OVL_" in q or "$atlas_" in q]

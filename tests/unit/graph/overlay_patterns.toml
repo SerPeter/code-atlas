@@ -119,7 +119,6 @@ reason = "A chunk row carries neither its parent's project nor its file, so visi
 file = "graph/client.py"
 reason = "PR1a threaded the parameter only; the query is unchanged."
 functions = [
-    "GraphClient.compute_blast_radius",
     "GraphClient.get_centrality_data",
     "GraphClient.get_complexity_hotspots",
     "GraphClient.get_dead_code_candidates",
@@ -133,7 +132,6 @@ functions = [
     "GraphClient.get_patterns_data",
     "GraphClient.get_quality_data",
     "GraphClient.get_structure_overview",
-    "GraphClient.trace_path_between",
 ]
 
 [[not_yet_view_aware]]
@@ -156,7 +154,6 @@ functions = [
     "_diagram_packages",
     "_fetch_community_inputs",
     "analyze_repo",
-    "blast_radius",
     "build_module_graph",
     "fetch_architecture_pairs",
     "fetch_doc_modules",
@@ -164,5 +161,4 @@ functions = [
     "fetch_external_imports",
     "fetch_first_hop_external",
     "generate_diagram",
-    "trace_path",
 ]
