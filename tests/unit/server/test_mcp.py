@@ -1518,6 +1518,33 @@ class TestQueryTimeout:
         result = await _invoke_tool(timeout_app, "summarize_module", path="pkg", project="p")
         assert result["code"] == "QUERY_TIMEOUT"
 
+    @pytest.mark.parametrize(
+        ("tool", "kwargs"),
+        [
+            ("get_context", {"uid": "p:a"}),
+            ("trace_path", {"from_uid": "p:a", "to_uid": "p:b"}),
+            ("blast_radius", {"uid": "p:a"}),
+        ],
+    )
+    async def test_a_timeout_resolving_an_overlay_view_is_an_envelope(self, timeout_app, monkeypatch, tool, kwargs):
+        """An overlay session's view is read from the graph (plan C26): a timeout there is the
+        tool's QUERY_TIMEOUT, not an exception out of the tool."""
+        import code_atlas.server.mcp as mcp_mod
+
+        async def served(_app):
+            return "p@br"
+
+        monkeypatch.setattr(mcp_mod, "_served_project", served)
+        timeout_app.graph.get_project_status = AsyncMock(
+            return_value=[
+                {"n": {"name": "p", "root_path": "/r/p"}},
+                {"n": {"name": "p@br", "mode": "overlay", "base_project": "p", "main_root": "/r/p"}},
+            ]
+        )
+        timeout_app.graph.get_view_inputs = AsyncMock(side_effect=QueryTimeoutError(10.0, "get_view_inputs"))
+        result = await _invoke_tool(timeout_app, tool, **kwargs)
+        assert result["code"] == "QUERY_TIMEOUT"
+
 
 # ---------------------------------------------------------------------------
 # _compact_node detail modes (no DB needed)
