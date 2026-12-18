@@ -186,6 +186,12 @@ class TestExpandScope:
         result = expand_scope("services-*", ["services-auth", "libs-shared"])
         assert result == ["services-auth"]
 
+    def test_a_glob_drops_hidden_overlays_but_a_named_one_is_kept(self):
+        """R14: a glob names repositories; another worktree's overlay is a partial copy of one."""
+        names = ["repo", "repo@br", "repo@other"]
+        assert expand_scope("repo*", names, hidden={"repo@other"}) == ["repo", "repo@br"]
+        assert expand_scope("repo@other", names, hidden={"repo@other"}) == ["repo@other"]
+
 
 # ---------------------------------------------------------------------------
 # _prioritize_callers

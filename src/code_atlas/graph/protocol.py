@@ -23,9 +23,15 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
+from code_atlas.schema import NodeLabel
+
 if TYPE_CHECKING:
-    from collections.abc import Collection, Mapping, Sequence
+    from collections.abc import Collection, Iterable, Mapping, Sequence
     from typing import Protocol
+
+# Labels whose ``file_path`` names the file they are *referenced from*, not a file that owns
+# them, so a shadowed path must not hide them (plan D4).
+REFERENCE_LABELS: frozenset[str] = frozenset({NodeLabel.ENV_VAR, NodeLabel.RESOURCE_FILE})
 
 
 def _frozen_map[V](items: Mapping[str, V]) -> Mapping[str, V]:
@@ -61,10 +67,13 @@ class View:
     """``"<base project>|<file_path>"`` -> True for every base file the overlay replaces."""
     hidden: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
     """Project name -> True for every worktree project this view must not see."""
+    twins: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    """Base project -> the own project overlaying it (``B`` -> ``W``, ``B/sub`` -> ``W/sub``)."""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow", _frozen_map(self.shadow))
         object.__setattr__(self, "hidden", _frozen_map(self.hidden))
+        object.__setattr__(self, "twins", _frozen_map(self.twins))
 
     @property
     def is_overlay(self) -> bool:
@@ -85,19 +94,61 @@ class View:
             "atlas_view": self.view,
         }
 
-    def visible(self, project: str, file_path: str | None) -> bool:
+    def visible(self, project: str, file_path: str | None, labels: Iterable[str] = ()) -> bool:
         """The node predicate in Python, for post-filters. Map semantics, as in Cypher: a node
-        without a ``file_path`` is never shadowed."""
+        without a ``file_path`` is never shadowed, and neither is a reference node (D4)."""
         if project in self.hidden:
             return False
-        return file_path is None or f"{project}|{file_path}" not in self.shadow
+        if file_path is None or not REFERENCE_LABELS.isdisjoint(labels):
+            return True
+        return f"{project}|{file_path}" not in self.shadow
+
+    def twin_uid(self, uid: str) -> str | None:
+        """The uid *uid* has in the overlay when it belongs to a base project: ``B:mod.fn`` ->
+        ``W:mod.fn``, ``B/sub:mod.fn`` -> ``W/sub:mod.fn``. Whether that node exists is the
+        caller's question. Matched on the stored pairing, longest base first, never by parsing
+        a project name out of the uid."""
+        for base in sorted(self.twins, key=len, reverse=True):
+            if uid.startswith(f"{base}:"):
+                return self.twins[base] + uid[len(base) :]
+        return None
 
     @classmethod
-    def base(cls, projects: Sequence[str], code_projects: Sequence[str] | None = None) -> View:
-        """A base view over *projects*; *code_projects* defaults to the same list."""
+    def base(
+        cls, projects: Sequence[str], code_projects: Sequence[str] | None = None, hidden: Iterable[str] = ()
+    ) -> View:
+        """A base view over *projects*; *code_projects* defaults to the same list. *hidden* names
+        the overlay projects that are not this view's (plan D2): ``get_node``, which is not
+        project-scoped, must not answer from them."""
         return cls(
             projects=tuple(projects),
             code_projects=tuple(projects if code_projects is None else code_projects),
+            hidden=dict.fromkeys(hidden, True),
+        )
+
+    @classmethod
+    def overlay(
+        cls,
+        *,
+        own: Sequence[str],
+        twins: Mapping[str, str],
+        shadow_paths: Mapping[str, Sequence[str]],
+        extra: Sequence[str] = (),
+        hidden: Iterable[str] = (),
+    ) -> View:
+        """Worktree ``own[0]``'s view (``own`` also lists its monorepo subs), reading through the
+        base projects in *twins* (base -> the own project overlaying it) outside each base's
+        *shadow_paths*. *extra* are the vaults searched beside it."""
+        bases = tuple(twins)
+        projects = dict.fromkeys([*own, *bases, *extra])
+        return cls(
+            view=own[0],
+            projects=tuple(projects),
+            code_projects=(own[0], *(b for b, w in twins.items() if w == own[0])),
+            bases=bases,
+            shadow={f"{base}|{path}": True for base, paths in shadow_paths.items() for path in paths},
+            hidden=dict.fromkeys(hidden, True),
+            twins=twins,
         )
 
 
@@ -206,6 +257,11 @@ if TYPE_CHECKING:
         async def bump_content_epoch(self, projects: Sequence[str]) -> None: ...
 
         async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]: ...
+
+        # What an overlay View is built from (ADR-0057): the project's overlay state and its
+        # base's epochs. None when the project is unknown; always None on the embedded
+        # backend, which holds no overlay.
+        async def get_view_inputs(self, project: str) -> dict[str, Any] | None: ...
 
         async def get_project_git_hash(self, project_name: str) -> str | None: ...
 

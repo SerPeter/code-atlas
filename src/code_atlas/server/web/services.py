@@ -377,11 +377,14 @@ class SearchViewService:
         makes. A UI that re-ranked would give a human a different answer from the agent
         looking at the same graph.
         """
-        from code_atlas.search.engine import hybrid_search  # noqa: PLC0415
+        from code_atlas.search.engine import hybrid_search, resolve_view  # noqa: PLC0415
 
         if not query.strip():
             return SearchPage(query=query, hits=(), more_available=False)
 
+        # The project alone, as the MCP tool's explicit scope does; in an overlay, the
+        # project and the bases it reads through (plan D14).
+        view = await resolve_view(self._graph, self._project, include_subs=False)
         # One row beyond the page: enough to know whether more exist, and deliberately
         # not treated as a count (ATL-111).
         results = await hybrid_search(
@@ -389,9 +392,9 @@ class SearchViewService:
             self._embed,
             self._settings,
             query,
-            view=View.base([self._project]),
+            view=view,
             limit=limit + 1,
-            scope=self._project,
+            scope=",".join(view.projects),
         )
         more = len(results) > limit
         return SearchPage(
@@ -487,9 +490,10 @@ class SearchViewService:
 
     async def detail(self, uid: str) -> EntityDetail:
         """One entity, its neighbourhood, and the evidence behind each edge."""
-        from code_atlas.search.engine import expand_context  # noqa: PLC0415
+        from code_atlas.search.engine import expand_context, resolve_view  # noqa: PLC0415
 
-        context = await expand_context(self._graph, uid, view=View())
+        view = await resolve_view(self._graph, self._project, include_subs=False)
+        context = await expand_context(self._graph, uid, view=view)
         if context is None:
             raise EntityNotFoundError(uid)
 

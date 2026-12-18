@@ -65,6 +65,7 @@ from code_atlas.schema import (
     generate_vector_index_ddl,
     primary_label_expr,
     resource_file_uid,
+    view_types,
 )
 from code_atlas.search.engine import matches_test_pattern
 from code_atlas.settings import SearchSettings
@@ -596,10 +597,54 @@ _GRAPH_SEARCH_ORDER = (
 )
 
 
+# -- The overlay view's query form (ADR-0057 Decision 2) ----------------------------
+#
+# A plain view -- no overlay anywhere -- sends exactly today's text (plan D2). Any other
+# view binds its parameters once, ahead of the first MATCH, and tests every node and edge
+# the read reaches against the bound names. Read inside a filter lambda, a `$param` map or
+# list is re-evaluated per expanded edge: 10-1300x slower and still correct, so nothing
+# but the static guard (T14) would notice. A UNION branch and a CALL {} subquery each need
+# their own prelude or import.
+_VIEW_PRELUDE = "WITH $atlas_shadow_map AS m, $atlas_projects AS ps, $atlas_view AS v, $atlas_hidden_map AS h"
+
+
+def _node_ok(var: str) -> str:
+    """*var* is in the view: not in a hidden project (plan D3), and not on a shadowed path.
+
+    A null ``file_path`` makes a null key, which is never shadowed, so a Package or Project
+    stays visible. EnvVar and ResourceFile are exempt (plan D4): their ``file_path`` names the
+    file they are referenced from, not one that owns them.
+    """
+    return (
+        f"h[{var}.project_name] IS NULL AND ({var}:{NodeLabel.ENV_VAR} OR {var}:{NodeLabel.RESOURCE_FILE} "
+        f"OR m[{var}.project_name + '|' + {var}.file_path] IS NULL)"
+    )
+
+
+def _edge_ok(rvar: str) -> str:
+    """*rvar* is in the view: a base edge, or an overlay edge of this view's own. With no view
+    (``v`` null) every overlay edge is out."""
+    return f"(NOT type({rvar}) STARTS WITH 'OVL_' OR {rvar}.view = v)"
+
+
+def _view_params(view: View) -> dict[str, Any]:
+    """The bound names' values; none for a plain view, whose text binds nothing."""
+    return {} if view.is_plain else view.params()
+
+
+def _row_visible(record: dict[str, Any], view: View) -> bool:
+    """``View.visible`` for a search row, after chunk resolution."""
+    node = record.get("node") or record.get("n")
+    if node is None or not hasattr(node, "get"):
+        return False
+    return view.visible(node.get("project_name", ""), node.get("file_path"), getattr(node, "labels", None) or ())
+
+
 def _build_graph_search_query(
     label: str,
     project_clause: str,
     fetch_limit: int,
+    view: View,
 ) -> str:
     """Build a UNION ALL Cypher query for the 3-stage graph search cascade.
 
@@ -609,19 +654,23 @@ def _build_graph_search_query(
     and the plan puts OrderBy *below* Limit in each branch, so each stage is a true top-N
     rather than a truncation that is then sorted. Stage 1 and stage 2 carry the same key
     because they truncate too: "__init__" has 286 exact-name matches on this repo alone.
+    The view's node predicate sits inside each branch, ahead of its LIMIT, so rows the view
+    hides never take a slot.
     """
     label_filter = f":{label}" if label else ""
     order = _GRAPH_SEARCH_ORDER
+    prelude = "" if view.is_plain else f"{_VIEW_PRELUDE} "
+    clause = project_clause if view.is_plain else f"{project_clause} AND {_node_ok('n')}"
 
     return (
-        f"MATCH (n{label_filter}) WHERE n.name = $query{project_clause} "
+        f"{prelude}MATCH (n{label_filter}) WHERE n.name = $query{clause} "
         f"RETURN n AS node, 3.0 AS score {order} LIMIT {fetch_limit} "
         f"UNION ALL "
-        f"MATCH (n{label_filter}) WHERE n.qualified_name ENDS WITH $suffix{project_clause} "
+        f"{prelude}MATCH (n{label_filter}) WHERE n.qualified_name ENDS WITH $suffix{clause} "
         f"RETURN n AS node, 2.0 AS score {order} LIMIT {fetch_limit} "
         f"UNION ALL "
-        f"MATCH (n{label_filter}) WHERE (n.qualified_name CONTAINS $query OR n.name CONTAINS $query)"
-        f"{project_clause} RETURN n AS node, 1.0 AS score {order} LIMIT {fetch_limit}"
+        f"{prelude}MATCH (n{label_filter}) WHERE (n.qualified_name CONTAINS $query OR n.name CONTAINS $query)"
+        f"{clause} RETURN n AS node, 1.0 AS score {order} LIMIT {fetch_limit}"
     )
 
 
@@ -2781,13 +2830,39 @@ class GraphClient:
         )
 
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
-        """Query Project nodes for status display."""
+        """Query Project nodes for status display.
+
+        Without ``shadow_paths``: an overlay's can run to thousands of paths, and the one
+        reader that needs them asks ``get_view_inputs`` (plan D10).
+        """
+        # `shadow_paths: null` keeps the list on the server; the null key is dropped here.
         if project_name:
-            return await self.execute(
-                f"MATCH (n:{NodeLabel.PROJECT} {{uid: $uid}}) RETURN n",
+            records = await self.execute(
+                f"MATCH (n:{NodeLabel.PROJECT} {{uid: $uid}}) RETURN n {{.*, shadow_paths: null}} AS n",
                 {"uid": project_name},
             )
-        return await self.execute(f"MATCH (n:{NodeLabel.PROJECT}) RETURN n")
+        else:
+            records = await self.execute(f"MATCH (n:{NodeLabel.PROJECT}) RETURN n {{.*, shadow_paths: null}} AS n")
+        return [{"n": {k: v for k, v in r["n"].items() if k != "shadow_paths"}} for r in records]
+
+    async def get_view_inputs(self, project: str) -> dict[str, Any] | None:
+        """*project*'s overlay state and its base's epochs, in one read -- what an overlay View
+        is built from (ADR-0057, plan D10/D11). None when *project* is unknown.
+
+        Keys: ``mode``, ``base_project``, ``shadow_paths`` (a list, never null),
+        ``overlay_generation``, ``base_epoch_seen``, ``base_generation_seen``, and the base's
+        ``base_content_epoch`` / ``base_generation`` (null without a base).
+        """
+        records = await self.execute(
+            f"MATCH (w:{NodeLabel.PROJECT} {{uid: $uid}}) "
+            f"OPTIONAL MATCH (b:{NodeLabel.PROJECT}) WHERE b.uid = w.base_project "
+            "RETURN w.mode AS mode, w.base_project AS base_project, "
+            "coalesce(w.shadow_paths, []) AS shadow_paths, w.overlay_generation AS overlay_generation, "
+            "w.base_epoch_seen AS base_epoch_seen, w.base_generation_seen AS base_generation_seen, "
+            "b.content_epoch AS base_content_epoch, b.base_generation AS base_generation",
+            {"uid": project},
+        )
+        return dict(records[0]) if records else None
 
     async def get_project_git_hash(self, project_name: str) -> str | None:
         """Read stored git_hash from the Project node."""
@@ -5678,12 +5753,12 @@ class GraphClient:
         project: str = "",
         projects: list[str] | None = None,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """BM25 text search across text indices.
 
-        Queries one or all text indices, optionally post-filters by project(s),
-        and fuses per-index result lists by reciprocal rank — raw BM25 scores
+        Queries one or all text indices, optionally post-filters by project(s) and by
+        *view*, and fuses per-index result lists by reciprocal rank — raw BM25 scores
         are not comparable across indices with different corpus statistics.
         """
         with _tracer.start_as_current_span("graph.text_search", attributes={"query": query[:100], "limit": limit}):
@@ -5696,16 +5771,16 @@ class GraphClient:
             fetch_limit = limit * 3 if filter_projects else limit
             safe_query = _sanitize_bm25_query(query)
 
-            async def _ts_one(idx: str) -> list[dict[str, Any]]:
+            async def _ts_one(idx: str, page: int) -> list[dict[str, Any]]:
                 # Memgraph 3.11 changed the third parameter from a bare integer limit to a
                 # config MAP; passing the old form is a hard ClientError, not a warning.
                 # `text_search.search` is still broken (Tantivy "Unable to create search
                 # query"), so search_all remains the only working entry point.
                 cypher = (
-                    f"CALL text_search.search_all('{idx}', $query, {{limit: {fetch_limit}}}) "
+                    f"CALL text_search.search_all('{idx}', $query, {{limit: {page}}}) "
                     "YIELD node, score "
                     "RETURN node, score "
-                    f"ORDER BY score DESC LIMIT {fetch_limit}"
+                    f"ORDER BY score DESC LIMIT {page}"
                 )
                 try:
                     return await self.execute(cypher, {"query": safe_query})
@@ -5713,15 +5788,33 @@ class GraphClient:
                     logger.warning("Text search on {} failed: {}", idx, exc)
                     return []
 
-            results_per_index = await asyncio.gather(*(_ts_one(idx) for idx in indices))
-            all_results = _fuse_bm25_results(results_per_index)
+            def _in_scope(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                # Post-filter by project scope. GLOBAL_PROJECT always passes: a
+                # shared node (EnvVar) belongs to every project, so scoping a
+                # search to one repo must not hide the env vars that repo reads.
+                if filter_projects:
+                    project_set = {*filter_projects, GLOBAL_PROJECT}
+                    records = [r for r in records if _node_project_name(r) in project_set]
+                if not view.is_plain:
+                    records = [r for r in records if _row_visible(r, view)]
+                return records
 
-            # Post-filter by project scope. GLOBAL_PROJECT always passes: a
-            # shared node (EnvVar) belongs to every project, so scoping a
-            # search to one repo must not hide the env vars that repo reads.
-            if filter_projects:
-                project_set = {*filter_projects, GLOBAL_PROJECT}
-                all_results = [r for r in all_results if _node_project_name(r) in project_set]
+            # Rows the view hides still take index slots: a worktree's shadowed base rows can
+            # fill a page. So a filtering view re-asks with a bigger page, as vector search
+            # does, until `limit` rows survive, every index came back short, or the cap.
+            page = fetch_limit
+            for escalation in range(_VECTOR_PAGE_ESCALATIONS + 1):
+                results_per_index = await asyncio.gather(*(_ts_one(idx, page) for idx in indices))
+                all_results = _in_scope(_fuse_bm25_results(results_per_index))
+                if (
+                    view.is_plain
+                    or len(all_results) >= limit
+                    or all(len(rows) < page for rows in results_per_index)
+                    or page >= _VECTOR_PAGE_MAX
+                    or escalation == _VECTOR_PAGE_ESCALATIONS
+                ):
+                    break
+                page = min(page * _VECTOR_PAGE_GROWTH, _VECTOR_PAGE_MAX)
 
             return all_results[:limit]
 
@@ -5757,7 +5850,7 @@ class GraphClient:
         threshold: float = 0.0,
         projects: list[str] | None = None,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """Semantic similarity search using pre-computed vector.
 
@@ -5810,7 +5903,13 @@ class GraphClient:
                 except Exception as exc:
                     logger.warning("Vector search on {} failed: {}", idx, exc)
                     return [], 0
-                return [r for r in rows if r.get("node") is not None], len(rows)
+                live = [r for r in rows if r.get("node") is not None]
+                if not view.is_plain:
+                    # Rows the view hides crowd a page exactly as dead entries do, so they are
+                    # dropped before the escalation counts -- after chunk resolution, because a
+                    # chunk carries neither its parent's project nor its file.
+                    live = [r for r in await self._resolve_embed_chunks(live) if _row_visible(r, view)]
+                return live, len(rows)
 
             async def _vs_one(idx: str) -> list[dict[str, Any]]:
                 # A polluted index crowds live results out of the page: the dead entries are
@@ -5842,7 +5941,8 @@ class GraphClient:
                 all_results = [r for r in all_results if _node_has_label(r, label)]
             all_results = _best_similarity_per_uid(all_results)
             if filter_projects:
-                project_set = set(filter_projects)
+                # GLOBAL_PROJECT always passes, as in text and graph search (R15).
+                project_set = {*filter_projects, GLOBAL_PROJECT}
                 all_results = [r for r in all_results if _node_project_name(r) in project_set]
 
             all_results.sort(key=lambda rec: rec.get("similarity", 0), reverse=True)
@@ -5891,7 +5991,7 @@ class GraphClient:
         project: str = "",
         projects: list[str] | None = None,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """Name-based graph search with scored matching.
 
@@ -5904,7 +6004,9 @@ class GraphClient:
         Returns ``[{"node": Node, "score": float}, ...]``.
         """
         with _tracer.start_as_current_span("graph.graph_search", attributes={"query": query[:100], "limit": limit}):
-            return await self._graph_search_inner(query, label=label, limit=limit, project=project, projects=projects)
+            return await self._graph_search_inner(
+                query, label=label, limit=limit, project=project, projects=projects, view=view
+            )
 
     async def _graph_search_inner(
         self,
@@ -5913,6 +6015,8 @@ class GraphClient:
         limit: int = 20,
         project: str = "",
         projects: list[str] | None = None,
+        *,
+        view: View,
     ) -> list[dict[str, Any]]:
         """Inner implementation of graph_search.
 
@@ -5927,10 +6031,11 @@ class GraphClient:
             "query": query,
             "suffix": f".{query}",
             "projects": [*filter_projects, GLOBAL_PROJECT] if filter_projects else [],
+            **_view_params(view),
         }
         fetch_limit = limit * 3
 
-        query_str = _build_graph_search_query(label, project_clause, fetch_limit)
+        query_str = _build_graph_search_query(label, project_clause, fetch_limit, view)
         records = await self.execute(query_str, params)
 
         # Deduplicate by uid, keeping highest score
@@ -5947,20 +6052,36 @@ class GraphClient:
         results.sort(key=lambda rec: rec["score"], reverse=True)
         return results[:limit]
 
-    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5, view: View) -> dict[str, CallStats]:  # noqa: ARG002
+    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5, view: View) -> dict[str, CallStats]:
         """Return caller/callee counts and top-N names per uid in a single round-trip."""
         with _tracer.start_as_current_span("graph.batch_call_stats", attributes={"count": len(uids)}):
             if not uids:
                 return {}
-            records = await self.execute(
-                "UNWIND $uids AS uid "
-                f"MATCH (n:{NodeLabel.ENTITY} {{uid: uid}}) "
-                f"OPTIONAL MATCH (caller)-[:{RelType.CALLS}]->(n) "
-                "WITH uid, n, count(DISTINCT caller) AS cc, collect(DISTINCT caller.name)[0..$top_n] AS cn "
-                f"OPTIONAL MATCH (n)-[:{RelType.CALLS}]->(callee) "
-                "RETURN uid, cc, cn, count(DISTINCT callee) AS ec, collect(DISTINCT callee.name)[0..$top_n] AS en",
-                {"uids": uids, "top_n": top_n},
-            )
+            calls = view_types([RelType.CALLS], view)
+            if view.is_plain:
+                query = (
+                    "UNWIND $uids AS uid "
+                    f"MATCH (n:{NodeLabel.ENTITY} {{uid: uid}}) "
+                    f"OPTIONAL MATCH (caller)-[:{calls}]->(n) "
+                    "WITH uid, n, count(DISTINCT caller) AS cc, collect(DISTINCT caller.name)[0..$top_n] AS cn "
+                    f"OPTIONAL MATCH (n)-[:{calls}]->(callee) "
+                    "RETURN uid, cc, cn, count(DISTINCT callee) AS ec, collect(DISTINCT callee.name)[0..$top_n] AS en"
+                )
+            else:
+                # Each side counts in its own subquery: the bound maps cannot ride through an
+                # aggregation's grouping keys into the second OPTIONAL MATCH.
+                query = (
+                    f"{_VIEW_PRELUDE} UNWIND $uids AS uid "
+                    f"MATCH (n:{NodeLabel.ENTITY} {{uid: uid}}) "
+                    "CALL { WITH n, m, h, v "
+                    f"OPTIONAL MATCH (caller)-[r:{calls}]->(n) WHERE {_edge_ok('r')} AND {_node_ok('caller')} "
+                    "RETURN count(DISTINCT caller) AS cc, collect(DISTINCT caller.name)[0..$top_n] AS cn } "
+                    "CALL { WITH n, m, h, v "
+                    f"OPTIONAL MATCH (n)-[r:{calls}]->(callee) WHERE {_edge_ok('r')} AND {_node_ok('callee')} "
+                    "RETURN count(DISTINCT callee) AS ec, collect(DISTINCT callee.name)[0..$top_n] AS en } "
+                    "RETURN uid, cc, cn, ec, en"
+                )
+            records = await self.execute(query, {"uids": uids, "top_n": top_n, **_view_params(view)})
             return {
                 r["uid"]: CallStats(
                     caller_count=r["cc"],
@@ -5979,10 +6100,14 @@ class GraphClient:
     # GraphBackend in graph/protocol.py). Each method returns plain dicts;
     # the Python-side shaping/aggregation stays in analysis.py, unchanged.
 
-    async def node_exists(self, uid: str, *, view: View) -> bool:  # noqa: ARG002
-        """Single-node existence check, used by ``server.analysis.blast_radius``."""
+    async def node_exists(self, uid: str, *, view: View) -> bool:
+        """Single-node existence check, used by ``server.analysis.blast_radius``: whether *uid*
+        exists in *view*. A plain view answers whether it exists at all."""
+        where = "" if view.is_plain else f"WHERE {_node_ok('n')} "
+        prelude = "" if view.is_plain else f"{_VIEW_PRELUDE} "
         exist_raw = await self.execute(
-            f"OPTIONAL MATCH (n:{NodeLabel.ENTITY} {{uid: $uid}}) RETURN n IS NOT NULL AS exists", {"uid": uid}
+            f"{prelude}OPTIONAL MATCH (n:{NodeLabel.ENTITY} {{uid: $uid}}) {where}RETURN n IS NOT NULL AS exists",
+            {"uid": uid, **_view_params(view)},
         )
         return bool(exist_raw and exist_raw[0]["exists"])
 
@@ -6814,35 +6939,67 @@ class GraphClient:
 
     # -- Context expansion / navigation (search/engine.py's expand_context) ---
 
-    async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None:  # noqa: ARG002
-        """Single node fetch by uid (optionally label-scoped) — ``expand_context``'s target lookup."""
+    # In a view that filters, every node a context read returns besides the anchor -- and
+    # the anchor itself in get_entity_by_uid -- passes the view's node predicate, and every
+    # edge it crosses the edge predicate. A shadowed Package hides like any other node.
+
+    async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None:
+        """Single node fetch by uid (optionally label-scoped) — ``expand_context``'s target lookup.
+        None for a node *view* does not show."""
         label_clause = f":{label}" if label else f":{NodeLabel.ENTITY}"
-        records = await self.execute(f"MATCH (n{label_clause} {{uid: $uid}}) RETURN n", {"uid": uid})
+        if view.is_plain:
+            query = f"MATCH (n{label_clause} {{uid: $uid}}) RETURN n"
+        else:
+            query = f"{_VIEW_PRELUDE} MATCH (n{label_clause} {{uid: $uid}}) WHERE {_node_ok('n')} RETURN n"
+        records = await self.execute(query, {"uid": uid, **_view_params(view)})
         return records[0].get("n") if records else None
 
-    async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None:  # noqa: ARG002
+    async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None:
         """The entity that DEFINES *uid* (its enclosing class/module) — ``expand_context``'s parent."""
-        records = await self.execute(
-            f"MATCH (p)-[:{RelType.DEFINES}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}) RETURN p AS n LIMIT 1", {"uid": uid}
-        )
+        defines = view_types([RelType.DEFINES], view)
+        if view.is_plain:
+            query = f"MATCH (p)-[:{defines}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}) RETURN p AS n LIMIT 1"
+        else:
+            query = (
+                f"{_VIEW_PRELUDE} MATCH (p)-[r:{defines}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}) "
+                f"WHERE {_edge_ok('r')} AND {_node_ok('p')} RETURN p AS n LIMIT 1"
+            )
+        records = await self.execute(query, {"uid": uid, **_view_params(view)})
         return records[0].get("n") if records else None
 
-    async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Other entities DEFINEd by *uid*'s same parent — ``expand_context``'s siblings."""
-        records = await self.execute(
-            f"MATCH (p)-[:{RelType.DEFINES}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}), (p)-[:{RelType.DEFINES}]->(s) "
-            f"WHERE s.uid <> $uid RETURN s AS n LIMIT {limit}",
-            {"uid": uid},
-        )
+        defines = view_types([RelType.DEFINES], view)
+        if view.is_plain:
+            query = (
+                f"MATCH (p)-[:{defines}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}), (p)-[:{defines}]->(s) "
+                f"WHERE s.uid <> $uid RETURN s AS n LIMIT {limit}"
+            )
+        else:
+            query = (
+                f"{_VIEW_PRELUDE} MATCH (p)-[r:{defines}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}), "
+                f"(p)-[rs:{defines}]->(s) WHERE s.uid <> $uid AND {_edge_ok('r')} AND {_edge_ok('rs')} "
+                f"AND {_node_ok('p')} AND {_node_ok('s')} RETURN s AS n LIMIT {limit}"
+            )
+        records = await self.execute(query, {"uid": uid, **_view_params(view)})
         return [r["n"] for r in records]
 
-    async def get_package_docstring(self, uid: str, *, view: View) -> str | None:  # noqa: ARG002
+    async def get_package_docstring(self, uid: str, *, view: View) -> str | None:
         """Docstring of the nearest enclosing Module (1-3 DEFINES hops) — ``expand_context``'s package context."""
-        records = await self.execute(
-            f"MATCH (pkg:{NodeLabel.MODULE})-[:{RelType.DEFINES}*1..3]->(target:{NodeLabel.ENTITY} {{uid: $uid}}) "
-            "RETURN pkg.docstring AS docstring LIMIT 1",
-            {"uid": uid},
-        )
+        defines = view_types([RelType.DEFINES], view)
+        if view.is_plain:
+            query = (
+                f"MATCH (pkg:{NodeLabel.MODULE})-[:{defines}*1..3]->(target:{NodeLabel.ENTITY} {{uid: $uid}}) "
+                "RETURN pkg.docstring AS docstring LIMIT 1"
+            )
+        else:
+            query = (
+                f"{_VIEW_PRELUDE} MATCH (pkg:{NodeLabel.MODULE})"
+                f"-[:{defines} *1..3 (e, x | {_edge_ok('e')} AND {_node_ok('x')})]->"
+                f"(target:{NodeLabel.ENTITY} {{uid: $uid}}) WHERE {_node_ok('pkg')} "
+                "RETURN pkg.docstring AS docstring LIMIT 1"
+            )
+        records = await self.execute(query, {"uid": uid, **_view_params(view)})
         return records[0].get("docstring") if records else None
 
     async def get_callers(
@@ -6852,10 +7009,10 @@ class GraphClient:
         call_depth: int,
         limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """Callables reaching *uid* via 1..call_depth CALLS hops — ``expand_context``'s callers."""
-        return await self._call_neighbours(uid, label, call_depth, limit, callers=True)
+        return await self._call_neighbours(uid, label, call_depth, limit, callers=True, view=view)
 
     async def get_callees(
         self,
@@ -6864,13 +7021,13 @@ class GraphClient:
         call_depth: int,
         limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """Callables reached from *uid* via 1..call_depth CALLS hops — ``expand_context``'s callees."""
-        return await self._call_neighbours(uid, label, call_depth, limit, callers=False)
+        return await self._call_neighbours(uid, label, call_depth, limit, callers=False, view=view)
 
     async def _call_neighbours(
-        self, uid: str, label: str, call_depth: int, limit: int, *, callers: bool
+        self, uid: str, label: str, call_depth: int, limit: int, *, callers: bool, view: View
     ) -> list[dict[str, Any]]:
         """One ``*BFS`` from *uid*, so each reachable node is expanded once instead of once per path.
 
@@ -6880,30 +7037,54 @@ class GraphClient:
         hops, or on *uid* itself.
         """
         label_clause = f":{label}" if label else f":{NodeLabel.ENTITY}"
-        if callers:
-            expand, close = f"<-[:{RelType.CALLS} *BFS ..{call_depth}]-", f"-[:{RelType.CALLS}]->"
-        else:
-            expand, close = f"-[:{RelType.CALLS} *BFS ..{call_depth}]->", f"<-[:{RelType.CALLS}]-"
-        records = await self.execute(
-            f"MATCH (n{label_clause} {{uid: $uid}}) "
-            f"OPTIONAL MATCH p=(n){expand}(m) "
-            "WITH n, collect(m) AS reached, "
-            f"collect(CASE WHEN size(relationships(p)) < {call_depth} THEN m END) AS near "
-            f"OPTIONAL MATCH (n){close}(x) WHERE x = n OR x IN near "
-            "WITH n, reached, count(x) > 0 AS cyclic "
-            "UNWIND reached + CASE WHEN cyclic THEN [n] ELSE [] END AS m "
+        calls = view_types([RelType.CALLS], view)
+        # A map, not the node: the node carries its embedding, ~10 KB of floats per
+        # row that no consumer reads, and decoding it was ~90% of this query's time.
+        # `embedding: null` overrides the key inside the server, so the vector is never
+        # sent. The shape matches SQLite's `_row_to_node` (properties plus `_labels`).
+        tail = (
             "WITH m AS n WHERE n:Callable "
             f"WITH n {_LIMITED_QUERY_ORDER} LIMIT {limit} "
-            # A map, not the node: the node carries its embedding, ~10 KB of floats per
-            # row that no consumer reads, and decoding it was ~90% of this query's time.
-            # `embedding: null` overrides the key inside the server, so the vector is never
-            # sent. The shape matches SQLite's `_row_to_node` (properties plus `_labels`).
-            "RETURN n {.*, embedding: null, _labels: labels(n)} AS n",
-            {"uid": uid},
+            "RETURN n {.*, embedding: null, _labels: labels(n)} AS n"
         )
+        if view.is_plain:
+            if callers:
+                expand, close = f"<-[:{calls} *BFS ..{call_depth}]-", f"-[:{calls}]->"
+            else:
+                expand, close = f"-[:{calls} *BFS ..{call_depth}]->", f"<-[:{calls}]-"
+            query = (
+                f"MATCH (n{label_clause} {{uid: $uid}}) "
+                f"OPTIONAL MATCH p=(n){expand}(m) "
+                "WITH n, collect(m) AS reached, "
+                f"collect(CASE WHEN size(relationships(p)) < {call_depth} THEN m END) AS near "
+                f"OPTIONAL MATCH (n){close}(x) WHERE x = n OR x IN near "
+                "WITH n, reached, count(x) > 0 AS cyclic "
+                "UNWIND reached + CASE WHEN cyclic THEN [n] ELSE [] END AS m "
+                f"{tail}"
+            )
+        else:
+            # `m` is the bound shadow map here, so the reached nodes are `y` until the bound
+            # names are no longer needed. The closing hop's far end is the anchor or a node
+            # the filtered expansion already reached, so only its edge needs the predicate.
+            hop = f"(e, z | {_edge_ok('e')} AND {_node_ok('z')})"
+            if callers:
+                expand, close = f"<-[:{calls} *BFS ..{call_depth} {hop}]-", f"-[c:{calls}]->"
+            else:
+                expand, close = f"-[:{calls} *BFS ..{call_depth} {hop}]->", f"<-[c:{calls}]-"
+            query = (
+                f"{_VIEW_PRELUDE} MATCH (n{label_clause} {{uid: $uid}}) "
+                f"OPTIONAL MATCH p=(n){expand}(y) "
+                "WITH n, v, collect(y) AS reached, "
+                f"collect(CASE WHEN size(relationships(p)) < {call_depth} THEN y END) AS near "
+                f"OPTIONAL MATCH (n){close}(x) WHERE (x = n OR x IN near) AND {_edge_ok('c')} "
+                "WITH n, reached, count(x) > 0 AS cyclic "
+                "UNWIND reached + CASE WHEN cyclic THEN [n] ELSE [] END AS m "
+                f"{tail}"
+            )
+        records = await self.execute(query, {"uid": uid, **_view_params(view)})
         return [_without_embedding(r["n"]) for r in records]
 
-    async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """DocFile/DocSection/Note entities documenting *uid* — ``expand_context``'s docs.
 
         Each item is ``{"node": ..., "link_type": ..., "stale": ..., "anchor_hash": ...}``;
@@ -6915,12 +7096,16 @@ class GraphClient:
         originate from one, so admitting the label adds nothing else.
         """
         label_clause = f":{label}" if label else f":{NodeLabel.ENTITY}"
+        documents = view_types([RelType.DOCUMENTS], view)
+        doc_labels = f"doc:{NodeLabel.DOC_SECTION} OR doc:{NodeLabel.NOTE} OR doc:{NodeLabel.DOC_FILE}"
+        prelude = "" if view.is_plain else f"{_VIEW_PRELUDE} "
+        where = doc_labels if view.is_plain else f"({doc_labels}) AND {_edge_ok('r')} AND {_node_ok('doc')}"
         records = await self.execute(
-            f"MATCH (doc)-[r:{RelType.DOCUMENTS}]->(n{label_clause} {{uid: $uid}}) "
-            f"WHERE doc:{NodeLabel.DOC_SECTION} OR doc:{NodeLabel.NOTE} OR doc:{NodeLabel.DOC_FILE} "
+            f"{prelude}MATCH (doc)-[r:{documents}]->(n{label_clause} {{uid: $uid}}) "
+            f"WHERE {where} "
             "RETURN doc AS n, r.link_type AS link_type, r.stale AS stale, r.anchor_hash AS anchor_hash "
             f"LIMIT {limit}",
-            {"uid": uid},
+            {"uid": uid, **_view_params(view)},
         )
         return [
             {
@@ -6934,7 +7119,7 @@ class GraphClient:
 
     # -- get_node cascade / status queries (server/mcp.py, cli.py) ------------
 
-    async def get_node_exact_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_node_exact_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Exact match cascade (uid + exact name) — ``get_node`` stage A.
 
         Only the second branch is ordered. The first matches on ``uid``, which carries a
@@ -6942,33 +7127,47 @@ class GraphClient:
         ordering it would be noise that reads as though it mattered. With no label it
         matches on the ``:Entity`` marker, whose ``uid`` index an unlabelled match cannot
         use.
+
+        Breadth across repositories is kept (R2); a filtering view drops what it hides in
+        each branch, ahead of the branch's LIMIT.
         """
         label_filter = f":{label}" if label else ""
+        prelude = "" if view.is_plain else f"{_VIEW_PRELUDE} "
+        uid_where = "" if view.is_plain else f"WHERE {_node_ok('n')} "
+        ok = "" if view.is_plain else f" AND {_node_ok('n')}"
+        uid_label = label_filter or f":{NodeLabel.ENTITY}"
         return await self.execute(
-            f"MATCH (n{label_filter or f':{NodeLabel.ENTITY}'} {{uid: $name}}) RETURN n LIMIT {limit} "
+            f"{prelude}MATCH (n{uid_label} {{uid: $name}}) {uid_where}RETURN n LIMIT {limit} "
             f"UNION ALL "
-            f"MATCH (n{label_filter}) WHERE n.name = $name "
+            f"{prelude}MATCH (n{label_filter}) WHERE n.name = $name{ok} "
             f"RETURN n {_LIMITED_QUERY_ORDER} LIMIT {limit}",
-            {"name": name},
+            {"name": name, **_view_params(view)},
         )
 
-    async def get_node_partial_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_node_partial_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Partial match cascade (suffix > prefix > contains) — ``get_node`` stage B.
 
         ``_match_score`` ranks the three branches against each other; the ORDER BY ranks
         *within* one, which is what the per-branch LIMIT actually cuts on.
         """
         label_filter = f":{label}" if label else ""
+        prelude = "" if view.is_plain else f"{_VIEW_PRELUDE} "
+        contains = "n.qualified_name CONTAINS $name OR n.name CONTAINS $name"
+        if view.is_plain:
+            ok = ""
+        else:
+            ok = f" AND {_node_ok('n')}"
+            contains = f"({contains})"
         return await self.execute(
-            f"MATCH (n{label_filter}) WHERE n.qualified_name ENDS WITH $suffix "
+            f"{prelude}MATCH (n{label_filter}) WHERE n.qualified_name ENDS WITH $suffix{ok} "
             f"RETURN n, 3 AS _match_score {_LIMITED_QUERY_ORDER} LIMIT {limit} "
             f"UNION ALL "
-            f"MATCH (n{label_filter}) WHERE n.qualified_name STARTS WITH $prefix "
+            f"{prelude}MATCH (n{label_filter}) WHERE n.qualified_name STARTS WITH $prefix{ok} "
             f"RETURN n, 2 AS _match_score {_LIMITED_QUERY_ORDER} LIMIT {limit} "
             f"UNION ALL "
-            f"MATCH (n{label_filter}) WHERE n.qualified_name CONTAINS $name OR n.name CONTAINS $name "
+            f"{prelude}MATCH (n{label_filter}) WHERE {contains}{ok} "
             f"RETURN n, 1 AS _match_score {_LIMITED_QUERY_ORDER} LIMIT {limit}",
-            {"name": name, "suffix": f".{name}", "prefix": f"{name}."},
+            {"name": name, "suffix": f".{name}", "prefix": f"{name}.", **_view_params(view)},
         )
 
     async def get_label_counts(self) -> dict[str, int]:

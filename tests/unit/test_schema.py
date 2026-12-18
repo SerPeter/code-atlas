@@ -417,6 +417,45 @@ class TestView:
         hidden.clear()
         assert not view.is_plain
 
+    def test_a_reference_node_is_never_shadowed(self):
+        """D4: an EnvVar/ResourceFile's file_path names the file referencing it."""
+        view = View(view="repo@br", shadow={"repo|a.py": True})
+        assert view.visible("repo", "a.py", ["ResourceFile", "Entity"])
+        assert not view.visible("repo", "a.py", ["Callable", "Entity"])
+
+    def test_an_overlay_view_pairs_each_base_with_its_twin(self):
+        view = View.overlay(
+            own=["repo@br", "repo@br/sub"],
+            twins={"repo": "repo@br", "repo/sub": "repo@br/sub"},
+            shadow_paths={"repo": ["a.py"], "repo/sub": ["b.py"]},
+            extra=["vault", "repo"],
+            hidden=["repo@other"],
+        )
+        assert view.view == "repo@br"
+        assert view.projects == ("repo@br", "repo@br/sub", "repo", "repo/sub", "vault")
+        assert view.code_projects == ("repo@br", "repo")
+        assert view.bases == ("repo", "repo/sub")
+        assert dict(view.shadow) == {"repo|a.py": True, "repo/sub|b.py": True}
+        assert dict(view.hidden) == {"repo@other": True}
+
+    def test_twin_uid_takes_the_longest_base_and_leaves_others_alone(self):
+        view = View.overlay(
+            own=["repo@br", "repo@br/sub"],
+            twins={"repo": "repo@br", "repo/sub": "repo@br/sub"},
+            shadow_paths={},
+        )
+        assert view.twin_uid("repo:pkg.fn") == "repo@br:pkg.fn"
+        assert view.twin_uid("repo/sub:pkg.fn") == "repo@br/sub:pkg.fn"
+        assert view.twin_uid("repository:pkg.fn") is None
+        assert view.twin_uid("repo@br:pkg.fn") is None
+        assert View.base(["repo"]).twin_uid("repo:pkg.fn") is None
+
+    def test_a_base_view_with_hidden_overlays_is_not_plain(self):
+        view = View.base(["repo"], hidden=["repo@br"])
+        assert not view.is_overlay
+        assert not view.is_plain
+        assert dict(view.hidden) == {"repo@br": True}
+
     def test_a_view_refuses_hashing_up_front(self):
         assert not isinstance(View(), Hashable)
         with pytest.raises(TypeError, match="View"):

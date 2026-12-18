@@ -2475,6 +2475,9 @@ def _edge_annotation(props: dict[str, Any] | None) -> str:
     # confidently-resolved edge was resolved is not worth tokens here — keep it only
     # when the edge is not confidently resolved, which is when it explains something.
     quiet_keys = {"strategy"} if props.get("confidence", "resolved") == "resolved" else set()
+    # Overlay bookkeeping (ADR-0057): which worktree an OVL_ edge belongs to, and whether it is
+    # a retarget, say nothing about the relationship itself.
+    quiet_keys |= {"view", "retarget"}
     parts = [
         f"{k}={round(v, 3) if isinstance(v, float) else v}"
         for k, v in sorted(props.items())
