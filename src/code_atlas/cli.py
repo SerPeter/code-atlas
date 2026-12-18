@@ -1290,6 +1290,7 @@ async def _run_search(
 ) -> None:
     """Async implementation of the ``atlas search`` command."""
     from code_atlas.backends import connected
+    from code_atlas.graph.protocol import View
     from code_atlas.indexing.orchestrator import StalenessChecker
     from code_atlas.search.embeddings import EmbedClient
     from code_atlas.search.engine import SearchType, hybrid_search
@@ -1367,6 +1368,9 @@ async def _run_search(
             query=query,
             search_types=search_types,
             limit=limit,
+            # The projects the scope names, none when it names none: an empty scope still
+            # searches the whole database here.
+            view=View.base([p.strip() for p in (scope or "").split(",") if p.strip()]),
             scope=scope or "",
             exclude_tests=exclude_tests,
             exclude_stubs=exclude_stubs,

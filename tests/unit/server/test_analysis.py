@@ -16,6 +16,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
+from code_atlas.graph.protocol import View
 from code_atlas.server.analysis import (
     _detect_module_communities,
     _modularity,
@@ -61,7 +62,7 @@ async def test_cross_package_coupling_uses_parent_package():
         ],
     )
 
-    result = await analyze_repo(graph, "dependencies", "code-atlas")
+    result = await analyze_repo(graph, "dependencies", "code-atlas", view=View.base(["code-atlas"]))
 
     coupling = {(e["from"], e["to"]): e["weight"] for e in result["cross_package_coupling"]}
     assert coupling == {
@@ -78,7 +79,7 @@ async def test_cross_package_coupling_excludes_intra_package_imports():
         ],
     )
 
-    result = await analyze_repo(graph, "dependencies", "code-atlas")
+    result = await analyze_repo(graph, "dependencies", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["cross_package_coupling"] == []
     # The module-level edges themselves are still reported
@@ -101,7 +102,9 @@ async def test_dependencies_excludes_edges_touching_test_modules():
         ],
     )
 
-    result = await analyze_repo(graph, "dependencies", "code-atlas", test_patterns=("tests/",))
+    result = await analyze_repo(
+        graph, "dependencies", "code-atlas", test_patterns=("tests/",), view=View.base(["code-atlas"])
+    )
 
     edges = {(e["from"], e["to"]) for e in result["internal_imports"]}
     assert edges == {("code_atlas.search.engine", "code_atlas.graph.client")}
@@ -117,7 +120,7 @@ async def test_circular_dependencies_detects_cycles_longer_than_two():
         ],
     )
 
-    result = await analyze_repo(graph, "dependencies", "code-atlas")
+    result = await analyze_repo(graph, "dependencies", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["circular_dependencies"], "3-cycle should be detected"
     cycle_members = set(result["circular_dependencies"][0]["cycle"])
@@ -134,7 +137,7 @@ async def test_external_imports_forwards_path_scope():
     not report whole-project counts."""
     graph = _graph_with_imports(direct=[])
 
-    await analyze_repo(graph, "dependencies", "code-atlas", path="src/foo")
+    await analyze_repo(graph, "dependencies", "code-atlas", path="src/foo", view=View.base(["code-atlas"]))
 
     assert graph.get_dependency_external_counts.call_args[0] == ("code-atlas", "src/foo")
 
@@ -146,7 +149,7 @@ async def test_structure_external_dependencies_forwards_path_scope():
         return_value={"counts": [], "packages": [], "largest_modules": [], "external_deps": []}
     )
 
-    await analyze_repo(graph, "structure", "code-atlas", path="src/foo")
+    await analyze_repo(graph, "structure", "code-atlas", path="src/foo", view=View.base(["code-atlas"]))
 
     assert graph.get_structure_overview.call_args[0] == ("code-atlas", "src/foo", 20)
 
@@ -170,7 +173,9 @@ async def test_structure_excludes_test_modules_from_largest_modules():
         }
     )
 
-    result = await analyze_repo(graph, "structure", "code-atlas", test_patterns=("test_*.py", "tests/"))
+    result = await analyze_repo(
+        graph, "structure", "code-atlas", test_patterns=("test_*.py", "tests/"), view=View.base(["code-atlas"])
+    )
 
     names = {m["name"] for m in result["largest_modules"]}
     assert names == {"pkg.real_mod"}
@@ -193,7 +198,9 @@ async def test_structure_test_filtering_pads_query_limit_and_backfills():
         }
     )
 
-    result = await analyze_repo(graph, "structure", "code-atlas", limit=2, test_patterns=("tests/",))
+    result = await analyze_repo(
+        graph, "structure", "code-atlas", limit=2, test_patterns=("tests/",), view=View.base(["code-atlas"])
+    )
 
     # Query was padded beyond 2 so the 3rd (real) candidate was actually fetched.
     assert graph.get_structure_overview.call_args[0][2] > 2
@@ -231,7 +238,9 @@ async def test_centrality_excludes_test_modules_from_hubs_and_leaves():
         }
     )
 
-    result = await analyze_repo(graph, "centrality", "code-atlas", test_patterns=("test_*", "tests/"))
+    result = await analyze_repo(
+        graph, "centrality", "code-atlas", test_patterns=("test_*", "tests/"), view=View.base(["code-atlas"])
+    )
 
     assert result["hub_entities"] == []
     assert result["hub_modules"] == []
@@ -251,7 +260,9 @@ async def test_centrality_test_filtering_pads_query_limit_and_backfills():
         }
     )
 
-    result = await analyze_repo(graph, "centrality", "code-atlas", limit=1, test_patterns=("test_*", "tests/"))
+    result = await analyze_repo(
+        graph, "centrality", "code-atlas", limit=1, test_patterns=("test_*", "tests/"), view=View.base(["code-atlas"])
+    )
 
     assert graph.get_centrality_data.call_args[0][2] > 1
     assert [h["name"] for h in result["hub_entities"]] == ["real_hub"]
@@ -287,7 +298,7 @@ async def test_quality_path_scope_does_not_score_out_of_scope_edge_endpoints():
         ],
     )
 
-    result = await analyze_repo(graph, "quality", "code-atlas", path="pkg/in_scope")
+    result = await analyze_repo(graph, "quality", "code-atlas", path="pkg/in_scope", view=View.base(["code-atlas"]))
 
     rigid_modules = {m["module"] for m in result["instability"]["rigid"]}
     unstable_modules = {m["module"] for m in result["instability"]["unstable"]}
@@ -334,7 +345,9 @@ async def test_patterns_excludes_test_modules_from_all_three_lists():
         ],
     )
 
-    result = await analyze_repo(graph, "patterns", "code-atlas", test_patterns=("test_*", "tests/"))
+    result = await analyze_repo(
+        graph, "patterns", "code-atlas", test_patterns=("test_*", "tests/"), view=View.base(["code-atlas"])
+    )
 
     assert [i["child"] for i in result["inheritance"]] == ["Real"]
     assert result["enums"] == []
@@ -351,7 +364,7 @@ async def test_diagram_packages_forwards_path_scope():
     graph = MagicMock()
     graph.get_diagram_packages = AsyncMock(return_value=[])
 
-    await generate_diagram(graph, "packages", "code-atlas", path="src/foo")
+    await generate_diagram(graph, "packages", "code-atlas", path="src/foo", view=View.base(["code-atlas"]))
 
     assert graph.get_diagram_packages.call_args[0] == ("code-atlas", "src/foo", 30)
 
@@ -374,11 +387,11 @@ async def test_diagram_imports_switches_off_mermaid_once_the_picture_stops_being
     """Mermaid costs 3.2-3.6x an adjacency list at every measured size — the overhead is
     per-edge, so it never amortizes. Past the threshold, emit the cheaper form.
     """
-    small = await generate_diagram(_import_graph(6), "imports", "p", max_nodes=100)
+    small = await generate_diagram(_import_graph(6), "imports", "p", max_nodes=100, view=View.base(["p"]))
     assert small["format"] == "mermaid"
     assert small["mermaid"].startswith("graph LR")
 
-    big = await generate_diagram(_import_graph(60), "imports", "p", max_nodes=100)
+    big = await generate_diagram(_import_graph(60), "imports", "p", max_nodes=100, view=View.base(["p"]))
     assert big["format"] == "outline"
     assert "mermaid" not in big
     assert "IMPORTS" in big["outline"]
@@ -435,7 +448,7 @@ async def test_diagram_imports_carries_module_paths_from_both_backends():
     graph = MagicMock()
     graph.get_module_import_edges = AsyncMock(return_value={"direct": direct, "indirect": []})
 
-    result = await generate_diagram(graph, "imports", "p", max_nodes=100)
+    result = await generate_diagram(graph, "imports", "p", max_nodes=100, view=View.base(["p"]))
 
     assert result["format"] == "outline"  # 31 nodes is past the Mermaid threshold
     assert "FILES by directory" in result["outline"]
@@ -446,9 +459,9 @@ async def test_diagram_imports_excludes_test_modules_by_default():
     """_analyze_dependencies and _analyze_quality already filtered; this one never did,
     so 60 of the 100 nodes at the cap were test modules.
     """
-    unfiltered = await generate_diagram(_import_graph(20), "imports", "p", max_nodes=100)
+    unfiltered = await generate_diagram(_import_graph(20), "imports", "p", max_nodes=100, view=View.base(["p"]))
     filtered = await generate_diagram(
-        _import_graph(20), "imports", "p", max_nodes=100, test_patterns=("tests/", "test_*")
+        _import_graph(20), "imports", "p", max_nodes=100, test_patterns=("tests/", "test_*"), view=View.base(["p"])
     )
 
     assert filtered["node_count"] < unfiltered["node_count"]
@@ -467,7 +480,7 @@ async def test_trace_path_missing_from_node_returns_not_found():
         return_value={"from_exists": False, "to_exists": True, "found": False, "hop_count": None, "hops": []}
     )
 
-    result = await trace_path(graph, "p:missing", "p:b")
+    result = await trace_path(graph, "p:missing", "p:b", view=View())
 
     assert result["code"] == "NOT_FOUND"
     assert "p:missing" in result["error"]
@@ -479,7 +492,7 @@ async def test_trace_path_missing_to_node_returns_not_found():
         return_value={"from_exists": True, "to_exists": False, "found": False, "hop_count": None, "hops": []}
     )
 
-    result = await trace_path(graph, "p:a", "p:missing")
+    result = await trace_path(graph, "p:a", "p:missing", view=View())
 
     assert result["code"] == "NOT_FOUND"
     assert "p:missing" in result["error"]
@@ -491,7 +504,7 @@ async def test_trace_path_no_path_within_depth():
         return_value={"from_exists": True, "to_exists": True, "found": False, "hop_count": None, "hops": []}
     )
 
-    result = await trace_path(graph, "p:a", "p:b", max_depth=3)
+    result = await trace_path(graph, "p:a", "p:b", max_depth=3, view=View())
 
     assert result["found"] is False
     assert result["max_depth"] == 3
@@ -518,7 +531,7 @@ async def test_trace_path_found_builds_hops_with_confidence():
         }
     )
 
-    result = await trace_path(graph, "p:a", "p:b", max_depth=6)
+    result = await trace_path(graph, "p:a", "p:b", max_depth=6, view=View())
 
     assert result["found"] is True
     assert result["hop_count"] == 1
@@ -541,7 +554,7 @@ async def test_trace_path_surfaces_path_weight():
         }
     )
 
-    result = await trace_path(graph, "p:a", "p:b")
+    result = await trace_path(graph, "p:a", "p:b", view=View())
 
     assert result["path_weight"] == 0.125
 
@@ -552,7 +565,7 @@ async def test_trace_path_tolerates_a_backend_without_path_weight():
         return_value={"from_exists": True, "to_exists": True, "found": True, "hop_count": 1, "hops": []}
     )
 
-    result = await trace_path(graph, "p:a", "p:b")
+    result = await trace_path(graph, "p:a", "p:b", view=View())
 
     assert result["path_weight"] is None
 
@@ -561,7 +574,7 @@ async def test_blast_radius_not_found():
     graph = MagicMock()
     graph.node_exists = AsyncMock(return_value=False)
 
-    result = await blast_radius(graph, "p:missing")
+    result = await blast_radius(graph, "p:missing", view=View())
 
     assert result["code"] == "NOT_FOUND"
 
@@ -570,7 +583,7 @@ async def test_blast_radius_invalid_direction():
     graph = MagicMock()
     graph.node_exists = AsyncMock(return_value=True)
 
-    result = await blast_radius(graph, "p:a", direction="sideways")
+    result = await blast_radius(graph, "p:a", direction="sideways", view=View())
 
     assert result["code"] == "INVALID_DIRECTION"
 
@@ -604,7 +617,7 @@ async def test_blast_radius_flags_ambiguous_only():
         ]
     )
 
-    result = await blast_radius(graph, "p:a", direction="callees", max_depth=3)
+    result = await blast_radius(graph, "p:a", direction="callees", max_depth=3, view=View())
 
     affected = {a["uid"]: a for a in result["affected"]}
     assert affected["p:x"]["ambiguous_only"] is False
@@ -631,7 +644,7 @@ async def test_blast_radius_respects_limit_and_reports_truncated():
         ]
     )
 
-    result = await blast_radius(graph, "p:a", direction="callees", limit=2)
+    result = await blast_radius(graph, "p:a", direction="callees", limit=2, view=View())
 
     assert result["affected_count"] == 3
     assert len(result["affected"]) == 2
@@ -656,10 +669,10 @@ async def test_blast_radius_excludes_test_entities_and_corrects_the_count():
         ]
     )
 
-    unfiltered = await blast_radius(graph, "src:mod.prod")
+    unfiltered = await blast_radius(graph, "src:mod.prod", view=View())
     assert unfiltered["affected_count"] == 3
 
-    filtered = await blast_radius(graph, "src:mod.prod", test_patterns=("tests/",))
+    filtered = await blast_radius(graph, "src:mod.prod", test_patterns=("tests/",), view=View())
     assert filtered["affected_count"] == 1
     assert [a["uid"] for a in filtered["affected"]] == ["prod"]
 
@@ -678,7 +691,7 @@ async def test_blast_radius_filters_on_location_not_on_the_test_only_flag():
         ]
     )
 
-    result = await blast_radius(graph, "src:mod.x", test_patterns=("tests/",))
+    result = await blast_radius(graph, "src:mod.x", test_patterns=("tests/",), view=View())
 
     assert [a["uid"] for a in result["affected"]] == ["prod_reached_only_via_tests"]
 
@@ -712,7 +725,7 @@ async def test_blast_radius_ranks_production_impact_above_test_only_callers():
         ]
     )
 
-    result = await blast_radius(graph, "p:a")
+    result = await blast_radius(graph, "p:a", view=View())
 
     assert [a["uid"] for a in result["affected"]] == ["zzz", "aaa"]
 
@@ -727,7 +740,7 @@ async def test_blast_radius_ranks_higher_confidence_first_within_a_depth():
         ]
     )
 
-    result = await blast_radius(graph, "p:a")
+    result = await blast_radius(graph, "p:a", view=View())
 
     assert [a["uid"] for a in result["affected"]] == ["zzz", "aaa"]
 
@@ -744,7 +757,7 @@ async def test_blast_radius_keeps_depth_as_the_primary_sort_key():
         ]
     )
 
-    result = await blast_radius(graph, "p:a")
+    result = await blast_radius(graph, "p:a", view=View())
 
     assert [a["uid"] for a in result["affected"]] == ["near", "far"]
 
@@ -759,7 +772,7 @@ async def test_blast_radius_tolerates_entries_without_the_new_confidence_fields(
     del legacy["test_only"]
     graph.compute_blast_radius = AsyncMock(return_value=[legacy, _affected("scored", confidence_score=0.1)])
 
-    result = await blast_radius(graph, "p:a")
+    result = await blast_radius(graph, "p:a", view=View())
 
     assert [a["uid"] for a in result["affected"]] == ["legacy", "scored"]
 
@@ -784,7 +797,7 @@ async def test_dead_code_returns_zero_incoming_calls_entities():
         ]
     )
 
-    result = await analyze_repo(graph, "dead_code", "code-atlas")
+    result = await analyze_repo(graph, "dead_code", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["analysis"] == "dead_code"
     assert result["dead_code_count"] == 1
@@ -814,7 +827,9 @@ async def test_dead_code_excludes_test_pattern_matches():
         ]
     )
 
-    result = await analyze_repo(graph, "dead_code", "code-atlas", test_patterns=("test_*.py",))
+    result = await analyze_repo(
+        graph, "dead_code", "code-atlas", test_patterns=("test_*.py",), view=View.base(["code-atlas"])
+    )
 
     names = {c["name"] for c in result["dead_code"]}
     assert names == {"real_orphan"}
@@ -836,7 +851,7 @@ async def test_dead_code_respects_limit_and_reports_truncated():
         ]
     )
 
-    result = await analyze_repo(graph, "dead_code", "code-atlas", limit=2)
+    result = await analyze_repo(graph, "dead_code", "code-atlas", limit=2, view=View.base(["code-atlas"]))
 
     assert result["dead_code_count"] == 3
     assert len(result["dead_code"]) == 2
@@ -869,7 +884,7 @@ async def test_complexity_returns_loc_span_sorted_hotspots():
         ]
     )
 
-    result = await analyze_repo(graph, "complexity", "code-atlas")
+    result = await analyze_repo(graph, "complexity", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["analysis"] == "complexity"
     assert result["hotspots"][0]["loc_span"] == 200
@@ -879,7 +894,7 @@ async def test_complexity_forwards_path_scope():
     graph = MagicMock()
     graph.get_complexity_hotspots = AsyncMock(return_value=[])
 
-    await analyze_repo(graph, "complexity", "code-atlas", path="src/foo")
+    await analyze_repo(graph, "complexity", "code-atlas", path="src/foo", view=View.base(["code-atlas"]))
 
     assert graph.get_complexity_hotspots.call_args[0] == ("code-atlas", "src/foo", 20)
 
@@ -912,7 +927,9 @@ async def test_complexity_excludes_test_modules_and_backfills_real_hotspot():
         ]
     )
 
-    result = await analyze_repo(graph, "complexity", "code-atlas", limit=1, test_patterns=("tests/",))
+    result = await analyze_repo(
+        graph, "complexity", "code-atlas", limit=1, test_patterns=("tests/",), view=View.base(["code-atlas"])
+    )
 
     assert graph.get_complexity_hotspots.call_args[0][2] > 1
     assert [h["name"] for h in result["hotspots"]] == ["real_fn"]
@@ -976,7 +993,7 @@ async def test_communities_cluster_modules_not_callables():
     calls.append(_call_row(_path_of("pkg.a1"), _path_of("pkg.b1"), 0.25))
     graph = _community_graph(modules, calls)
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["analysis"] == "communities"
     assert result["granularity"] == "module"
@@ -1001,7 +1018,7 @@ async def test_communities_query_sums_the_numeric_calls_weight():
     """
     graph = _community_graph([_mod_row("pkg.a")])
 
-    await analyze_repo(graph, "communities", "proj")
+    await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     calls_query = graph.execute.call_args_list[1][0][0]
     assert "sum(coalesce(r.weight, 1.0))" in calls_query
@@ -1038,7 +1055,9 @@ async def test_communities_are_deterministic_across_identical_calls():
 
     runs = []
     for _ in range(2):
-        result = await analyze_repo(_community_graph(list(modules), list(calls)), "communities", "proj")
+        result = await analyze_repo(
+            _community_graph(list(modules), list(calls)), "communities", "proj", view=View.base(["proj"])
+        )
         result.pop("query_ms")
         runs.append(json.dumps(result, sort_keys=True))
 
@@ -1058,7 +1077,7 @@ async def test_communities_fold_reciprocal_and_import_edges_into_one_module_pair
     ]
     graph = _community_graph(modules, calls, direct=[{"from_mod": "pkg.a", "to_mod": "pkg.b"}])
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["edge_count"] == 1
     assert result["community_count"] == 1
@@ -1075,7 +1094,7 @@ async def test_communities_include_module_to_module_imports_without_any_calls():
     modules = [_mod_row("pkg.a"), _mod_row("pkg.b")]
     graph = _community_graph(modules, indirect=[{"from_mod": "pkg.a", "to_mod": "pkg.b"}])
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["edge_count"] == 1
     assert result["community_count"] == 1
@@ -1091,7 +1110,7 @@ async def test_communities_ignore_import_edges_pointing_out_of_scope():
         direct=[{"from_mod": "pkg.a", "to_mod": "other.z"}, {"from_mod": "pkg.a", "to_mod": "pkg.b"}],
     )
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["module_count"] == 2
     assert result["edge_count"] == 1
@@ -1105,7 +1124,7 @@ async def test_communities_drop_intra_module_calls():
         [_call_row(_path_of("pkg.a"), _path_of("pkg.a"), 50.0)],
     )
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["edge_count"] == 0
     assert result["communities"] == []
@@ -1127,12 +1146,18 @@ async def test_communities_exclude_test_modules_from_the_clustered_graph():
         _call_row(_path_of("pkg.b1"), _path_of("pkg.b2"), 1.0),
     ] + [_call_row("tests/test_bridge.py", _path_of(qn), 5.0) for qn in ("pkg.a1", "pkg.a2", "pkg.b1", "pkg.b2")]
 
-    unfiltered = await analyze_repo(_community_graph(list(modules), list(calls)), "communities", "proj")
+    unfiltered = await analyze_repo(
+        _community_graph(list(modules), list(calls)), "communities", "proj", view=View.base(["proj"])
+    )
     assert unfiltered["module_count"] == 5
     assert unfiltered["community_count"] == 1, "fixture must actually bridge, or the test proves nothing"
 
     filtered = await analyze_repo(
-        _community_graph(list(modules), list(calls)), "communities", "proj", test_patterns=("tests/",)
+        _community_graph(list(modules), list(calls)),
+        "communities",
+        "proj",
+        test_patterns=("tests/",),
+        view=View.base(["proj"]),
     )
 
     assert filtered["module_count"] == 4
@@ -1148,7 +1173,7 @@ async def test_communities_drop_isolated_modules_as_noise():
         [_call_row(_path_of("pkg.a"), _path_of("pkg.b"), 4.0)],
     )
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["module_count"] == 3
     assert result["community_count"] == 1
@@ -1161,7 +1186,7 @@ async def test_communities_caps_members_and_communities_by_limit():
     calls = _clique([f"pkg.a{i}" for i in range(5)], 10.0) + _clique([f"pkg.b{i}" for i in range(3)], 10.0)
     graph = _community_graph(modules, calls)
 
-    result = await analyze_repo(graph, "communities", "proj", limit=1)
+    result = await analyze_repo(graph, "communities", "proj", limit=1, view=View.base(["proj"]))
 
     assert len(result["communities"]) == 1
     assert result["communities"][0]["size"] == 5, "size reports full membership, limit only caps what's listed"
@@ -1171,7 +1196,7 @@ async def test_communities_caps_members_and_communities_by_limit():
 async def test_communities_report_an_unclusterable_scope_as_empty_not_an_error():
     graph = _community_graph([_mod_row("pkg.a")])
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["communities"] == []
     assert "code" not in result, "a scope with no module-to-module edges is not an error condition"
@@ -1181,14 +1206,14 @@ async def test_communities_report_an_unclusterable_scope_as_empty_not_an_error()
 async def test_communities_respect_path_scope():
     graph = _community_graph([_mod_row("pkg.a")])
 
-    await analyze_repo(graph, "communities", "proj", path="src/foo")
+    await analyze_repo(graph, "communities", "proj", path="src/foo", view=View.base(["proj"]))
 
     module_query, module_params = graph.execute.call_args_list[0][0]
     calls_query, _ = graph.execute.call_args_list[1][0]
     assert "m.file_path STARTS WITH $path" in module_query
     assert "a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path" in calls_query
     assert module_params["path"] == "src/foo"
-    graph.get_module_import_edges.assert_awaited_once_with("proj", "src/foo")
+    graph.get_module_import_edges.assert_awaited_once_with("proj", "src/foo", view=View.base(["proj"]))
 
 
 async def test_communities_report_modularity_of_the_full_partition():
@@ -1202,7 +1227,7 @@ async def test_communities_report_modularity_of_the_full_partition():
     ]
     graph = _community_graph(modules, calls)
 
-    result = await analyze_repo(graph, "communities", "proj")
+    result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
     assert result["community_count"] == 2
     expected_edges = {("pkg.a", "pkg.b"): 10.0, ("pkg.c", "pkg.d"): 10.0, ("pkg.b", "pkg.c"): 0.1}
@@ -1235,7 +1260,7 @@ async def test_git_signals_returns_hotspots():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas")
+    result = await analyze_repo(graph, "git_signals", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["analysis"] == "git_signals"
     assert result["mined"] is True
@@ -1252,7 +1277,7 @@ async def test_git_signals_bus_factor_risks():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas")
+    result = await analyze_repo(graph, "git_signals", "code-atlas", view=View.base(["code-atlas"]))
 
     assert len(result["bus_factor_risks"]) == 1
     assert result["bus_factor_risks"][0]["author_count"] == 1
@@ -1268,7 +1293,7 @@ async def test_git_signals_co_change_pairs():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas")
+    result = await analyze_repo(graph, "git_signals", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["co_change_pairs"] == [
         {"a": "pkg.a", "a_file_path": "pkg/a.py", "b": "pkg.b", "b_file_path": "pkg/b.py", "count": 5}
@@ -1282,7 +1307,7 @@ async def test_git_signals_not_mined_when_no_data():
     graph = MagicMock()
     graph.get_git_signals_data = AsyncMock(return_value={"hotspots": [], "bus_factor": [], "co_change": []})
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas")
+    result = await analyze_repo(graph, "git_signals", "code-atlas", view=View.base(["code-atlas"]))
 
     assert result["mined"] is False
     assert result["hotspots"] == []
@@ -1294,7 +1319,7 @@ async def test_git_signals_forwards_path_scope():
     graph = MagicMock()
     graph.get_git_signals_data = AsyncMock(return_value={"hotspots": [], "bus_factor": [], "co_change": []})
 
-    await analyze_repo(graph, "git_signals", "code-atlas", path="src/foo")
+    await analyze_repo(graph, "git_signals", "code-atlas", path="src/foo", view=View.base(["code-atlas"]))
 
     assert graph.get_git_signals_data.call_args[0] == ("code-atlas", "src/foo", 20, 1)
 
@@ -1343,7 +1368,9 @@ async def test_git_signals_excludes_test_files_from_all_three_lists():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas", test_patterns=("test_*", "tests/"))
+    result = await analyze_repo(
+        graph, "git_signals", "code-atlas", test_patterns=("test_*", "tests/"), view=View.base(["code-atlas"])
+    )
 
     assert [h["qualified_name"] for h in result["hotspots"]] == ["pkg.real_hot"]
     assert result["bus_factor_risks"] == []
@@ -1373,7 +1400,9 @@ async def test_git_signals_mined_flag_computed_before_filtering():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas", test_patterns=("tests/",))
+    result = await analyze_repo(
+        graph, "git_signals", "code-atlas", test_patterns=("tests/",), view=View.base(["code-atlas"])
+    )
 
     assert result["mined"] is True
     assert result["hotspots"] == []
@@ -1406,7 +1435,9 @@ async def test_git_signals_test_filtering_pads_query_limit_and_backfills():
         }
     )
 
-    result = await analyze_repo(graph, "git_signals", "code-atlas", limit=1, test_patterns=("tests/",))
+    result = await analyze_repo(
+        graph, "git_signals", "code-atlas", limit=1, test_patterns=("tests/",), view=View.base(["code-atlas"])
+    )
 
     assert graph.get_git_signals_data.call_args[0][2] > 1
     assert [h["qualified_name"] for h in result["hotspots"]] == ["pkg.real_hot"]
@@ -1437,7 +1468,7 @@ async def test_imports_diagram_keeps_low_weight_edge_between_already_kept_nodes(
         }
     )
 
-    result = await generate_diagram(graph, "imports", "code-atlas", max_nodes=2)
+    result = await generate_diagram(graph, "imports", "code-atlas", max_nodes=2, view=View.base(["code-atlas"]))
 
     # pkg.c/pkg.d would blow the cap and are correctly excluded, but the
     # low-weight b->a edge between the two already-kept nodes must remain.
@@ -1492,7 +1523,9 @@ async def test_module_detail_forwards_max_nodes():
         inherits=[],
     )
 
-    await generate_diagram(graph, "module_detail", "code-atlas", path="pkg/mod", max_nodes=5)
+    await generate_diagram(
+        graph, "module_detail", "code-atlas", path="pkg/mod", max_nodes=5, view=View.base(["code-atlas"])
+    )
 
     assert graph.get_diagram_module_detail.call_args[0] == ("code-atlas", "pkg/mod", 5)
 
@@ -1509,7 +1542,9 @@ async def test_module_detail_skips_inheritance_edge_for_truncated_child():
         inherits=[{"child_qn": "pkg.mod.Bar", "child_name": "Bar", "parent_qn": "pkg.mod.Foo", "parent_name": "Foo"}],
     )
 
-    result = await generate_diagram(graph, "module_detail", "code-atlas", path="pkg/mod", max_nodes=5)
+    result = await generate_diagram(
+        graph, "module_detail", "code-atlas", path="pkg/mod", max_nodes=5, view=View.base(["code-atlas"])
+    )
 
     assert _sid("pkg.mod.Bar") not in result["mermaid"]
 
@@ -1571,7 +1606,7 @@ async def test_module_summary_requires_a_path():
     """
     graph = _graph_for_module_summary()
 
-    result = await analyze_repo(graph, "module_summary", "proj")
+    result = await analyze_repo(graph, "module_summary", "proj", view=View.base(["proj"]))
 
     assert result["code"] == "PATH_REQUIRED"
     graph.get_module_summary.assert_not_awaited()
@@ -1580,7 +1615,7 @@ async def test_module_summary_requires_a_path():
 async def test_module_summary_not_found_when_path_matches_nothing():
     graph = _graph_for_module_summary()
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="pkg/nope")
+    result = await analyze_repo(graph, "module_summary", "proj", path="pkg/nope", view=View.base(["proj"]))
 
     assert result["code"] == "NOT_FOUND"
     assert "pkg/nope" in result["error"]
@@ -1592,7 +1627,7 @@ async def test_module_summary_scales_limit_into_entity_and_edge_budgets():
     """
     graph = _graph_for_module_summary(modules=[{"qn": "pkg.mod", "name": "mod", "file_path": "pkg/mod.py"}])
 
-    await analyze_repo(graph, "module_summary", "proj", path="pkg", limit=20)
+    await analyze_repo(graph, "module_summary", "proj", path="pkg", limit=20, view=View.base(["proj"]))
 
     assert graph.get_module_summary.call_args[0] == ("proj", "pkg", 200, 600)
 
@@ -1612,7 +1647,7 @@ async def test_module_summary_emits_signature_visibility_span_and_first_doc_line
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     # No marker means public — the marker is spent only where it carries information.
     assert "def run(self, x: int) -> str L10-42 # Do the thing." in outline
@@ -1636,7 +1671,7 @@ async def test_module_summary_indents_class_members_under_their_class():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "  class Widget L1-30" in outline
     assert "    def draw(self) L1" in outline
@@ -1676,7 +1711,9 @@ async def test_module_summary_drops_a_tier_instead_of_truncating_the_boundary_aw
     FAN-IN/FAN-OUT while leaving their counts in the response claiming otherwise.
     Dropping detail must keep the outline structurally complete.
     """
-    result = await analyze_repo(_wide_summary_graph(), "module_summary", "proj", path="pkg", limit=100)
+    result = await analyze_repo(
+        _wide_summary_graph(), "module_summary", "proj", path="pkg", limit=100, view=View.base(["proj"])
+    )
 
     assert result["detail_tier"] == "T1"
     assert "FAN-IN" in result["outline"]
@@ -1685,14 +1722,18 @@ async def test_module_summary_drops_a_tier_instead_of_truncating_the_boundary_aw
     assert result["next_step"]
 
     # Wider still and it keeps stepping down rather than cutting.
-    huge = await analyze_repo(_wide_summary_graph(4000), "module_summary", "proj", path="pkg", limit=100)
+    huge = await analyze_repo(
+        _wide_summary_graph(4000), "module_summary", "proj", path="pkg", limit=100, view=View.base(["proj"])
+    )
     assert huge["detail_tier"] == "T0"
     assert "FAN-IN" in huge["outline"]
     assert "OUTLINE TRUNCATED" not in huge["outline"]
 
 
 async def test_module_summary_tier_is_reported_and_counts_do_not_contradict_the_outline():
-    result = await analyze_repo(_wide_summary_graph(), "module_summary", "proj", path="pkg", limit=100)
+    result = await analyze_repo(
+        _wide_summary_graph(), "module_summary", "proj", path="pkg", limit=100, view=View.base(["proj"])
+    )
 
     assert result["entity_count"] == 600  # in scope
     # T1 reduces per-entity detail, not the entity set, so these can legitimately match.
@@ -1700,7 +1741,9 @@ async def test_module_summary_tier_is_reported_and_counts_do_not_contradict_the_
     assert f"DETAIL {result['detail_tier']}" in result["outline"]
 
     # At T0 they diverge, and that is exactly when a lone count would mislead.
-    t0 = await analyze_repo(_wide_summary_graph(4000), "module_summary", "proj", path="pkg", limit=100)
+    t0 = await analyze_repo(
+        _wide_summary_graph(4000), "module_summary", "proj", path="pkg", limit=100, view=View.base(["proj"])
+    )
     assert (t0["entity_count"], t0["entities_rendered"]) == (4000, 0)
 
 
@@ -1735,15 +1778,21 @@ async def test_module_summary_excludes_in_scope_tests_unless_the_path_is_itself_
     )
     patterns = ("tests/", "test_*")
 
-    wide = await analyze_repo(graph, "module_summary", "proj", path="", limit=100, test_patterns=patterns)
+    wide = await analyze_repo(
+        graph, "module_summary", "proj", path="", limit=100, test_patterns=patterns, view=View.base(["proj"])
+    )
     assert "PATH_REQUIRED" in wide["code"]
 
-    prod = await analyze_repo(graph, "module_summary", "proj", path="pkg", limit=100, test_patterns=patterns)
+    prod = await analyze_repo(
+        graph, "module_summary", "proj", path="pkg", limit=100, test_patterns=patterns, view=View.base(["proj"])
+    )
     assert "test_run" not in prod["outline"]
     assert "run" in prod["outline"]
 
     # Asking for a test path plainly means you want the tests; filtering returns nothing.
-    scoped = await analyze_repo(graph, "module_summary", "proj", path="tests/", limit=100, test_patterns=patterns)
+    scoped = await analyze_repo(
+        graph, "module_summary", "proj", path="tests/", limit=100, test_patterns=patterns, view=View.base(["proj"])
+    )
     assert "test_run" in scoped["outline"]
 
 
@@ -1760,7 +1809,7 @@ async def test_module_summary_collapses_adjacency_and_relativizes_names():
         ],
     )
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="pkg")
+    result = await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"]))
 
     assert "NAMES below are relative to pkg" in result["outline"]
     # One line per source, not one per edge.
@@ -1796,7 +1845,7 @@ async def test_module_summary_reports_fan_in_and_fan_out_boundary():
         ],
     )
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="pkg")
+    result = await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"]))
 
     # Single in-scope module, so the shared prefix is its full qn and in-scope
     # names shrink to bare locals; out-of-scope names stay fully qualified.
@@ -1841,7 +1890,7 @@ async def test_module_summary_passes_through_unknown_edge_properties():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "b[candidate_count=3 confidence=ambiguous strategy=name_match]" in outline
     assert "c" in outline
@@ -1887,12 +1936,14 @@ async def test_module_summary_collapses_wide_ambiguous_fan_in_to_a_count():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "+9 ambiguous (use blast_radius)" in outline
     assert "other.mod3.close" not in outline
     # The count is still reported honestly in the structured field.
-    assert (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["fan_in_count"] == 9
+    assert (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))[
+        "fan_in_count"
+    ] == 9
 
 
 async def test_module_summary_keeps_small_ambiguous_sets_enumerated():
@@ -1912,7 +1963,7 @@ async def test_module_summary_keeps_small_ambiguous_sets_enumerated():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "ambiguous (use blast_radius)" not in outline
     assert "t0[candidate_count=2 confidence=ambiguous]" in outline
@@ -1948,7 +1999,7 @@ async def test_module_summary_separates_stdlib_from_third_party_and_ranks_caller
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     # "ext/" alone means only "outside this project", so a stdlib import and a real
     # dependency rendered identically and the outline could not answer "what does this
@@ -2005,7 +2056,9 @@ async def test_module_summary_filters_test_callers_but_not_in_scope_entities():
         ],
     )
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="tests/unit", test_patterns=("test_*", "tests/"))
+    result = await analyze_repo(
+        graph, "module_summary", "proj", path="tests/unit", test_patterns=("test_*", "tests/"), view=View.base(["proj"])
+    )
 
     assert result["entity_count"] == 1
     assert "def test_it()" in result["outline"]
@@ -2021,7 +2074,7 @@ async def test_module_summary_flags_truncation_at_the_entity_cap():
         entities=entities,
     )
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="pkg", limit=1)
+    result = await analyze_repo(graph, "module_summary", "proj", path="pkg", limit=1, view=View.base(["proj"]))
 
     # No `total`/`cut` here, deliberately: these lists were cut by the QUERY's own cap, so
     # the true total was never fetched. Naming the cap that fired is the honest report —
@@ -2041,7 +2094,7 @@ async def test_module_summary_dedupes_rows_duplicated_by_the_defines_join():
         entities=[row, dict(row, parent_qn="pkg.mod")],
     )
 
-    result = await analyze_repo(graph, "module_summary", "proj", path="pkg")
+    result = await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"]))
 
     assert result["entity_count"] == 1
     assert result["outline"].count("def f()") == 1
@@ -2062,7 +2115,7 @@ async def test_module_summary_renders_linked_docs():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "DOCS" in outline
     assert "  f < note:f-gotchas(anchor)" in outline
@@ -2085,7 +2138,7 @@ async def test_module_summary_renders_a_citation_the_right_way_round():
         ],
     )
 
-    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg"))["outline"]
+    outline = (await analyze_repo(graph, "module_summary", "proj", path="pkg", view=View.base(["proj"])))["outline"]
 
     assert "  f < wiki/adr/0014-calls-edge-confidence.md(citation)" in outline
 
@@ -2170,7 +2223,7 @@ async def test_module_summary_sqlite_backend_end_to_end(tmp_path):
         await client.ensure_schema()
         await _seed_sqlite_scope(client)
 
-        result = await analyze_repo(client, "module_summary", "proj", path="pkg/")
+        result = await analyze_repo(client, "module_summary", "proj", path="pkg/", view=View.base(["proj"]))
 
         outline = result["outline"]
         assert result["entity_count"] == 3
@@ -2192,6 +2245,6 @@ async def test_module_summary_sqlite_backend_reports_not_found(tmp_path):
     async with SqliteGraphClient(tmp_path / "graph.sqlite3") as client:
         await client.ensure_schema()
 
-        result = await analyze_repo(client, "module_summary", "proj", path="nope/")
+        result = await analyze_repo(client, "module_summary", "proj", path="nope/", view=View.base(["proj"]))
 
         assert result["code"] == "NOT_FOUND"

@@ -26,6 +26,7 @@ from code_atlas.graph.client import (
     _pick_citation_target,
     _render_citation_key,
 )
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity
 from code_atlas.schema import NodeLabel
 
@@ -427,7 +428,7 @@ class TestSqliteResolveCitations:
         await client.upsert_file_entities(project, "src/mod.py", [entity], [])
         await client.resolve_citations(project, {entity.qualified_name: ["ADR-0014"]})
 
-        docs = await client.get_linked_docs(entity.qualified_name, "", 10)
+        docs = await client.get_linked_docs(entity.qualified_name, "", 10, view=View())
 
         assert [(d["node"]["uid"], d["link_type"]) for d in docs] == [(adr.qualified_name, "citation")]
 

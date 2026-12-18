@@ -46,6 +46,7 @@ import pytest
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.bench import capture, stub_provider
 from code_atlas.graph.client import QueryTimeoutError
+from code_atlas.graph.protocol import View
 from code_atlas.search.ratelimit import unpaced
 from tests.bench.conftest import write_bench_result
 
@@ -273,7 +274,7 @@ async def _assert_non_vacuous(sq: SqliteGraphClient, mg: GraphClient, expected_c
         uids[name] = sq_uids[0]
 
     for label, client in (("sqlite", sq), ("memgraph", mg)):
-        reach = await client.trace_path_between(uids["entry"], uids["hub"], _L, ("CALLS",))
+        reach = await client.trace_path_between(uids["entry"], uids["hub"], _L, ("CALLS",), view=View())
         assert reach["found"], f"{label}: the entry does not reach the hub, so every walk below is vacuous"
         assert reach["hop_count"] == _L, f"{label}: the entry reaches the hub in {reach['hop_count']} hops, not {_L}"
     return uids
@@ -282,18 +283,18 @@ async def _assert_non_vacuous(sq: SqliteGraphClient, mg: GraphClient, expected_c
 def _ops(client: Any, uids: dict[str, str], depth: int) -> dict[str, Callable[[], Awaitable[Any]]]:
     entry, hub, layer_d = uids["entry"], uids["hub"], uids[_fn(depth, 0)]
     return {
-        "blast_out_entry": lambda: client.compute_blast_radius(entry, "out", ("CALLS",), depth),
-        "blast_in_hub": lambda: client.compute_blast_radius(hub, "in", ("CALLS",), depth),
+        "blast_out_entry": lambda: client.compute_blast_radius(entry, "out", ("CALLS",), depth, view=View()),
+        "blast_in_hub": lambda: client.compute_blast_radius(hub, "in", ("CALLS",), depth, view=View()),
         # The hub sits L hops down, so for every depth measured here this is a miss —
         # which Memgraph still pays for by enumerating every path up to `depth`.
-        "trace_entry_hub": lambda: client.trace_path_between(entry, hub, depth, ("CALLS",)),
-        "trace_entry_layer_d": lambda: client.trace_path_between(entry, layer_d, depth, ("CALLS",)),
-        "callers_hub": lambda: client.get_callers(hub, "Callable", depth, _NEIGHBOUR_LIMIT),
-        "callees_entry": lambda: client.get_callees(entry, "Callable", depth, _NEIGHBOUR_LIMIT),
+        "trace_entry_hub": lambda: client.trace_path_between(entry, hub, depth, ("CALLS",), view=View()),
+        "trace_entry_layer_d": lambda: client.trace_path_between(entry, layer_d, depth, ("CALLS",), view=View()),
+        "callers_hub": lambda: client.get_callers(hub, "Callable", depth, _NEIGHBOUR_LIMIT, view=View()),
+        "callees_entry": lambda: client.get_callees(entry, "Callable", depth, _NEIGHBOUR_LIMIT, view=View()),
         # The other two directions are empty (nothing calls the entry, the hub calls nothing),
         # measured so a regression that makes an empty answer expensive would show.
-        "callers_entry": lambda: client.get_callers(entry, "Callable", depth, _NEIGHBOUR_LIMIT),
-        "callees_hub": lambda: client.get_callees(hub, "Callable", depth, _NEIGHBOUR_LIMIT),
+        "callers_entry": lambda: client.get_callers(entry, "Callable", depth, _NEIGHBOUR_LIMIT, view=View()),
+        "callees_hub": lambda: client.get_callees(hub, "Callable", depth, _NEIGHBOUR_LIMIT, view=View()),
     }
 
 
@@ -513,7 +514,9 @@ async def test_blast_radius_on_a_high_degree_target(graph_client: GraphClient) -
         row: dict[str, Any] = {"backend": "memgraph", "depth": depth, "op": "blast_in_target"}
         rows.append(row)
         try:
-            m = await _measure(lambda d=depth: graph_client.compute_blast_radius(target, "in", _HD_TYPES, d))
+            m = await _measure(
+                lambda d=depth: graph_client.compute_blast_radius(target, "in", _HD_TYPES, d, view=View())
+            )
         except QueryTimeoutError:
             terminated = await _terminate_stragglers(graph_client)
             row.update(status="timeout", limit_s=_MG_QUERY_TIMEOUT_S, terminated=terminated)
