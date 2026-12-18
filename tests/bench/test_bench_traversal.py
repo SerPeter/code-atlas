@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from code_atlas.bench import capture, stub_provider
+from code_atlas.graph.protocol import View
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -95,10 +96,10 @@ async def _point(tmp_path: Path, size: int) -> dict[str, object]:
 
             measured: dict[str, dict[str, int]] = {}
             for name, call in (
-                ("trace_path", lambda: graph.trace_path_between(head, tail, 12, ("CALLS",))),
-                ("callers", lambda: graph.get_callers(tail, "Callable", 6, 50)),
-                ("callees", lambda: graph.get_callees(head, "Callable", 6, 50)),
-                ("dead_code", lambda: graph.get_dead_code_candidates(project, "")),
+                ("trace_path", lambda: graph.trace_path_between(head, tail, 12, ("CALLS",), view=View())),
+                ("callers", lambda: graph.get_callers(tail, "Callable", 6, 50, view=View())),
+                ("callees", lambda: graph.get_callees(head, "Callable", 6, 50, view=View())),
+                ("dead_code", lambda: graph.get_dead_code_candidates(project, "", view=View.base([project]))),
             ):
                 cap.clear()
                 before = sum(cap.round_trips().values())

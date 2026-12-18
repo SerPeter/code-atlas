@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient, _dumps
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity
 from code_atlas.schema import NodeLabel, Visibility
 
@@ -96,11 +97,11 @@ class TestTheBatchSurvives:
                 "proj", "wiki/plain.md", [_note("plain", extra={"frontmatter": {"kind": "note"}})], []
             )
 
-            assert await client.node_exists("proj:note:plain"), (
+            assert await client.node_exists("proj:note:plain", view=View()), (
                 "the undated note beside the dated one is missing — a serialisation error in one "
                 "file is taking its whole batch down again"
             )
-            dated = await client.get_entity_by_uid("proj:note:dated")
+            dated = await client.get_entity_by_uid("proj:note:dated", view=View())
             assert dated is not None
             assert dated["frontmatter"]["created"] == "2026-08-30", (
                 f"the date did not round-trip as an ISO string: {dated.get('frontmatter')}"

@@ -16,7 +16,7 @@ from code_atlas.server.analysis import ModuleGraph
 from code_atlas.server.web.services import MapViewService
 
 if TYPE_CHECKING:
-    from code_atlas.graph.protocol import GraphBackend
+    from code_atlas.graph.protocol import GraphBackend, View
 
 
 class _Graph:
@@ -29,14 +29,16 @@ class _Graph:
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
         return [{"n": {"name": "demo", "entity_count": self._entities}}]
 
-    async def get_structure_overview(self, project: str, path: str, limit: int) -> dict[str, Any]:
+    async def get_structure_overview(self, project: str, path: str, limit: int, *, view: View) -> dict[str, Any]:
         return {
             "counts": [{"label": "Module", "kind": "module", "cnt": 9}],
             "largest_modules": [{"file_path": "src/app/big.py", "name": "app.big", "cnt": 40}],
             "packages": [],
         }
 
-    async def get_module_summary(self, project: str, path: str, limit: int, edge_limit: int) -> dict[str, Any]:
+    async def get_module_summary(
+        self, project: str, path: str, limit: int, edge_limit: int, *, view: View
+    ) -> dict[str, Any]:
         return self._summary
 
 
@@ -52,10 +54,10 @@ def _modules(*names: str) -> dict[str, dict[str, Any]]:
 
 
 def _patch(monkeypatch, module_graph: ModuleGraph, external: list[dict[str, Any]] | None = None) -> None:
-    async def _fake_graph(graph, project, path, *, test_patterns=()):
+    async def _fake_graph(graph, project, path, *, test_patterns=(), view):
         return module_graph
 
-    async def _fake_external(graph, project):
+    async def _fake_external(graph, project, *, view):
         return external or []
 
     monkeypatch.setattr("code_atlas.server.analysis.build_module_graph", _fake_graph)
@@ -285,7 +287,7 @@ class TestDocFiles:
 
     @staticmethod
     def _patch_docs(monkeypatch) -> None:
-        async def _fake_docs(graph, project):
+        async def _fake_docs(graph, project, *, view):
             docs = [
                 {"uid": "u:doc", "qn": "wiki.HOME_md", "name": "HOME.md", "file_path": "wiki/HOME.md"},
                 {"uid": "u:adr", "qn": "wiki.adr.0001_md", "name": "0001.md", "file_path": "wiki/adr/0001.md"},
@@ -345,10 +347,10 @@ class TestMultiProject:
             "other": ModuleGraph(modules=_modules("lib.b"), edges={}, directed={}, partition=[["lib.b"]]),
         }
 
-        async def _fake_graph(graph, project, path, *, test_patterns=()):
+        async def _fake_graph(graph, project, path, *, test_patterns=(), view):
             return graphs[project]
 
-        async def _fake_external(graph, project):
+        async def _fake_external(graph, project, *, view):
             if project == "demo":
                 return [{"from_mod": "app.a", "to_mod": "lib.b", "to_project": "other"}]
             return []
@@ -398,7 +400,7 @@ class TestEntityLevel:
             }
         ]
 
-        async def _fake(graph, project):
+        async def _fake(graph, project, *, view):
             return entities, edges
 
         monkeypatch.setattr("code_atlas.server.analysis.fetch_entity_graph", _fake)
@@ -451,7 +453,7 @@ class TestEntityLevel:
                 assert node.id in targets
 
     async def test_an_empty_scope_names_itself(self, monkeypatch):
-        async def _nothing(graph, project):
+        async def _nothing(graph, project, *, view):
             return [], []
 
         monkeypatch.setattr("code_atlas.server.analysis.fetch_entity_graph", _nothing)
@@ -503,7 +505,7 @@ class TestFullScope:
             },
         ]
 
-        async def _fake(graph, project):
+        async def _fake(graph, project, *, view):
             return entities, edges
 
         monkeypatch.setattr("code_atlas.server.analysis.fetch_entity_graph", _fake)
@@ -583,7 +585,7 @@ class TestFullScope:
             },
         ]
 
-        async def _fake(graph, project):
+        async def _fake(graph, project, *, view):
             return entities, edges
 
         monkeypatch.setattr("code_atlas.server.analysis.fetch_entity_graph", _fake)
@@ -640,7 +642,7 @@ class TestFullScope:
             },
         ]
 
-        async def _fake(graph, project):
+        async def _fake(graph, project, *, view):
             return entities, edges
 
         monkeypatch.setattr("code_atlas.server.analysis.fetch_entity_graph", _fake)

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import pytest
 
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import parse_file
 
 if TYPE_CHECKING:
@@ -102,7 +103,7 @@ async def test_graph_search_latency(seeded_graph: GraphClient):
     for _ in range(50):
         name = random.choice(_SEARCH_NAMES)
         t0 = time.perf_counter()
-        await seeded_graph.graph_search(name, limit=10)
+        await seeded_graph.graph_search(name, limit=10, view=View())
         latencies.append((time.perf_counter() - t0) * 1000)
 
     stats = _percentiles(latencies)
@@ -117,7 +118,7 @@ async def test_text_search_latency(seeded_graph: GraphClient):
     for _ in range(50):
         query = random.choice(["Class", "method", "module_func", "Docstring", "process"])
         t0 = time.perf_counter()
-        await seeded_graph.text_search(query, limit=10)
+        await seeded_graph.text_search(query, limit=10, view=View())
         latencies.append((time.perf_counter() - t0) * 1000)
 
     stats = _percentiles(latencies)
@@ -165,7 +166,7 @@ async def test_vector_search_latency(seeded_graph: GraphClient):
     for i in range(_VECTOR_WARMUP + _VECTOR_SAMPLES):
         vec = rng.standard_normal(dim).tolist()
         t0 = time.perf_counter()
-        await seeded_graph.vector_search(vec, limit=10)
+        await seeded_graph.vector_search(vec, limit=10, view=View())
         if i >= _VECTOR_WARMUP:
             latencies.append((time.perf_counter() - t0) * 1000)
 

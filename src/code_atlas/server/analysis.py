@@ -19,7 +19,7 @@ from code_atlas.schema import _GRANT_ONLY_KINDS, STDLIB_MODULE_NAMES, primary_la
 from code_atlas.search.engine import matches_test_pattern
 
 if TYPE_CHECKING:
-    from code_atlas.graph.protocol import GraphBackend
+    from code_atlas.graph.protocol import GraphBackend, View
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -204,6 +204,8 @@ async def analyze_repo(
     path: str = "",
     limit: int = 20,
     test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Dispatch to the requested sub-analysis.
 
@@ -235,7 +237,7 @@ async def analyze_repo(
         "git_signals": _analyze_git_signals,
         "module_summary": _analyze_module_summary,
     }
-    return await dispatch[analysis](graph, project, path, limit, test_patterns)
+    return await dispatch[analysis](graph, project, path, limit, test_patterns, view=view)
 
 
 async def generate_diagram(
@@ -245,6 +247,8 @@ async def generate_diagram(
     path: str = "",
     max_nodes: int = 30,
     test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Dispatch to the requested diagram generator."""
     if diagram_type not in _VALID_DIAGRAM_TYPES:
@@ -253,13 +257,13 @@ async def generate_diagram(
             "code": "INVALID_DIAGRAM_TYPE",
         }
     if diagram_type == "imports":
-        return await _diagram_imports(graph, project, path, max_nodes, test_patterns)
+        return await _diagram_imports(graph, project, path, max_nodes, test_patterns, view=view)
     dispatch = {
         "packages": _diagram_packages,
         "inheritance": _diagram_inheritance,
         "module_detail": _diagram_module_detail,
     }
-    return await dispatch[diagram_type](graph, project, path, max_nodes)
+    return await dispatch[diagram_type](graph, project, path, max_nodes, view=view)
 
 
 # ---------------------------------------------------------------------------
@@ -273,6 +277,8 @@ async def trace_path(
     to_uid: str,
     max_depth: int = 6,
     edge_types: tuple[str, ...] = _DEFAULT_TRACE_EDGE_TYPES,
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Find the shortest path between two entities, bounded by ``max_depth`` hops.
 
@@ -288,7 +294,7 @@ async def trace_path(
     ambiguous or test-provenance calls.
     """
     t0 = time.monotonic()
-    result = await graph.trace_path_between(from_uid, to_uid, max_depth, edge_types)
+    result = await graph.trace_path_between(from_uid, to_uid, max_depth, edge_types, view=view)
     elapsed = (time.monotonic() - t0) * 1000
 
     if not result["from_exists"]:
@@ -329,6 +335,8 @@ async def blast_radius(
     edge_types: tuple[str, ...] = _DEFAULT_BLAST_EDGE_TYPES,
     limit: int = 20,
     test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Depth-limited transitive closure of callers/callees/both from *uid*.
 
@@ -354,7 +362,7 @@ async def blast_radius(
     """
     t0 = time.monotonic()
 
-    if not await graph.node_exists(uid):
+    if not await graph.node_exists(uid, view=view):
         return {"error": f"Node not found: {uid}", "code": "NOT_FOUND"}
 
     dir_kinds = _BLAST_DIRECTIONS.get(direction)
@@ -366,7 +374,7 @@ async def blast_radius(
 
     affected: dict[str, dict[str, Any]] = {}
     for dir_kind in dir_kinds:
-        entries = await graph.compute_blast_radius(uid, dir_kind, edge_types, max_depth)
+        entries = await graph.compute_blast_radius(uid, dir_kind, edge_types, max_depth, view=view)
         for entry in entries:
             existing = affected.get(entry["uid"])
             if existing is None or entry["min_depth"] < existing["min_depth"]:
@@ -432,10 +440,16 @@ async def blast_radius(
 
 
 async def _analyze_structure(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    data = await graph.get_structure_overview(project, path, _padded_limit(limit, test_patterns))
+    data = await graph.get_structure_overview(project, path, _padded_limit(limit, test_patterns), view=view)
 
     # Entity counts by label + kind
     label_counts: dict[str, int] = {}
@@ -495,10 +509,16 @@ async def _analyze_structure(
 
 
 async def _analyze_centrality(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    data = await graph.get_centrality_data(project, path, _padded_limit(limit, test_patterns))
+    data = await graph.get_centrality_data(project, path, _padded_limit(limit, test_patterns), view=view)
 
     hubs, hub_modules, leaves = data["hubs"], data["hub_modules"], data["leaves"]
     if test_patterns:
@@ -568,11 +588,17 @@ def _module_imports_from_records(
 
 
 async def _analyze_dependencies(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
 
-    module_edges = await graph.get_module_import_edges(project, path)
+    module_edges = await graph.get_module_import_edges(project, path, view=view)
     edge_weights = _module_imports_from_records(module_edges["direct"], module_edges["indirect"])
 
     # Drop edges touching a test module before deriving internal/cross-package/circular
@@ -614,7 +640,7 @@ async def _analyze_dependencies(
     # by imported package with no per-importer identity to filter on. Keyed by
     # (package, ecosystem) since ATL-194: `redis` the client and `redis` the image are
     # two dependencies, and summing them would report one that nothing imports.
-    ext_data = await graph.get_dependency_external_counts(project, path)
+    ext_data = await graph.get_dependency_external_counts(project, path, view=view)
     ext_counts: dict[tuple[str, str], int] = {}
     for r in [*ext_data["ext_packages"], *ext_data["ext_symbols"]]:
         if r["package"]:
@@ -644,10 +670,16 @@ async def _analyze_dependencies(
 
 
 async def _analyze_patterns(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    data = await graph.get_patterns_data(project, path, _padded_limit(limit, test_patterns))
+    data = await graph.get_patterns_data(project, path, _padded_limit(limit, test_patterns), view=view)
     doc_raw = data["docstring"]
     doc_stats = doc_raw[0] if doc_raw else {"total": 0, "documented": 0}
 
@@ -986,10 +1018,16 @@ def _aggregate_worst_modules(
 
 
 async def _analyze_quality(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    data = await graph.get_quality_data(project, path)
+    data = await graph.get_quality_data(project, path, view=view)
 
     entity_counts: dict[str, int] = {}
     file_paths: dict[str, str] = {}
@@ -1037,7 +1075,13 @@ async def _analyze_quality(
 
 
 async def _analyze_dead_code(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Callables/TypeDefs with zero incoming CALLS edges (any confidence).
 
@@ -1069,7 +1113,7 @@ async def _analyze_dead_code(
     real rot in all of them to remove one known row.
     """
     t0 = time.monotonic()
-    raw = await graph.get_dead_code_candidates(project, path)
+    raw = await graph.get_dead_code_candidates(project, path, view=view)
 
     candidates = [
         {
@@ -1108,7 +1152,13 @@ async def _analyze_dead_code(
 
 
 async def _analyze_complexity(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Top-N Callables by ``line_end - line_start``.
 
@@ -1117,7 +1167,7 @@ async def _analyze_complexity(
     already persist on every Callable.
     """
     t0 = time.monotonic()
-    raw = await graph.get_complexity_hotspots(project, path, _padded_limit(limit, test_patterns))
+    raw = await graph.get_complexity_hotspots(project, path, _padded_limit(limit, test_patterns), view=view)
     if test_patterns:
         patterns = list(test_patterns)
         raw = [r for r in raw if not matches_test_pattern(r["file_path"] or "", r["name"], patterns)]
@@ -1267,7 +1317,11 @@ def _detect_module_communities(nodes: set[str], edges: _ModuleEdges, depth: int 
 
 
 async def _fetch_community_inputs(
-    graph: GraphBackend, project: str, path: str
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    *,
+    view: View,  # noqa: ARG001
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Module inventory + module-pair CALLS weights, both read-only.
 
@@ -1310,7 +1364,12 @@ async def _fetch_community_inputs(
     return modules, call_edges
 
 
-async def fetch_entity_graph(graph: GraphBackend, project: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+async def fetch_entity_graph(
+    graph: GraphBackend,
+    project: str,
+    *,
+    view: View,  # noqa: ARG001
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Every entity in *project* and every dependency edge between them.
 
     The full-scope entity map's data access — the entity-level analogue of
@@ -1345,7 +1404,10 @@ async def fetch_entity_graph(graph: GraphBackend, project: str) -> tuple[list[di
 
 
 async def fetch_external_imports(
-    graph: GraphBackend, project: str
+    graph: GraphBackend,
+    project: str,
+    *,
+    view: View,  # noqa: ARG001
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """External packages and every edge reaching out to them, for the module map.
 
@@ -1369,7 +1431,12 @@ async def fetch_external_imports(
     return packages, links
 
 
-async def fetch_doc_modules(graph: GraphBackend, project: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+async def fetch_doc_modules(
+    graph: GraphBackend,
+    project: str,
+    *,
+    view: View,  # noqa: ARG001
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Documentation files and where they point, for the module map.
 
     Markdown docs and knowledge notes are DocFile/Note nodes, not Modules, so the
@@ -1394,7 +1461,7 @@ async def fetch_doc_modules(graph: GraphBackend, project: str) -> tuple[list[dic
     return docs, links
 
 
-async def fetch_first_hop_external(graph: GraphBackend, project: str) -> list[dict[str, Any]]:
+async def fetch_first_hop_external(graph: GraphBackend, project: str, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG001
     """Modules in *other* indexed projects that this project's modules import.
 
     First hop only. The map's default scope is one project plus its immediate
@@ -1488,6 +1555,7 @@ async def fetch_architecture_pairs(
     include_tests: bool = False,
     include_guessed: bool = False,
     test_patterns: tuple[str, ...] = (),
+    view: View,
 ) -> ArchitecturePairs:
     """Directed module pairs with evidence, filtered to what architecture means.
 
@@ -1506,7 +1574,7 @@ async def fetch_architecture_pairs(
     patterns = list(test_patterns) if test_patterns else list(SearchSettings().test_patterns)
 
     if isinstance(graph, SqliteGraphClient):
-        raw = await graph.get_module_import_edges(project, "")
+        raw = await graph.get_module_import_edges(project, "", view=view)
         sqlite_pairs = {
             (str(r.get("from_mod")), str(r.get("to_mod"))): "structural"
             for r in raw.get("direct", [])
@@ -1529,7 +1597,7 @@ async def fetch_architecture_pairs(
             excluded_guessed_pairs=0,
         )
 
-    module_graph = await build_module_graph(graph, project, "")
+    module_graph = await build_module_graph(graph, project, "", view=view)
     paths = {qn: str(info.get("file_path") or "") for qn, info in module_graph.modules.items()}
     pair_ev = {pair: module_graph.evidence.get(pair, "unknown") for pair in module_graph.directed}
 
@@ -1557,7 +1625,12 @@ async def fetch_architecture_pairs(
 
 
 async def build_module_graph(
-    graph: GraphBackend, project: str, path: str, *, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    *,
+    test_patterns: tuple[str, ...] = (),
+    view: View,
 ) -> ModuleGraph:
     """Aggregate the callable-level graph up to modules and cluster it.
 
@@ -1566,7 +1639,7 @@ async def build_module_graph(
     resolution — see :func:`_analyze_communities` for why no resolution parameter fixes
     that.
     """
-    module_rows, call_rows = await _fetch_community_inputs(graph, project, path)
+    module_rows, call_rows = await _fetch_community_inputs(graph, project, path, view=view)
 
     if test_patterns:
         patterns = list(test_patterns)
@@ -1613,7 +1686,7 @@ async def build_module_graph(
         elif calls:
             _claim(from_qn, to_qn, "unknown")
 
-    import_records = await graph.get_module_import_edges(project, path)
+    import_records = await graph.get_module_import_edges(project, path, view=view)
     import_pairs = _module_imports_from_records(import_records["direct"], import_records["indirect"])
     for (from_mod, to_mod), count in import_pairs.items():
         if from_mod == to_mod or from_mod not in modules_by_qn or to_mod not in modules_by_qn:
@@ -1627,7 +1700,13 @@ async def build_module_graph(
 
 
 async def _analyze_communities(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Cluster the project's **modules** into subsystems by greedy modularity.
 
@@ -1710,7 +1789,7 @@ async def _analyze_communities(
         }
 
     t0 = time.monotonic()
-    module_graph = await build_module_graph(graph, project, path, test_patterns=test_patterns)
+    module_graph = await build_module_graph(graph, project, path, test_patterns=test_patterns, view=view)
     modules_by_qn, edges, partition = module_graph.modules, module_graph.edges, module_graph.partition
 
     sized: list[dict[str, Any]] = [
@@ -1758,7 +1837,13 @@ async def _analyze_communities(
 
 
 async def _analyze_git_signals(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Surface git-mined signals: commit-count hotspots, bus-factor risks, top co-change pairs.
 
@@ -1771,7 +1856,11 @@ async def _analyze_git_signals(
     """
     t0 = time.monotonic()
     data = await graph.get_git_signals_data(
-        project, path, _padded_limit(limit, test_patterns), _BUS_FACTOR_AUTHOR_THRESHOLD
+        project,
+        path,
+        _padded_limit(limit, test_patterns),
+        _BUS_FACTOR_AUTHOR_THRESHOLD,
+        view=view,
     )
     hotspots_raw = data["hotspots"]
     # mined reflects whether mine-git-history has ever run at all, independent of
@@ -1840,9 +1929,11 @@ async def _analyze_git_signals(
 # ---------------------------------------------------------------------------
 
 
-async def _diagram_packages(graph: GraphBackend, project: str, path: str, max_nodes: int) -> dict[str, Any]:
+async def _diagram_packages(
+    graph: GraphBackend, project: str, path: str, max_nodes: int, *, view: View
+) -> dict[str, Any]:
     t0 = time.monotonic()
-    records = await graph.get_diagram_packages(project, path, max_nodes)
+    records = await graph.get_diagram_packages(project, path, max_nodes, view=view)
 
     if not records:
         elapsed = (time.monotonic() - t0) * 1000
@@ -1979,10 +2070,16 @@ def _render_grouped_adjacency(
 
 
 async def _diagram_imports(
-    graph: GraphBackend, project: str, path: str, max_nodes: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    max_nodes: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    module_edges = await graph.get_module_import_edges(project, path)
+    module_edges = await graph.get_module_import_edges(project, path, view=view)
     edge_weights = _module_imports_from_records(module_edges["direct"], module_edges["indirect"])
     mod_paths: dict[str, str] = {}
     for r in module_edges["direct"] + module_edges["indirect"]:
@@ -2056,9 +2153,11 @@ async def _diagram_imports(
 # ---------------------------------------------------------------------------
 
 
-async def _diagram_inheritance(graph: GraphBackend, project: str, path: str, max_nodes: int) -> dict[str, Any]:
+async def _diagram_inheritance(
+    graph: GraphBackend, project: str, path: str, max_nodes: int, *, view: View
+) -> dict[str, Any]:
     t0 = time.monotonic()
-    records = await graph.get_diagram_inheritance(project, path, max_nodes)
+    records = await graph.get_diagram_inheritance(project, path, max_nodes, view=view)
 
     if not records:
         elapsed = (time.monotonic() - t0) * 1000
@@ -2114,7 +2213,9 @@ def _module_detail_entity_lines(
     return lines
 
 
-async def _diagram_module_detail(graph: GraphBackend, project: str, path: str, max_nodes: int) -> dict[str, Any]:
+async def _diagram_module_detail(
+    graph: GraphBackend, project: str, path: str, max_nodes: int, *, view: View
+) -> dict[str, Any]:
     t0 = time.monotonic()
 
     if not path:
@@ -2123,7 +2224,7 @@ async def _diagram_module_detail(graph: GraphBackend, project: str, path: str, m
             "code": "PATH_REQUIRED",
         }
 
-    detail = await graph.get_diagram_module_detail(project, path, max_nodes)
+    detail = await graph.get_diagram_module_detail(project, path, max_nodes, view=view)
     if detail is None:
         return {"error": f"No module found matching path '{path}'", "code": "NOT_FOUND"}
 
@@ -2683,7 +2784,13 @@ def _dedupe_entities(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 async def _analyze_module_summary(
-    graph: GraphBackend, project: str, path: str, limit: int, test_patterns: tuple[str, ...] = ()
+    graph: GraphBackend,
+    project: str,
+    path: str,
+    limit: int,
+    test_patterns: tuple[str, ...] = (),
+    *,
+    view: View,
 ) -> dict[str, Any]:
     """Token-dense skeleton of everything under *path*, plus its scope boundary.
 
@@ -2725,7 +2832,7 @@ async def _analyze_module_summary(
 
     entity_limit = limit * _MODULE_SUMMARY_ENTITY_FACTOR
     edge_limit = entity_limit * _MODULE_SUMMARY_EDGE_FACTOR
-    raw = await graph.get_module_summary(project, path, entity_limit, edge_limit)
+    raw = await graph.get_module_summary(project, path, entity_limit, edge_limit, view=view)
 
     modules = raw["modules"]
     entities = _dedupe_entities(raw["entities"])

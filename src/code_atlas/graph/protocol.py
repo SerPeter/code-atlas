@@ -10,7 +10,8 @@ resolution, embeddings, search) — the handful of Memgraph/MAGE-specific calls
 part of this contract; callers that need those must branch on backend
 capability themselves (see ``server/analysis.py``'s communities guard).
 
-Like ``SearchGraph``/``GraphExecutor``, this Protocol is TYPE_CHECKING-only —
+Like ``SearchGraph``/``GraphExecutor``, this Protocol is TYPE_CHECKING-only (``View``,
+the read-scope value every query read takes, is the one runtime class here) —
 it exists purely for static structural typing, never for runtime isinstance
 checks. Modules that want to type a graph handle against this contract import
 it inside their own ``if TYPE_CHECKING:`` block.
@@ -18,12 +19,89 @@ it inside their own ``if TYPE_CHECKING:`` block.
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Collection, Mapping, Sequence
     from typing import Protocol
 
+
+def _frozen_map[V](items: Mapping[str, V]) -> Mapping[str, V]:
+    # Always copy: a MappingProxyType passed in may still front a dict its caller mutates.
+    return MappingProxyType(dict(items))
+
+
+@dataclass(frozen=True, slots=True)
+class View:
+    """Which part of the graph a query read answers from (ADR-0057).
+
+    Every query-tool read takes one, as a required keyword, so the type checker finds every
+    caller. A *base* view (``view is None``) is how every reader sees the graph today; an
+    *overlay* view answers for worktree ``view`` from its own nodes plus its ``bases``' nodes
+    outside the ``shadow`` set. Unlike the ``GraphBackend`` protocol below, this class exists
+    at runtime: callers build it.
+
+    The two mappings are read-only copies, so a View is immutable but **not hashable**:
+    ``__hash__`` is ``None``, so ``hash()`` refuses it up front. Nothing keys a dict by one.
+    """
+
+    __hash__ = None
+
+    view: str | None = None
+    """The overlay worktree this view answers for; ``None`` for a base view."""
+    projects: tuple[str, ...] = ()
+    """Search scope: own project (and monorepo subs), bases, ``_global``, extra vaults."""
+    code_projects: tuple[str, ...] = ()
+    """Analysis scope: own project and bases, without ``_global`` or vaults."""
+    bases: tuple[str, ...] = ()
+    """The base projects an overlay view reads through to."""
+    shadow: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
+    """``"<base project>|<file_path>"`` -> True for every base file the overlay replaces."""
+    hidden: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
+    """Project name -> True for every worktree project this view must not see."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shadow", _frozen_map(self.shadow))
+        object.__setattr__(self, "hidden", _frozen_map(self.hidden))
+
+    @property
+    def is_overlay(self) -> bool:
+        return self.view is not None
+
+    @property
+    def is_plain(self) -> bool:
+        """Nothing to filter: a read in this view must emit exactly today's query."""
+        return self.view is None and not self.shadow and not self.hidden
+
+    def params(self) -> dict[str, Any]:
+        """The view as Cypher parameters, under the one set of names every query uses."""
+        return {
+            "atlas_projects": list(self.projects),
+            "atlas_bases": list(self.bases),
+            "atlas_shadow_map": dict(self.shadow),
+            "atlas_hidden_map": dict(self.hidden),
+            "atlas_view": self.view,
+        }
+
+    def visible(self, project: str, file_path: str | None) -> bool:
+        """The node predicate in Python, for post-filters. Map semantics, as in Cypher: a node
+        without a ``file_path`` is never shadowed."""
+        if project in self.hidden:
+            return False
+        return file_path is None or f"{project}|{file_path}" not in self.shadow
+
+    @classmethod
+    def base(cls, projects: Sequence[str], code_projects: Sequence[str] | None = None) -> View:
+        """A base view over *projects*; *code_projects* defaults to the same list."""
+        return cls(
+            projects=tuple(projects),
+            code_projects=tuple(projects if code_projects is None else code_projects),
+        )
+
+
+if TYPE_CHECKING:
     from code_atlas.graph.client import (
         CallStats,
         EmbedChunkWrite,
@@ -354,6 +432,8 @@ if TYPE_CHECKING:
             limit: int = 20,
             project: str = "",
             projects: list[str] | None = None,
+            *,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def text_search(
@@ -363,6 +443,8 @@ if TYPE_CHECKING:
             limit: int = 20,
             project: str = "",
             projects: list[str] | None = None,
+            *,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def vector_search(
@@ -373,6 +455,8 @@ if TYPE_CHECKING:
             project: str = "",
             threshold: float = 0.0,
             projects: list[str] | None = None,
+            *,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def get_vector_index_info(self) -> list[dict[str, Any]]: ...
@@ -381,7 +465,7 @@ if TYPE_CHECKING:
 
         async def rebuild_vector_indices(self, dimension: int) -> None: ...
 
-        async def batch_call_stats(self, uids: list[str], *, top_n: int = 5) -> dict[str, CallStats]: ...
+        async def batch_call_stats(self, uids: list[str], *, top_n: int = 5, view: View) -> dict[str, CallStats]: ...
 
         # -- Analysis / diagram queries (server/analysis.py) ------------------
         #
@@ -395,13 +479,19 @@ if TYPE_CHECKING:
         # (MAGE Leiden clustering) is deliberately NOT part of this contract —
         # see server/analysis.py's _analyze_communities isinstance guard.
 
-        async def node_exists(self, uid: str) -> bool: ...
+        async def node_exists(self, uid: str, *, view: View) -> bool: ...
 
         # trace_path_between returns from_exists/to_exists/found/hop_count/hops
         # plus path_weight (product of the chosen path's CALLS edge weights;
         # used to break ties between equal-hop-count paths).
         async def trace_path_between(
-            self, from_uid: str, to_uid: str, max_depth: int, edge_types: tuple[str, ...]
+            self,
+            from_uid: str,
+            to_uid: str,
+            max_depth: int,
+            edge_types: tuple[str, ...],
+            *,
+            view: View,
         ) -> dict[str, Any]: ...
 
         # compute_blast_radius entries carry uid/name/qualified_name/label/
@@ -409,36 +499,69 @@ if TYPE_CHECKING:
         # ambiguous_only, confidence_score (best path's edge-weight product)
         # and test_only (reachable only through from_test CALLS edges).
         async def compute_blast_radius(
-            self, uid: str, direction_kind: str, edge_types: tuple[str, ...], max_depth: int
+            self,
+            uid: str,
+            direction_kind: str,
+            edge_types: tuple[str, ...],
+            max_depth: int,
+            *,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def get_structure_overview(
-            self, project: str, path: str, limit: int
+            self,
+            project: str,
+            path: str,
+            limit: int,
+            *,
+            view: View,
         ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_centrality_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]: ...
+        async def get_centrality_data(
+            self, project: str, path: str, limit: int, *, view: View
+        ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_module_import_edges(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]: ...
+        async def get_module_import_edges(
+            self, project: str, path: str, *, view: View
+        ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_dependency_external_counts(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]: ...
+        async def get_dependency_external_counts(
+            self, project: str, path: str, *, view: View
+        ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_quality_data(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]: ...
+        async def get_quality_data(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_patterns_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]: ...
+        async def get_patterns_data(
+            self, project: str, path: str, limit: int, *, view: View
+        ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_dead_code_candidates(self, project: str, path: str) -> list[dict[str, Any]]: ...
+        async def get_dead_code_candidates(self, project: str, path: str, *, view: View) -> list[dict[str, Any]]: ...
 
-        async def get_complexity_hotspots(self, project: str, path: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_complexity_hotspots(
+            self, project: str, path: str, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
         async def get_git_signals_data(
-            self, project: str, path: str, limit: int, bus_factor_threshold: int
+            self,
+            project: str,
+            path: str,
+            limit: int,
+            bus_factor_threshold: int,
+            *,
+            view: View,
         ) -> dict[str, list[dict[str, Any]]]: ...
 
-        async def get_diagram_packages(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]: ...
+        async def get_diagram_packages(
+            self, project: str, path: str, max_nodes: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_diagram_inheritance(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]: ...
+        async def get_diagram_inheritance(
+            self, project: str, path: str, max_nodes: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_diagram_module_detail(self, project: str, path: str, max_nodes: int) -> dict[str, Any] | None: ...
+        async def get_diagram_module_detail(
+            self, project: str, path: str, max_nodes: int, *, view: View
+        ) -> dict[str, Any] | None: ...
 
         # get_module_summary returns six record lists keyed
         # modules/entities/internal_edges/fan_in/fan_out/docs — everything
@@ -448,30 +571,44 @@ if TYPE_CHECKING:
         # are) rather than a fixed confidence/strategy pair, so new CALLS edge
         # properties surface without a backend change.
         async def get_module_summary(
-            self, project: str, path: str, limit: int, edge_limit: int
+            self,
+            project: str,
+            path: str,
+            limit: int,
+            edge_limit: int,
+            *,
+            view: View,
         ) -> dict[str, list[dict[str, Any]]]: ...
 
         # -- Context expansion / navigation (search/engine.py's expand_context) --
 
-        async def get_entity_by_uid(self, uid: str, label: str = "") -> dict[str, Any] | None: ...
+        async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None: ...
 
-        async def get_defining_parent(self, uid: str) -> dict[str, Any] | None: ...
+        async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None: ...
 
-        async def get_sibling_entities(self, uid: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]: ...
 
-        async def get_package_docstring(self, uid: str) -> str | None: ...
+        async def get_package_docstring(self, uid: str, *, view: View) -> str | None: ...
 
-        async def get_callers(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]: ...
+        async def get_callers(
+            self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_callees(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]: ...
+        async def get_callees(
+            self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_linked_docs(self, uid: str, label: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]: ...
 
         # -- get_node cascade / status queries (server/mcp.py, cli.py) -----------
 
-        async def get_node_exact_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_node_exact_matches(
+            self, name: str, label: str, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_node_partial_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_node_partial_matches(
+            self, name: str, label: str, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
         async def get_label_counts(self) -> dict[str, int]: ...
 

@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient, _bit_quantizable, _vec_table_ddl
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity
 from code_atlas.schema import NodeLabel, Visibility
 
@@ -112,7 +113,9 @@ class TestRankingIsExact:
             [(f"proj:mod.fn_{i}", _unit(a), f"h{i}") for i, a in enumerate(angles)], model="m"
         )
 
-        hits = await client.vector_search(_unit(0.0), label="Callable", limit=4, project="proj")
+        hits = await client.vector_search(
+            _unit(0.0), label="Callable", limit=4, project="proj", view=View.base(["proj"])
+        )
         got = [h["node"]["uid"] for h in hits]
         assert got == [f"proj:mod.fn_{i}" for i in range(4)], f"not in cosine order: {got}"
 
@@ -140,7 +143,9 @@ class TestRankingIsExact:
         await _raw(conn).execute("DELETE FROM nodes WHERE uid = 'proj:mod.fn_1'")
         await _raw(conn).commit()
 
-        hits = await client.vector_search(_unit(0.0), label="Callable", limit=5, project="proj")
+        hits = await client.vector_search(
+            _unit(0.0), label="Callable", limit=5, project="proj", view=View.base(["proj"])
+        )
         assert [h["node"]["uid"] for h in hits] == ["proj:mod.fn_0"]
 
 
@@ -160,7 +165,9 @@ class TestTheProbeMatchesTheStore:
         )
 
         for i, a in enumerate(angles):
-            hits = await client.vector_search(_unit(a), label="Callable", limit=1, project="proj")
+            hits = await client.vector_search(
+                _unit(a), label="Callable", limit=1, project="proj", view=View.base(["proj"])
+            )
             got = [h["node"]["uid"] for h in hits]
             assert got == [f"proj:mod.fn_{i}"], (
                 f"querying with the stored vector for fn_{i} returned {got} — the probe and the stored "
@@ -198,7 +205,9 @@ class TestTheRebuild:
             assert "bit[" in (await cur.fetchone())[0], "the float table was not rebuilt"
             await cur.close()
 
-            hits = await c.vector_search(_unit(0.0), label="Callable", limit=1, project="proj")
+            hits = await c.vector_search(
+                _unit(0.0), label="Callable", limit=1, project="proj", view=View.base(["proj"])
+            )
             assert [h["node"]["uid"] for h in hits] == ["proj:mod.fn_0"], (
                 "the rebuild dropped the vector instead of re-quantizing it — note it was "
                 "repopulated from nodes.embedding, so losing it here means losing it entirely"

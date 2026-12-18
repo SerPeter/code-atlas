@@ -38,7 +38,6 @@ from code_atlas.server.mcp import (
     IndexNotReadyError,
     _clamp_depth,
     _compact_node,
-    _default_scope_projects,
     _ensure_root,
     _file_uri_to_path,
     _maybe_update_root,
@@ -55,6 +54,7 @@ from code_atlas.server.mcp import (
     _register_traversal_tools,
     _resolve_hybrid_scope,
     _resolve_test_patterns,
+    _resolve_view,
     _with_staleness,
 )
 from code_atlas.settings import AtlasSettings, IndexSettings, SearchSettings, derive_project_name, find_git_root
@@ -354,7 +354,7 @@ class TestSearchLabelValidation:
 
 
 # ---------------------------------------------------------------------------
-# _default_scope_projects — default monorepo scope resolution (no DB needed)
+# _resolve_view — default monorepo scope resolution (no DB needed)
 # ---------------------------------------------------------------------------
 
 
@@ -370,7 +370,7 @@ class TestDefaultScopeProjects:
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
         root_name = derive_project_name(settings.project_root)
-        result = await _default_scope_projects(app)
+        result = list((await _resolve_view(app)).projects)
         assert result == [root_name]
 
     async def test_includes_sub_projects_and_excludes_unrelated(self, settings):
@@ -389,7 +389,7 @@ class TestDefaultScopeProjects:
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
-        result = await _default_scope_projects(app)
+        result = list((await _resolve_view(app)).projects)
         assert set(result) == {root_name, f"{root_name}/sub"}
 
     async def test_no_sub_projects_returns_root_only(self, settings):
@@ -401,7 +401,7 @@ class TestDefaultScopeProjects:
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
-        result = await _default_scope_projects(app)
+        result = list((await _resolve_view(app)).projects)
         assert result == [root_name]
 
     async def test_includes_extra_vaults_deduped(self, settings, tmp_path):
@@ -424,7 +424,7 @@ class TestDefaultScopeProjects:
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
-        result = await _default_scope_projects(app)
+        result = list((await _resolve_view(app)).projects)
         assert result == [root_name, f"{root_name}/sub", "global-vault"]
 
     async def test_falls_back_to_root_and_extra_vaults_when_get_project_status_fails(self, settings, tmp_path):
@@ -441,7 +441,7 @@ class TestDefaultScopeProjects:
         embed = EmbedClient(settings.embeddings, limiter=unpaced())
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
-        result = await _default_scope_projects(app)
+        result = list((await _resolve_view(app)).projects)
         assert result == [root_name, "global-vault"]
 
 
@@ -499,7 +499,8 @@ class TestResolveHybridScopeZeroMatch:
         app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
 
         resolved = await _resolve_hybrid_scope(app, "libs-*")
-        assert resolved == "libs-shared,libs-other"
+        assert resolved is not None
+        assert ",".join(resolved.projects) == "libs-shared,libs-other"
 
 
 class TestHybridSearchZeroMatchScope:
@@ -540,7 +541,7 @@ class TestTruncatedField:
     async def test_text_search_truncated_true_when_more_results_than_limit(self, settings):
         available = [{"node": {"uid": f"p:e{i}", "name": "e"}, "score": 1.0} for i in range(30)]
 
-        async def _fake_text_search(query, label="", limit=20, project="", projects=None):
+        async def _fake_text_search(query, label="", limit=20, project="", projects=None, *, view):
             return available[:limit]
 
         graph = AsyncMock(spec=GraphClient)
@@ -560,7 +561,7 @@ class TestTruncatedField:
     async def test_text_search_truncated_false_when_results_fit(self, settings):
         available = [{"node": {"uid": f"p:e{i}", "name": "e"}, "score": 1.0} for i in range(5)]
 
-        async def _fake_text_search(query, label="", limit=20, project="", projects=None):
+        async def _fake_text_search(query, label="", limit=20, project="", projects=None, *, view):
             return available[:limit]
 
         graph = AsyncMock(spec=GraphClient)
@@ -575,7 +576,7 @@ class TestTruncatedField:
     async def test_vector_search_truncated_true_when_more_results_than_limit(self, settings):
         available = [{"node": {"uid": f"p:e{i}", "name": "e"}, "similarity": 0.9} for i in range(30)]
 
-        async def _fake_vector_search(vector, label="", limit=20, project="", threshold=0.0, projects=None):
+        async def _fake_vector_search(vector, label="", limit=20, project="", threshold=0.0, projects=None, *, view):
             return available[:limit]
 
         graph = AsyncMock(spec=GraphClient)
@@ -673,7 +674,7 @@ class TestTruncatedField:
         """
         available = [{"node": {"uid": f"p:e{i}", "name": "e"}, "score": 1.0} for i in range(5000)]
 
-        async def _fake_text_search(query, label="", limit=20, project="", projects=None):
+        async def _fake_text_search(query, label="", limit=20, project="", projects=None, *, view):
             return available[:limit]
 
         graph = AsyncMock(spec=GraphClient)

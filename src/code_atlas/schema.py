@@ -10,6 +10,12 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TYPE_CHECKING, Final
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
+
+    from code_atlas.graph.protocol import View
 
 # Schema version — bump on every schema change that requires migration.
 SCHEMA_VERSION: int = 20
@@ -121,6 +127,45 @@ class RelType(StrEnum):
     CONTRADICTS = "CONTRADICTS"
     # Git-derived signals (Module <-> Module, out-of-band — see git_signals.py)
     CO_CHANGES_WITH = "CO_CHANGES_WITH"
+
+
+# Overlay edge types (ADR-0057). An edge a worktree overlay writes into its base keeps
+# the base type under this prefix -- ``OVL_CALLS`` -- so a reader outside that view never
+# matches it by type. Deliberately not ``RelType`` members: schema_info, the routing guard
+# and every ``for t in RelType`` loop would otherwise treat them as types of their own.
+OVERLAY_PREFIX: Final = "OVL_"
+
+
+def overlay_type(rel_type: str) -> str:
+    """The overlay twin of a base relationship type: ``CALLS`` -> ``OVL_CALLS``.
+
+    Refuses a type that is already an overlay type -- ``OVL_OVL_CALLS`` matches nothing,
+    and nothing would notice.
+    """
+    if rel_type.startswith(OVERLAY_PREFIX):
+        raise ValueError(f"{rel_type!r} is already an overlay type")
+    return OVERLAY_PREFIX + rel_type
+
+
+def base_type(rel_type: str) -> str:
+    """The base type of a relationship type: ``OVL_CALLS`` -> ``CALLS``; a base type is unchanged."""
+    return rel_type.removeprefix(OVERLAY_PREFIX)
+
+
+def _view_rel_types(types: Iterable[str], view: View) -> list[str]:
+    if not view.is_overlay:
+        return list(types)
+    return [t for base in types for t in (base, overlay_type(base))]
+
+
+def view_types(types: Iterable[str], view: View) -> str:
+    """A pattern's type alternation: ``CALLS|OVL_CALLS|...`` in an overlay view, ``CALLS|...`` otherwise."""
+    return "|".join(_view_rel_types(types, view))
+
+
+def view_type_list(types: Iterable[str], view: View) -> str:
+    """The same types as a Cypher list literal, for ``type(r) IN [...]``."""
+    return "[" + ", ".join(f"'{t}'" for t in _view_rel_types(types, view)) + "]"
 
 
 # ---------------------------------------------------------------------------

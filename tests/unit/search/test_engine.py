@@ -8,6 +8,7 @@ from typing import Any, ClassVar
 import pytest
 from pydantic import ValidationError
 
+from code_atlas.graph.protocol import View
 from code_atlas.search.engine import (
     CompactNode,
     ExpandedContext,
@@ -852,7 +853,7 @@ class _FakeGraphForContext:
     def __init__(self, package_docstring: str | None = "Parses source into entities.") -> None:
         self._package_docstring = package_docstring
 
-    async def get_entity_by_uid(self, uid: str, label: str = "") -> dict[str, Any] | None:
+    async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None:
         return {
             "uid": uid,
             "name": "target_fn",
@@ -861,22 +862,26 @@ class _FakeGraphForContext:
             "file_path": "pkg/mod.py",
         }
 
-    async def get_defining_parent(self, uid: str) -> dict[str, Any] | None:
+    async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None:
         return None
 
-    async def get_sibling_entities(self, uid: str, limit: int) -> list[dict[str, Any]]:
+    async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         return []
 
-    async def get_package_docstring(self, uid: str) -> str | None:
+    async def get_package_docstring(self, uid: str, *, view: View) -> str | None:
         return self._package_docstring
 
-    async def get_callers(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callers(
+        self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+    ) -> list[dict[str, Any]]:
         return []
 
-    async def get_callees(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callees(
+        self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+    ) -> list[dict[str, Any]]:
         return []
 
-    async def get_linked_docs(self, uid: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         return []
 
 
@@ -891,6 +896,7 @@ class TestExpandContextPackageContext:
             "proj:pkg.mod.target_fn",
             include_calls=False,
             include_docs=False,
+            view=View(),
         )
         assert result is not None
         assert result.package_context == "Parses source into entities."
@@ -902,6 +908,7 @@ class TestExpandContextPackageContext:
             "proj:pkg.mod.target_fn",
             include_calls=False,
             include_docs=False,
+            view=View(),
         )
         assert result is not None
         assert result.package_context == ""
@@ -928,18 +935,22 @@ class _FakeSearchGraph:
         self._vector_result = vector_result or []
         self._fail = fail or set()
 
-    async def graph_search(self, query: str, limit: int, projects: list[str] | None = None) -> list[dict[str, Any]]:
+    async def graph_search(
+        self, query: str, *, limit: int, projects: list[str] | None = None, view: View
+    ) -> list[dict[str, Any]]:
         if "graph" in self._fail:
             raise RuntimeError("graph channel boom")
         return self._graph_result
 
-    async def text_search(self, query: str, limit: int, projects: list[str] | None = None) -> list[dict[str, Any]]:
+    async def text_search(
+        self, query: str, *, limit: int, projects: list[str] | None = None, view: View
+    ) -> list[dict[str, Any]]:
         if "bm25" in self._fail:
             raise RuntimeError("bm25 channel boom")
         return self._text_result
 
     async def vector_search(
-        self, vector: list[float], limit: int, projects: list[str] | None = None
+        self, vector: list[float], *, limit: int, projects: list[str] | None = None, view: View
     ) -> list[dict[str, Any]]:
         if "vector" in self._fail:
             raise RuntimeError("vector channel boom")
@@ -962,7 +973,9 @@ class TestHybridSearchChannelStatus:
         """Vector requested but embed=None must be signalled, not silently dropped."""
         graph = _FakeSearchGraph()
         status: dict[str, str] = {}
-        await hybrid_search(graph, None, SearchSettings(), "find the auth handler function", channel_status=status)
+        await hybrid_search(
+            graph, None, SearchSettings(), "find the auth handler function", channel_status=status, view=View()
+        )
         assert status["vector"].startswith("unavailable")
         assert status["graph"] == "ok"
         assert status["bm25"] == "ok"
@@ -971,14 +984,18 @@ class TestHybridSearchChannelStatus:
         graph = _FakeSearchGraph()
         embed = _FakeEmbedClient(fail=True)
         status: dict[str, str] = {}
-        await hybrid_search(graph, embed, SearchSettings(), "find the auth handler function", channel_status=status)
+        await hybrid_search(
+            graph, embed, SearchSettings(), "find the auth handler function", channel_status=status, view=View()
+        )
         assert status["vector"].startswith("error")
 
     async def test_channel_error_recorded_on_search_failure(self):
         graph = _FakeSearchGraph(fail={"bm25"})
         embed = _FakeEmbedClient()
         status: dict[str, str] = {}
-        await hybrid_search(graph, embed, SearchSettings(), "find the auth handler function", channel_status=status)
+        await hybrid_search(
+            graph, embed, SearchSettings(), "find the auth handler function", channel_status=status, view=View()
+        )
         assert status["bm25"].startswith("error")
         assert status["graph"] == "ok"
         assert status["vector"] == "ok"
@@ -987,7 +1004,7 @@ class TestHybridSearchChannelStatus:
         """Omitting channel_status must not raise or change search behavior."""
         graph = _FakeSearchGraph()
         embed = _FakeEmbedClient()
-        results = await hybrid_search(graph, embed, SearchSettings(), "find the auth handler function")
+        results = await hybrid_search(graph, embed, SearchSettings(), "find the auth handler function", view=View())
         assert results == []
 
     async def test_vector_requested_only_and_unavailable_yields_no_silent_success(self):
@@ -1001,6 +1018,7 @@ class TestHybridSearchChannelStatus:
             "find the auth handler function",
             search_types=[SearchType.VECTOR],
             channel_status=status,
+            view=View(),
         )
         assert results == []
         assert status["vector"].startswith("unavailable")
