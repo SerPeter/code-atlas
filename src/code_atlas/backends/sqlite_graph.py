@@ -1745,6 +1745,10 @@ class SqliteGraphClient:
         await cur.close()
         return [{"n": _row_to_node(row)} for row in rows]
 
+    async def get_view_inputs(self, project: str) -> dict[str, Any] | None:  # noqa: ARG002
+        """Always None: the embedded backend holds no overlay (ADR-0057 §7)."""
+        return None
+
     async def get_project_git_hash(self, project_name: str) -> str | None:
         conn = await self._get_conn()
         cur = await conn.execute("SELECT props_json FROM nodes WHERE labels = 'Project' AND uid = ?", (project_name,))

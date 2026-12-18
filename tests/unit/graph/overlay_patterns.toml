@@ -96,6 +96,20 @@ reason = "Index metadata (SHOW INDEX INFO), no entity rows."
 method = "rebuild_vector_indices"
 reason = "DDL, not a read; listed because it sits in the Protocol's Search section."
 
+# --- Reads that apply the view in Python ------------------------------------------------
+# Their query is an index procedure call (text_search.search_all, vector_search.search)
+# whose rows are filtered afterwards, so an overlay view does not change the text sent.
+# Layer B holds them to the result instead: a shadowed row must come back in a base view
+# and be dropped in an overlay view.
+
+[[filtered_in_python]]
+method = "text_search"
+reason = "BM25 rows are fused across indices by rank, then scoped; the view filter joins the project filter there (plan PR2), with an escalation loop for shadowed rows."
+
+[[filtered_in_python]]
+method = "vector_search"
+reason = "A chunk row carries neither its parent's project nor its file, so visibility is decided after chunk resolution, inside the escalation (plan PR2)."
+
 # --- Ratchet: view-parameterised but not yet view-aware ----------------------------------
 # Every function with a `view` parameter whose query does not yet come from the view. The
 # view rules (typed patterns via view_types, T14 query form) skip these. Converting a read
@@ -105,35 +119,21 @@ reason = "DDL, not a read; listed because it sits in the Protocol's Search secti
 file = "graph/client.py"
 reason = "PR1a threaded the parameter only; the query is unchanged."
 functions = [
-    "GraphClient.batch_call_stats",
     "GraphClient.compute_blast_radius",
-    "GraphClient.get_callees",
-    "GraphClient.get_callers",
     "GraphClient.get_centrality_data",
     "GraphClient.get_complexity_hotspots",
     "GraphClient.get_dead_code_candidates",
-    "GraphClient.get_defining_parent",
     "GraphClient.get_dependency_external_counts",
     "GraphClient.get_diagram_inheritance",
     "GraphClient.get_diagram_module_detail",
     "GraphClient.get_diagram_packages",
-    "GraphClient.get_entity_by_uid",
     "GraphClient.get_git_signals_data",
-    "GraphClient.get_linked_docs",
     "GraphClient.get_module_import_edges",
     "GraphClient.get_module_summary",
-    "GraphClient.get_node_exact_matches",
-    "GraphClient.get_node_partial_matches",
-    "GraphClient.get_package_docstring",
     "GraphClient.get_patterns_data",
     "GraphClient.get_quality_data",
-    "GraphClient.get_sibling_entities",
     "GraphClient.get_structure_overview",
-    "GraphClient.graph_search",
-    "GraphClient.node_exists",
-    "GraphClient.text_search",
     "GraphClient.trace_path_between",
-    "GraphClient.vector_search",
 ]
 
 [[not_yet_view_aware]]
@@ -165,11 +165,4 @@ functions = [
     "fetch_first_hop_external",
     "generate_diagram",
     "trace_path",
-]
-
-[[not_yet_view_aware]]
-file = "server/mcp.py"
-reason = "PR1a threaded the parameter only; the query is unchanged."
-functions = [
-    "_enrich_with_calls",
 ]

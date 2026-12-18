@@ -16,7 +16,7 @@ import urllib.parse
 import urllib.request
 import warnings
 from contextlib import AsyncExitStack, asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -181,6 +181,8 @@ class AppContext:
     retry_move_after: float = field(default=0.0, repr=False)
     #: The (checkpoint, HEAD) whose stale details this session was already shown.
     stale_reported: tuple[str, str | None] | None = field(default=None, repr=False)
+    #: The last overlay view per scope, with what it was built from (`resolve_view`'s cache).
+    view_cache: dict[Any, tuple[Any, View]] = field(default_factory=dict, repr=False)
 
 
 # ---------------------------------------------------------------------------
@@ -1037,9 +1039,9 @@ async def _resolve_view(app: AppContext, project: str = "") -> View:
     (matching ``_resolve_hybrid_scope``'s explicit-scope branch).
     """
     if project:
-        return await resolve_view(app.graph, project, include_subs=False)
+        return await resolve_view(app.graph, project, include_subs=False, cache=app.view_cache)
     vaults = [v.project_name for v in app.settings.knowledge.extra_vaults]
-    return await resolve_view(app.graph, await _served_project(app), vaults=vaults)
+    return await resolve_view(app.graph, await _served_project(app), vaults=vaults, cache=app.view_cache)
 
 
 # ---------------------------------------------------------------------------
@@ -1297,7 +1299,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
             "Use offset to page beyond the first `limit` results."
         ),
     )
-    async def get_node(
+    async def get_node(  # noqa: PLR0912 -- one branch per cascade stage, plus the twin
         name: Annotated[str, Field(description="Entity name, qualified name, or uid to look up.")],
         label: Annotated[
             str,
@@ -1348,10 +1350,31 @@ def _register_node_tools(mcp: MCPServer) -> None:
         # One extra row to detect truncation past this page, padded when filtering is on
         # so discarded rows backfill from real candidates instead of under-delivering.
         peek = _padded_limit(page_end, test_patterns) + 1
+        view = await _resolve_view(app)
+        translated_from: str | None = None
 
         try:
             # Stage A: Exact matches (uid + exact name) — 1 RTT
-            exact = await app.graph.get_node_exact_matches(name, label, peek, view=View())
+            exact = await app.graph.get_node_exact_matches(name, label, peek, view=view)
+            twin = view.twin_uid(name) if view.is_overlay else None
+            # A base uid this worktree shadows answers as its twin (R5). The physical check
+            # tells "shadowed" from "no such uid", which then falls through to partial matching.
+            if (
+                twin is not None
+                and not any(r["n"]["uid"] == name for r in exact)
+                and await app.graph.node_exists(name, view=View())
+            ):
+                exact = [
+                    r
+                    for r in await app.graph.get_node_exact_matches(twin, label, peek, view=view)
+                    if r["n"]["uid"] == twin
+                ] + exact
+                if not exact:
+                    return _error(
+                        f"{name} was deleted or renamed in this worktree ({view.view})", code="DELETED_IN_WORKTREE"
+                    )
+                # The twin rows come first; with none, a same-named match is not a translation.
+                translated_from = name if exact[0]["n"]["uid"] == twin else None
             seen: dict[str, dict[str, Any]] = {}
             ordered_uids: list[str] = []
             for r in exact:
@@ -1372,7 +1395,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
             # found nothing — otherwise a single exact hit silently hides
             # same-named siblings (e.g. "_catchup" hiding "_catchup_vault").
             if len(seen) < page_end:
-                partial = await app.graph.get_node_partial_matches(name, label, peek, view=View())
+                partial = await app.graph.get_node_partial_matches(name, label, peek, view=view)
                 # Deduplicate by uid (keeping highest _match_score), skipping anything Stage A already has
                 partial_best: dict[str, dict[str, Any]] = {}
                 for r in partial:
@@ -1392,8 +1415,11 @@ def _register_node_tools(mcp: MCPServer) -> None:
 
         elapsed = (time.monotonic() - t0) * 1000
         ranked = _rank_results([_compact_node(r, detail=detail) for r in found])
-        await _enrich_with_calls(app.graph, ranked, detail=detail, view=View())
-        return await _with_staleness(app, _result(ranked, limit=page_end, query_ms=elapsed, total=total))
+        await _enrich_with_calls(app.graph, ranked, detail=detail, view=view)
+        result = _result(ranked, limit=page_end, query_ms=elapsed, total=total)
+        if translated_from is not None:
+            result["translated_from"] = translated_from
+        return await _with_staleness(app, result)
 
 
 # The degraded-backend note, computed once at startup and merged into every tool's
@@ -1676,7 +1702,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
             expanded = await expand_context(
                 app.graph,
                 uid,
-                view=View(),
+                view=await _resolve_view(app),
                 include_hierarchy=include_hierarchy,
                 include_calls=include_calls,
                 call_depth=call_depth,
@@ -1928,9 +1954,19 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> View | None:
         *app.settings.monorepo.always_include,
         *(v.project_name for v in app.settings.knowledge.extra_vaults),
     ]
-    expanded = expand_scope(scope, all_project_names, always_include)
+    served = await _resolve_view(app)
+    expanded = expand_scope(scope, all_project_names, always_include, hidden=served.hidden)
     if not expanded:
         return None
+    if served.is_overlay and served.view in expanded:
+        # The glob takes in this worktree: answer in its view, so the bases it reads
+        # through come with their shadow applied (R14). A project the scope names outright
+        # is kept (a glob never yields a hidden one), so it must not stay hidden either.
+        return replace(
+            served,
+            projects=tuple(dict.fromkeys([*expanded, *served.bases])),
+            hidden={p: True for p in served.hidden if p not in expanded},
+        )
     return View.base(expanded)
 
 
