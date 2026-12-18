@@ -493,6 +493,7 @@ async def _record_architecture_snapshot(
     a codebase that decayed — without the coverage the two are indistinguishable.
     """
     try:
+        from code_atlas.graph.protocol import View  # noqa: PLC0415
         from code_atlas.server.analysis import fetch_architecture_pairs  # noqa: PLC0415
         from code_atlas.server.architecture import analyse  # noqa: PLC0415
         from code_atlas.server.architecture_history import record, snapshot_from_metrics  # noqa: PLC0415
@@ -502,7 +503,7 @@ async def _record_architecture_snapshot(
         # near-empty direct Module->Module import edges, so its numbers were not
         # comparable to anything the page showed. The trend view's own guard
         # marks the definition switch "unclear" once, since the module count jumps.
-        source = await fetch_architecture_pairs(graph, project_name)
+        source = await fetch_architecture_pairs(graph, project_name, view=View.base([project_name]))
         edges = sorted(source.pairs)
         if not edges:
             return

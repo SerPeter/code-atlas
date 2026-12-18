@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from code_atlas.graph.protocol import View
 from code_atlas.search.embeddings import EmbedClient
 from code_atlas.search.ratelimit import unpaced
 from code_atlas.settings import AtlasSettings
@@ -293,7 +294,7 @@ class TestTEIIntegration:
         # Perform a vector search
         client = EmbedClient(tei_settings.embeddings, limiter=unpaced())
         query_vec = await client.embed_one("add two numbers")
-        results = await tei_graph_client.vector_search(query_vec, limit=5)
+        results = await tei_graph_client.vector_search(query_vec, limit=5, view=View())
         assert len(results) > 0, "Vector search should return at least one result"
         # Results are {"node": Node, "similarity": float}
         names = [r["node"]["name"] for r in results]

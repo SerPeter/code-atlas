@@ -101,6 +101,7 @@ from pathlib import Path  # noqa: E402
 
 from code_atlas.backends import use_queue  # noqa: E402
 from code_atlas.graph.client import GraphClient  # noqa: E402
+from code_atlas.graph.protocol import View  # noqa: E402
 from code_atlas.search.embeddings import EmbedClient  # noqa: E402
 from code_atlas.search.engine import SearchType, expand_context, hybrid_search  # noqa: E402
 from code_atlas.search.guidance import (  # noqa: E402
@@ -375,7 +376,7 @@ def _build_queries(
         queries.append(
             QuerySpec(
                 "hybrid_search",
-                lambda: hybrid_search(graph, embed, search_settings, "parse_file", limit=10),
+                lambda: hybrid_search(graph, embed, search_settings, "parse_file", limit=10, view=View()),
                 "search",
             )
         )
@@ -384,22 +385,22 @@ def _build_queries(
             QuerySpec(
                 "hybrid_search",
                 lambda: hybrid_search(
-                    graph, None, search_settings, "parse_file", limit=10, search_types=non_vector_types
+                    graph, None, search_settings, "parse_file", limit=10, search_types=non_vector_types, view=View()
                 ),
                 "search",
             )
         )
 
-    queries.append(QuerySpec("text_search", lambda: graph.text_search("EventBus", limit=10), "search"))
+    queries.append(QuerySpec("text_search", lambda: graph.text_search("EventBus", limit=10, view=View()), "search"))
 
     if sample_vector is not None:
         _vec = sample_vector  # capture for lambda
-        queries.append(QuerySpec("vector_search", lambda: graph.vector_search(_vec, limit=10), "search"))
+        queries.append(QuerySpec("vector_search", lambda: graph.vector_search(_vec, limit=10, view=View()), "search"))
 
     queries.append(QuerySpec("get_node", lambda: _get_node(graph, "GraphClient"), "search"))
 
     # --- Navigation tools ---
-    queries.append(QuerySpec("get_context", lambda: expand_context(graph, sample_uid), "navigation"))
+    queries.append(QuerySpec("get_context", lambda: expand_context(graph, sample_uid, view=View()), "navigation"))
     queries.append(
         QuerySpec(
             "cypher_query",
@@ -412,14 +413,14 @@ def _build_queries(
     queries.append(
         QuerySpec(
             "analyze_repo",
-            lambda: analyze_repo(graph, "structure", project_name, limit=20),
+            lambda: analyze_repo(graph, "structure", project_name, limit=20, view=View.base([project_name])),
             "analysis",
         )
     )
     queries.append(
         QuerySpec(
             "generate_diagram",
-            lambda: generate_diagram(graph, "packages", project_name, max_nodes=30),
+            lambda: generate_diagram(graph, "packages", project_name, max_nodes=30, view=View.base([project_name])),
             "analysis",
         )
     )

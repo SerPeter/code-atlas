@@ -5,8 +5,12 @@ No infrastructure required — these test pure functions and data structures.
 
 from __future__ import annotations
 
+from collections.abc import Hashable
+from types import MappingProxyType
+
 import pytest
 
+from code_atlas.graph.protocol import View
 from code_atlas.schema import (
     _CODE_LABELS,
     _DOC_LABELS,
@@ -23,6 +27,7 @@ from code_atlas.schema import (
     TEXT_INDICES,
     UNIQUE_CONSTRAINTS,
     NodeLabel,
+    base_type,
     generate_composite_index_ddl,
     generate_drop_redundant_marker_ddl,
     generate_drop_text_index_ddl,
@@ -32,8 +37,11 @@ from code_atlas.schema import (
     generate_text_index_ddl,
     generate_unique_constraint_ddl,
     generate_vector_index_ddl,
+    overlay_type,
     primary_label_expr,
     split_image_reference,
+    view_type_list,
+    view_types,
 )
 
 
@@ -315,3 +323,93 @@ class TestImageReferences:
         """`latest` is a real tag with real semantics. The file did not say it, and a
         DEPENDS_ON edge with no version still records the declaration."""
         assert split_image_reference("nginx") == ("nginx", "")
+
+
+class TestOverlayRelTypes:
+    """ADR-0057: overlay edges carry the base type under ``OVL_``, and a plain view never names them."""
+
+    def test_overlay_and_base_type_round_trip(self):
+        assert overlay_type("CALLS") == "OVL_CALLS"
+        assert base_type("OVL_CALLS") == "CALLS"
+        assert base_type("CALLS") == "CALLS"
+
+    def test_an_overlay_type_cannot_be_prefixed_twice(self):
+        """``OVL_OVL_CALLS`` would match nothing, silently."""
+        with pytest.raises(ValueError, match="already an overlay type"):
+            overlay_type("OVL_CALLS")
+
+    def test_a_plain_view_emits_todays_types(self):
+        view = View.base(["p"])
+        assert view_types(["CALLS", "IMPORTS"], view) == "CALLS|IMPORTS"
+        assert view_type_list(["CALLS", "IMPORTS"], view) == "['CALLS', 'IMPORTS']"
+
+    def test_an_overlay_view_adds_each_twin_after_its_base(self):
+        view = View(view="repo@br")
+        assert view_types(("CALLS", "IMPORTS"), view) == "CALLS|OVL_CALLS|IMPORTS|OVL_IMPORTS"
+        assert view_type_list(("CALLS",), view) == "['CALLS', 'OVL_CALLS']"
+
+
+class TestView:
+    def test_a_base_view_is_plain(self):
+        view = View.base(["repo", "repo/sub", "_global"], code_projects=["repo"])
+        assert view.projects == ("repo", "repo/sub", "_global")
+        assert view.code_projects == ("repo",)
+        assert view.is_plain
+        assert not view.is_overlay
+
+    def test_code_projects_default_to_projects(self):
+        assert View.base(["a", "b"]).code_projects == ("a", "b")
+
+    @pytest.mark.parametrize(
+        "view",
+        [View(view="repo@br"), View(hidden={"repo@other": True}), View(shadow={"repo|a.py": True})],
+    )
+    def test_anything_to_filter_makes_a_view_not_plain(self, view):
+        assert not view.is_plain
+
+    def test_params_use_the_one_set_of_names_as_plain_values(self):
+        view = View(
+            view="repo@br",
+            projects=("repo@br", "repo"),
+            bases=("repo",),
+            shadow={"repo|a.py": True},
+            hidden={"repo@other": True},
+        )
+        assert view.params() == {
+            "atlas_projects": ["repo@br", "repo"],
+            "atlas_bases": ["repo"],
+            "atlas_shadow_map": {"repo|a.py": True},
+            "atlas_hidden_map": {"repo@other": True},
+            "atlas_view": "repo@br",
+        }
+        # The driver gets plain containers, never the read-only proxies.
+        assert type(view.params()["atlas_shadow_map"]) is dict
+
+    def test_visible_mirrors_the_cypher_map_lookups(self):
+        view = View(view="repo@br", shadow={"repo|a.py": True}, hidden={"repo@other": True})
+        assert not view.visible("repo", "a.py")
+        assert view.visible("repo", "b.py")
+        assert view.visible("repo@br", "a.py")
+        assert not view.visible("repo@other", "b.py")
+        # A null file_path makes a null map key, and a null key is never shadowed.
+        assert view.visible("repo", None)
+
+    def test_the_mappings_are_read_only_copies(self):
+        shadow = {"repo|a.py": True}
+        view = View(shadow=shadow)
+        shadow["repo|b.py"] = True
+        assert "repo|b.py" not in view.shadow
+        with pytest.raises(TypeError):
+            view.shadow["repo|c.py"] = True  # ty: ignore[invalid-assignment]
+
+    def test_a_read_only_mapping_passed_in_is_copied_too(self):
+        """A proxy still fronts its caller's dict; keeping it would let the view change after construction."""
+        hidden = {"repo@other": True}
+        view = View(hidden=MappingProxyType(hidden))
+        hidden.clear()
+        assert not view.is_plain
+
+    def test_a_view_refuses_hashing_up_front(self):
+        assert not isinstance(View(), Hashable)
+        with pytest.raises(TypeError, match="View"):
+            hash(View())

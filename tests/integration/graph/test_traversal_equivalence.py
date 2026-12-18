@@ -43,6 +43,7 @@ from hypothesis import strategies as st
 from neo4j.exceptions import ClientError
 
 from code_atlas.graph.client import _DEFAULT_EDGE_WEIGHT, _LIMITED_QUERY_ORDER, _direct_call_lines, _format_path_hops
+from code_atlas.graph.protocol import View
 from code_atlas.schema import NodeLabel, RelType, primary_label_expr
 
 if TYPE_CHECKING:
@@ -393,7 +394,7 @@ async def _compare_all(
     for direction in ("out", "in"):
         ctx = f"blast {direction} from {s} depth={depth} types={edge_types}"
         ref = await ref_compute_blast_radius(client, s, direction, edge_types, depth)
-        got = await client.compute_blast_radius(s, direction, edge_types, depth)
+        got = await client.compute_blast_radius(s, direction, edge_types, depth, view=View())
         _assert_blast_equal(ref, got, ctx)
         _coverage_events(ref)
 
@@ -401,19 +402,21 @@ async def _compare_all(
         t = _uid(target)
         ctx = f"trace {s} -> {t} depth={depth} types={edge_types}"
         ref_t = await ref_trace_path_between(client, s, t, depth, edge_types)
-        got_t = await client.trace_path_between(s, t, depth, edge_types)
+        got_t = await client.trace_path_between(s, t, depth, edge_types, view=View())
         _assert_trace_equal(ref_t, got_t, nodes, edges, s, t, edge_types, ctx)
         if ref_t["found"] and currently_in_test_context():
             event(f"trace found, {min(ref_t['hop_count'], 3)}{'+' if ref_t['hop_count'] >= 3 else ''} hops")
 
     ctx = f"callers of {s} label={label!r} depth={depth} limit={limit}"
     ref_callers = await ref_get_callers(client, s, label, depth, limit)
-    _assert_nodes_equal(ref_callers, await client.get_callers(s, label, depth, limit), ctx)
+    _assert_nodes_equal(ref_callers, await client.get_callers(s, label, depth, limit, view=View()), ctx)
     if len(ref_callers) == limit and currently_in_test_context():
         event("callers cut by LIMIT")
     ctx = f"callees of {s} label={label!r} depth={depth} limit={limit}"
     _assert_nodes_equal(
-        await ref_get_callees(client, s, label, depth, limit), await client.get_callees(s, label, depth, limit), ctx
+        await ref_get_callees(client, s, label, depth, limit),
+        await client.get_callees(s, label, depth, limit, view=View()),
+        ctx,
     )
 
 
@@ -520,7 +523,7 @@ def _calls(src: int, dst: int, weight: float | None = None, **props: Any) -> Edg
 
 async def _blast_both(client: GraphClient, uid: str, direction: str, types: tuple[str, ...], depth: int) -> dict:
     ref = await ref_compute_blast_radius(client, uid, direction, types, depth)
-    got = await client.compute_blast_radius(uid, direction, types, depth)
+    got = await client.compute_blast_radius(uid, direction, types, depth, view=View())
     _assert_blast_equal(ref, got, f"blast {direction} {uid} depth={depth}")
     return {r["uid"]: r for r in got}
 
@@ -617,7 +620,7 @@ async def test_trace_breaks_equal_length_ties_by_weight(graph_client: GraphClien
     types = (RelType.CALLS.value,)
     for depth in (1, 2, 3, 4):
         ref = await ref_trace_path_between(graph_client, _uid(0), _uid(4), depth, types)
-        got = await graph_client.trace_path_between(_uid(0), _uid(4), depth, types)
+        got = await graph_client.trace_path_between(_uid(0), _uid(4), depth, types, view=View())
         _assert_trace_equal(ref, got, nodes, edges, _uid(0), _uid(4), types, f"trace depth={depth}")
         if depth == 1:
             assert got["found"] is False
@@ -729,15 +732,15 @@ async def test_callers_and_callees_cut_in_order(graph_client: GraphClient) -> No
                     ctx = f"{uid} label={label!r} depth={depth} limit={limit}"
                     _assert_nodes_equal(
                         await ref_get_callers(graph_client, uid, label, depth, limit),
-                        await graph_client.get_callers(uid, label, depth, limit),
+                        await graph_client.get_callers(uid, label, depth, limit, view=View()),
                         f"callers {ctx}",
                     )
                     _assert_nodes_equal(
                         await ref_get_callees(graph_client, uid, label, depth, limit),
-                        await graph_client.get_callees(uid, label, depth, limit),
+                        await graph_client.get_callees(uid, label, depth, limit, view=View()),
                         f"callees {ctx}",
                     )
-    callers = await graph_client.get_callers(_uid(0), "", 5, 8)
+    callers = await graph_client.get_callers(_uid(0), "", 5, 8, view=View())
     assert _uid(3) not in [n["uid"] for n in callers]
     assert _uid(6) in [n["uid"] for n in callers]
 
@@ -752,9 +755,9 @@ async def test_a_stored_weight_outside_the_range_fails_the_query(graph_client: G
     await _write_graph(graph_client, nodes, edges)
     types = (RelType.CALLS.value,)
     with pytest.raises(ClientError, match=r"edge weight outside \(0, 1\]"):
-        await graph_client.compute_blast_radius(_uid(0), "out", types, 2)
+        await graph_client.compute_blast_radius(_uid(0), "out", types, 2, view=View())
     with pytest.raises(ClientError, match=r"edge weight outside \(0, 1\]"):
-        await graph_client.trace_path_between(_uid(0), _uid(2), 3, types)
+        await graph_client.trace_path_between(_uid(0), _uid(2), 3, types, view=View())
 
 
 async def test_missing_endpoints(graph_client: GraphClient) -> None:
@@ -764,8 +767,8 @@ async def test_missing_endpoints(graph_client: GraphClient) -> None:
     types = (RelType.CALLS.value,)
     for a, b in ((_uid(0), "nope"), ("nope", _uid(1)), (_uid(1), _uid(0)), (_uid(0), _uid(0))):
         ref = await ref_trace_path_between(graph_client, a, b, 3, types)
-        got = await graph_client.trace_path_between(a, b, 3, types)
+        got = await graph_client.trace_path_between(a, b, 3, types, view=View())
         assert got == ref, f"trace {a} -> {b}: reference={ref!r} implementation={got!r}"
-    assert await graph_client.compute_blast_radius("nope", "out", types, 3) == []
-    assert await graph_client.get_callers("nope", "", 3, 5) == []
-    assert await graph_client.get_callees("nope", "", 3, 5) == []
+    assert await graph_client.compute_blast_radius("nope", "out", types, 3, view=View()) == []
+    assert await graph_client.get_callers("nope", "", 3, 5, view=View()) == []
+    assert await graph_client.get_callees("nope", "", 3, 5, view=View()) == []

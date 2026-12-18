@@ -29,6 +29,7 @@ from code_atlas.backends import QueueConnections, create_event_bus, create_graph
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.backends.sqlite_queue import SqliteEventBus
 from code_atlas.cli import app
+from code_atlas.graph.protocol import View
 from code_atlas.search.ratelimit import unpaced
 from code_atlas.server.mcp import AppContext, create_mcp_server
 from code_atlas.settings import AtlasSettings, BackendSettings, EmbeddingSettings, derive_project_name
@@ -471,12 +472,12 @@ class TestBodyChangeGate:
             dimension-probe call to the provider."""
             _write(root, "work.py", self._source(new_body))
             _git(root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", "edit")
-            rows = await b.graph.get_node_exact_matches("worker", "", 5)
+            rows = await b.graph.get_node_exact_matches("worker", "", 5, view=View())
             uid = rows[0]["n"]["uid"]
             before = (await b.graph.read_embed_hashes([uid]))[uid][0]
             await index_project(settings, b.graph, b.bus, limiter=unpaced(), drain_timeout_s=60)  # ty: ignore[invalid-argument-type]
             after = (await b.graph.read_embed_hashes([uid]))[uid][0]
-            rows = await b.graph.get_node_exact_matches("worker", "", 5)
+            rows = await b.graph.get_node_exact_matches("worker", "", 5, view=View())
             return after != before, rows[0]["n"].get("source") or ""
 
         with stub_provider(8):

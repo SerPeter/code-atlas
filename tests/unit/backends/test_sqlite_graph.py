@@ -10,6 +10,7 @@ import aiosqlite
 import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
 from code_atlas.parsing.detectors import PropertyEnrichment
 from code_atlas.schema import (
@@ -121,7 +122,7 @@ class TestUpsertRoundTrip:
         assert result.added == ["mod.my_func"]
         assert await client.count_entities("proj") == 1
 
-        found = await client.graph_search("my_func", project="proj")
+        found = await client.graph_search("my_func", project="proj", view=View.base(["proj"]))
         assert len(found) == 1
         assert found[0]["node"]["uid"] == "proj:mod.my_func"
         assert found[0]["node"]["docstring"] == "A test function."
@@ -187,7 +188,9 @@ class TestVectorSearch:
                 ]
             )
 
-            results = await client.vector_search([0.9, 0.1, 0.0, 0.0], project="proj", limit=5)
+            results = await client.vector_search(
+                [0.9, 0.1, 0.0, 0.0], project="proj", limit=5, view=View.base(["proj"])
+            )
 
             assert len(results) == 2
             assert results[0]["node"]["uid"] == "proj:mod.close_func"
@@ -219,7 +222,7 @@ class TestTextSearch:
         unrelated = _entity("compute_stats", "mod.compute_stats", docstring="Compute aggregate statistics.")
         await client.upsert_file_entities("proj", "mod.py", [target, unrelated], [])
 
-        results = await client.text_search("frobnicate", project="proj", limit=5)
+        results = await client.text_search("frobnicate", project="proj", limit=5, view=View.base(["proj"]))
 
         assert len(results) >= 1
         assert results[0]["node"]["uid"] == "proj:mod.frobnicate"
@@ -229,7 +232,7 @@ class TestTextSearch:
         entity = _entity("my_func", "mod.my_func", docstring="Nothing special.")
         await client.upsert_file_entities("proj", "mod.py", [entity], [])
 
-        results = await client.text_search("zzz_nonexistent_term", project="proj")
+        results = await client.text_search("zzz_nonexistent_term", project="proj", view=View.base(["proj"]))
 
         assert results == []
 
@@ -243,7 +246,7 @@ class TestCommunitiesGuard:
     async def test_communities_analysis_returns_unsupported_error(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
 
-        result = await _analyze_communities(client, "proj", "", 10)
+        result = await _analyze_communities(client, "proj", "", 10, view=View.base(["proj"]))
 
         # Assert the contract, not the prose: the exact wording explains WHY the
         # backend cannot run it, and that reason has already changed once (it was
@@ -306,8 +309,8 @@ class TestNodeExists:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
 
-        assert await client.node_exists("proj:mod.f") is True
-        assert await client.node_exists("proj:mod.missing") is False
+        assert await client.node_exists("proj:mod.f", view=View()) is True
+        assert await client.node_exists("proj:mod.missing", view=View()) is False
 
 
 class TestTracePathBetween:
@@ -322,7 +325,7 @@ class TestTracePathBetween:
             client, "proj:mod.b", "proj:mod.c", "CALLS", {"confidence": "resolved", "strategy": "import"}
         )
 
-        result = await client.trace_path_between("proj:mod.a", "proj:mod.c", 6, ("CALLS",))
+        result = await client.trace_path_between("proj:mod.a", "proj:mod.c", 6, ("CALLS",), view=View())
 
         assert result["from_exists"] is True
         assert result["to_exists"] is True
@@ -336,7 +339,7 @@ class TestTracePathBetween:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("a", "mod.a")], [])
 
-        result = await client.trace_path_between("proj:mod.a", "proj:mod.missing", 6, ("CALLS",))
+        result = await client.trace_path_between("proj:mod.a", "proj:mod.missing", 6, ("CALLS",), view=View())
 
         assert result["from_exists"] is True
         assert result["to_exists"] is False
@@ -349,7 +352,7 @@ class TestTracePathBetween:
         await _insert_edge(client, "proj:mod.a", "proj:mod.b", "CALLS")
         await _insert_edge(client, "proj:mod.b", "proj:mod.c", "CALLS")
 
-        result = await client.trace_path_between("proj:mod.a", "proj:mod.c", 1, ("CALLS",))
+        result = await client.trace_path_between("proj:mod.a", "proj:mod.c", 1, ("CALLS",), view=View())
 
         assert result["found"] is False
 
@@ -365,7 +368,7 @@ class TestComputeBlastRadius:
         await _insert_edge(client, "proj:mod.ambiguous_caller", "proj:mod.target", "CALLS", {"confidence": "ambiguous"})
 
         # direction_kind "in" == callers (incoming edges, matching blast_radius's _BLAST_DIRECTIONS)
-        results = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS",), 3)
+        results = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS",), 3, view=View())
 
         by_uid = {r["uid"]: r for r in results}
         assert by_uid["proj:mod.resolved_caller"]["ambiguous_only"] is False
@@ -376,7 +379,7 @@ class TestComputeBlastRadius:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("solo", "mod.solo")], [])
 
-        results = await client.compute_blast_radius("proj:mod.solo", "out", ("CALLS",), 3)
+        results = await client.compute_blast_radius("proj:mod.solo", "out", ("CALLS",), 3, view=View())
 
         assert results == []
 
@@ -399,7 +402,7 @@ class TestGetStructureOverview:
             [ParsedRelationship(from_qualified_name="proj:pkg.mod", rel_type=RelType.IMPORTS, to_name="requests")],
         )
 
-        data = await client.get_structure_overview("proj", "", 20)
+        data = await client.get_structure_overview("proj", "", 20, view=View.base(["proj"]))
 
         label_counts = {r["label"] for r in data["counts"]}
         assert {"Module", "Callable", "Package", "ExternalPackage"} <= label_counts
@@ -416,7 +419,7 @@ class TestGetStructureOverview:
         await client.upsert_file_entities("proj", "pkg/in_scope/a.py", [in_scope], [])
         await client.upsert_file_entities("proj", "pkg/out_scope/b.py", [out_scope], [])
 
-        data = await client.get_structure_overview("proj", "pkg/in_scope", 20)
+        data = await client.get_structure_overview("proj", "pkg/in_scope", 20, view=View.base(["proj"]))
 
         assert sum(r["cnt"] for r in data["counts"]) == 1
 
@@ -428,7 +431,7 @@ class TestGetCentralityData:
         await client.upsert_file_entities("proj", "mod.py", [hub, caller, leaf], [])
         await _insert_edge(client, "proj:mod.caller", "proj:mod.hub", "CALLS")
 
-        data = await client.get_centrality_data("proj", "", 20)
+        data = await client.get_centrality_data("proj", "", 20, view=View.base(["proj"]))
 
         assert "mod.hub" in {r["qn"] for r in data["hubs"]}
         leaf_qns = {r["qn"] for r in data["leaves"]}
@@ -445,7 +448,7 @@ class TestGetModuleImportEdges:
         await client.upsert_file_entities("proj", "pkg/b.py", [mod_b], [])
         await _insert_edge(client, "proj:pkg.a", "proj:pkg.b", "IMPORTS")
 
-        data = await client.get_module_import_edges("proj", "")
+        data = await client.get_module_import_edges("proj", "", view=View.base(["proj"]))
 
         assert ("pkg.a", "pkg.b") in [(r["from_mod"], r["to_mod"]) for r in data["direct"]]
         # file_path rides along so generate_diagram can locate the module on disk
@@ -463,7 +466,7 @@ class TestGetModuleImportEdges:
         await client.upsert_file_entities("proj", "pkg/b.py", [mod_b, helper], defines)
         await _insert_edge(client, "proj:pkg.a", "proj:pkg.b.helper", "IMPORTS")
 
-        data = await client.get_module_import_edges("proj", "")
+        data = await client.get_module_import_edges("proj", "", view=View.base(["proj"]))
 
         assert ("pkg.a", "pkg.b") in [(r["from_mod"], r["to_mod"]) for r in data["indirect"]]
         # file_path rides along so generate_diagram can locate the module on disk
@@ -485,7 +488,7 @@ class TestGetDependencyExternalCounts:
             ],
         )
 
-        data = await client.get_dependency_external_counts("proj", "")
+        data = await client.get_dependency_external_counts("proj", "", view=View.base(["proj"]))
 
         pkg_counts = {r["package"]: r["cnt"] for r in data["ext_packages"]}
         sym_counts = {r["package"]: r["cnt"] for r in data["ext_symbols"]}
@@ -508,7 +511,7 @@ class TestGetQualityData:
 
         # Scoped to pkg/a only — must still see the inbound edge from out-of-scope pkg.b
         # (either-side match), matching GraphClient.get_quality_data's fan-in requirement.
-        data = await client.get_quality_data("proj", "pkg/a")
+        data = await client.get_quality_data("proj", "pkg/a", view=View.base(["proj"]))
 
         assert data["entities"] == [{"module": "pkg.a", "file_path": "pkg/a.py", "entity_count": 1}]
         assert ("pkg.b", "pkg.a") in [(r["from_mod"], r["to_mod"]) for r in data["direct"]]
@@ -534,7 +537,7 @@ class TestGetPatternsData:
         # ExternalSymbol does not exist until imports resolve), same as IMPORTS above.
         await client.resolve_inherits("proj", [r for r in rels if r.rel_type == RelType.INHERITS])
 
-        data = await client.get_patterns_data("proj", "", 20)
+        data = await client.get_patterns_data("proj", "", 20, view=View.base(["proj"]))
 
         assert data["inheritance"] == [
             {"child": "Child", "child_qn": "mod.Child", "parent": "Base", "parent_qn": "mod.Base"}
@@ -547,7 +550,7 @@ class TestGetPatternsData:
         undocumented = _entity("bare_fn", "mod.bare_fn", visibility=Visibility.PRIVATE)
         await client.upsert_file_entities("proj", "mod.py", [documented, undocumented], [])
 
-        data = await client.get_patterns_data("proj", "", 20)
+        data = await client.get_patterns_data("proj", "", 20, view=View.base(["proj"]))
 
         vis_counts = {r["visibility"]: r["cnt"] for r in data["visibility"]}
         assert vis_counts == {"public": 1, "private": 1}
@@ -562,7 +565,7 @@ class TestGetPatternsData:
         )
         await client.upsert_file_entities("proj", "mod.py", [handler, target], [rel])
 
-        data = await client.get_patterns_data("proj", "", 20)
+        data = await client.get_patterns_data("proj", "", 20, view=View.base(["proj"]))
 
         assert data["detected_patterns"] == [
             {"pattern_type": "HANDLES_ROUTE", "name": "handle_x", "qn": "mod.handle_x", "target_name": "Target"}
@@ -579,7 +582,7 @@ class TestGetDeadCodeCandidates:
         await client.upsert_file_entities("proj", "mod.py", [dead, called, caller, dunder], [])
         await _insert_edge(client, "proj:mod.caller_fn", "proj:mod.called_fn", "CALLS")
 
-        candidates = await client.get_dead_code_candidates("proj", "")
+        candidates = await client.get_dead_code_candidates("proj", "", view=View.base(["proj"]))
 
         names = {c["name"] for c in candidates}
         assert "dead_fn" in names
@@ -610,7 +613,7 @@ class TestGetComplexityHotspots:
         )
         await client.upsert_file_entities("proj", "mod.py", [small, big], [])
 
-        hotspots = await client.get_complexity_hotspots("proj", "", 20)
+        hotspots = await client.get_complexity_hotspots("proj", "", 20, view=View.base(["proj"]))
 
         assert [h["name"] for h in hotspots] == ["big", "small"]
         assert hotspots[0]["loc_span"] == 104
@@ -637,7 +640,7 @@ class TestGetGitSignalsData:
         )
         await _insert_edge(client, "proj:pkg.a", "proj:pkg.b", "CO_CHANGES_WITH", {"count": 4})
 
-        data = await client.get_git_signals_data("proj", "", 20, 1)
+        data = await client.get_git_signals_data("proj", "", 20, 1, view=View.base(["proj"]))
 
         hotspot_counts = {r["qn"]: r["commit_count"] for r in data["hotspots"]}
         assert hotspot_counts == {"pkg.a": 10, "pkg.b": 5}
@@ -665,7 +668,7 @@ class TestWriteGitFileSignals:
         )
 
         assert matched == 2
-        data = await client.get_git_signals_data("proj", "", 20, 5)
+        data = await client.get_git_signals_data("proj", "", 20, 5, view=View.base(["proj"]))
         by_qn = {r["qn"]: r for r in data["hotspots"]}
         assert by_qn["pkg.a"]["commit_count"] == 10
         assert by_qn["pkg.a"]["author_count"] == 2
@@ -694,7 +697,7 @@ class TestWriteCoChangeEdges:
         )
 
         assert created == 1
-        data = await client.get_git_signals_data("proj", "", 20, 5)
+        data = await client.get_git_signals_data("proj", "", 20, 5, view=View.base(["proj"]))
         assert data["co_change"] == [
             {"a_qn": "pkg.a", "a_path": "pkg/a.py", "b_qn": "pkg.b", "b_path": "pkg/b.py", "count": 4}
         ]
@@ -710,7 +713,7 @@ class TestWriteCoChangeEdges:
         created_again = await client.write_co_change_edges("proj", [{"a": "pkg/a.py", "b": "pkg/b.py", "cnt": 9}])
 
         assert created_again == 1
-        data = await client.get_git_signals_data("proj", "", 20, 5)
+        data = await client.get_git_signals_data("proj", "", 20, 5, view=View.base(["proj"]))
         assert len(data["co_change"]) == 1
         assert data["co_change"][0]["count"] == 9
 
@@ -728,7 +731,7 @@ class TestGetDiagramPackages:
         await client.merge_package_node("proj", "pkg", "pkg", "pkg/")
         await client.create_contains_edge("proj:pkg", "proj:pkg.mod")
 
-        records = await client.get_diagram_packages("proj", "", 30)
+        records = await client.get_diagram_packages("proj", "", 30, view=View.base(["proj"]))
 
         assert records == [
             {
@@ -752,7 +755,7 @@ class TestGetDiagramInheritance:
         # ExternalSymbol does not exist until imports resolve), same as IMPORTS above.
         await client.resolve_inherits("proj", [rel])
 
-        records = await client.get_diagram_inheritance("proj", "", 30)
+        records = await client.get_diagram_inheritance("proj", "", 30, view=View.base(["proj"]))
 
         assert records == [
             {
@@ -791,7 +794,7 @@ class TestGetDiagramModuleDetail:
         # ExternalSymbol does not exist until imports resolve), same as IMPORTS above.
         await client.resolve_inherits("proj", [r for r in rels if r.rel_type == RelType.INHERITS])
 
-        detail = await client.get_diagram_module_detail("proj", "pkg/mod", 30)
+        detail = await client.get_diagram_module_detail("proj", "pkg/mod", 30, view=View.base(["proj"]))
 
         assert detail is not None
         assert detail["module"]["qn"] == "pkg.mod"
@@ -806,7 +809,7 @@ class TestGetDiagramModuleDetail:
     async def test_no_matching_module_returns_none(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
 
-        detail = await client.get_diagram_module_detail("proj", "nonexistent/path", 30)
+        detail = await client.get_diagram_module_detail("proj", "nonexistent/path", 30, view=View.base(["proj"]))
 
         assert detail is None
 
@@ -822,17 +825,17 @@ class TestGetEntityByUid:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
 
-        node = await client.get_entity_by_uid("proj:mod.f")
+        node = await client.get_entity_by_uid("proj:mod.f", view=View())
         assert node is not None
         assert node["uid"] == "proj:mod.f"
-        assert await client.get_entity_by_uid("proj:mod.missing") is None
+        assert await client.get_entity_by_uid("proj:mod.missing", view=View()) is None
 
     async def test_label_mismatch_returns_none(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
 
-        assert await client.get_entity_by_uid("proj:mod.f", label="TypeDef") is None
-        assert await client.get_entity_by_uid("proj:mod.f", label="Callable") is not None
+        assert await client.get_entity_by_uid("proj:mod.f", label="TypeDef", view=View()) is None
+        assert await client.get_entity_by_uid("proj:mod.f", label="Callable", view=View()) is not None
 
 
 class TestGetDefiningParentAndSiblings:
@@ -851,14 +854,14 @@ class TestGetDefiningParentAndSiblings:
         ]
         await client.upsert_file_entities("proj", "mod.py", [parent, m1, m2], rels)
 
-        p = await client.get_defining_parent("proj:mod.MyClass.m1")
+        p = await client.get_defining_parent("proj:mod.MyClass.m1", view=View())
         assert p is not None
         assert p["uid"] == "proj:mod.MyClass"
 
-        siblings = await client.get_sibling_entities("proj:mod.MyClass.m1", 10)
+        siblings = await client.get_sibling_entities("proj:mod.MyClass.m1", 10, view=View())
         assert {s["uid"] for s in siblings} == {"proj:mod.MyClass.m2"}
 
-        assert await client.get_defining_parent("proj:mod.MyClass") is None
+        assert await client.get_defining_parent("proj:mod.MyClass", view=View()) is None
 
 
 class TestGetPackageDocstring:
@@ -879,13 +882,13 @@ class TestGetPackageDocstring:
         ]
         await client.upsert_file_entities("proj", "pkg/mod.py", [module, cls, method], rels)
 
-        assert await client.get_package_docstring("proj:pkg.mod.MyClass.method") == "Module docs."
+        assert await client.get_package_docstring("proj:pkg.mod.MyClass.method", view=View()) == "Module docs."
 
     async def test_no_enclosing_module_returns_none(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
 
-        assert await client.get_package_docstring("proj:mod.f") is None
+        assert await client.get_package_docstring("proj:mod.f", view=View()) is None
 
 
 class TestGetCallersAndCallees:
@@ -896,10 +899,10 @@ class TestGetCallersAndCallees:
         await _insert_edge(client, "proj:mod.a", "proj:mod.b", "CALLS")
         await _insert_edge(client, "proj:mod.b", "proj:mod.c", "CALLS")
 
-        callers = await client.get_callers("proj:mod.c", "", 2, 10)
+        callers = await client.get_callers("proj:mod.c", "", 2, 10, view=View())
         assert {r["uid"] for r in callers} == {"proj:mod.a", "proj:mod.b"}
 
-        callees = await client.get_callees("proj:mod.a", "", 2, 10)
+        callees = await client.get_callees("proj:mod.a", "", 2, 10, view=View())
         assert {r["uid"] for r in callees} == {"proj:mod.b", "proj:mod.c"}
 
     async def test_label_mismatch_on_target_returns_empty(self, client: SqliteGraphClient) -> None:
@@ -908,7 +911,7 @@ class TestGetCallersAndCallees:
         await client.upsert_file_entities("proj", "mod.py", [a, b], [])
         await _insert_edge(client, "proj:mod.a", "proj:mod.b", "CALLS")
 
-        assert await client.get_callers("proj:mod.b", "TypeDef", 1, 10) == []
+        assert await client.get_callers("proj:mod.b", "TypeDef", 1, 10, view=View()) == []
 
 
 class TestGetLinkedDocs:
@@ -926,7 +929,7 @@ class TestGetLinkedDocs:
             {"link_type": "anchor", "stale": False, "anchor_hash": "h1"},
         )
 
-        docs = await client.get_linked_docs("proj:mod.f", "", 10)
+        docs = await client.get_linked_docs("proj:mod.f", "", 10, view=View())
 
         assert len(docs) == 1
         assert docs[0]["node"]["uid"] == "proj:note:doc"
@@ -940,10 +943,10 @@ class TestGetNodeExactMatches:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("my_func", "mod.my_func")], [])
 
-        by_uid = await client.get_node_exact_matches("proj:mod.my_func", "", 5)
+        by_uid = await client.get_node_exact_matches("proj:mod.my_func", "", 5, view=View())
         assert any(r["n"]["uid"] == "proj:mod.my_func" for r in by_uid)
 
-        by_name = await client.get_node_exact_matches("my_func", "", 5)
+        by_name = await client.get_node_exact_matches("my_func", "", 5, view=View())
         assert any(r["n"]["uid"] == "proj:mod.my_func" for r in by_name)
 
 
@@ -952,7 +955,7 @@ class TestGetNodePartialMatches:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("target_fn", "pkg.mod.target_fn")], [])
 
-        results = await client.get_node_partial_matches("target_fn", "", 5)
+        results = await client.get_node_partial_matches("target_fn", "", 5, view=View())
 
         # The uid can legitimately appear in more than one branch (here: both the
         # suffix and contains branches) — callers (mcp.py's get_node) dedupe by
@@ -1150,7 +1153,7 @@ class TestResolveConfigRefs:
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
         await client.resolve_config_refs("proj", [_env_ref("proj:mod.f", "DATABASE_URL")])
 
-        hits = await client.text_search("DATABASE_URL", project="proj")
+        hits = await client.text_search("DATABASE_URL", project="proj", view=View.base(["proj"]))
 
         assert [h["node"]["uid"] for h in hits] == ["env/DATABASE_URL"]
 
@@ -1202,7 +1205,7 @@ class TestGcOrphanedReferenceNodes:
 
         await client.gc_orphaned_reference_nodes()
 
-        assert await client.text_search("GONE") == []
+        assert await client.text_search("GONE", view=View()) == []
 
     async def test_survives_while_one_of_two_referrers_remains(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
@@ -1253,7 +1256,7 @@ class TestLikeMetacharacters:
             [],
         )
 
-        found = await client.graph_search("get_node", project="proj")
+        found = await client.graph_search("get_node", project="proj", view=View.base(["proj"]))
 
         assert {r["node"]["name"] for r in found} == {"get_node"}, "`_` matched any character"
 
@@ -1266,7 +1269,7 @@ class TestLikeMetacharacters:
             [],
         )
 
-        found = await client.graph_search("%", project="proj")
+        found = await client.graph_search("%", project="proj", view=View.base(["proj"]))
 
         assert found == [], "a bare `%` matched every node in the project"
 
@@ -1280,7 +1283,7 @@ class TestLikeMetacharacters:
             [],
         )
 
-        found = await client.get_node_partial_matches("do_thing", "", 20)
+        found = await client.get_node_partial_matches("do_thing", "", 20, view=View())
 
         assert {r["n"]["name"] for r in found} == {"do_thing"}
 
@@ -1289,8 +1292,10 @@ class TestLikeMetacharacters:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("get_node", "mod.get_node")], [])
 
-        assert len(await client.graph_search("get_node", project="proj")) == 1
-        assert len(await client.graph_search("t_no", project="proj")) == 1, "substring search still works"
+        assert len(await client.graph_search("get_node", project="proj", view=View.base(["proj"]))) == 1
+        assert len(await client.graph_search("t_no", project="proj", view=View.base(["proj"]))) == 1, (
+            "substring search still works"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1330,7 +1335,7 @@ class TestStructuralEdgesAreResolved:
         await client.ensure_schema()
         await self._seed(client)
 
-        entries = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS", "USES_TYPE"), 3)
+        entries = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS", "USES_TYPE"), 3, view=View())
         by_uid = {e["uid"]: e for e in entries}
 
         assert by_uid["proj:mod.structural_caller"]["ambiguous_only"] is False
@@ -1341,7 +1346,7 @@ class TestStructuralEdgesAreResolved:
         await client.ensure_schema()
         await self._seed(client)
 
-        entries = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS", "USES_TYPE"), 3)
+        entries = await client.compute_blast_radius("proj:mod.target", "in", ("CALLS", "USES_TYPE"), 3, view=View())
         by_uid = {e["uid"]: e for e in entries}
 
         assert by_uid["proj:mod.guessing_caller"]["ambiguous_only"] is True
@@ -1366,7 +1371,7 @@ class TestDeadCodeExclusions:
         await client.upsert_file_entities("proj", "mod.py", entities, [])
 
     async def _dead(self, client: SqliteGraphClient) -> set[str]:
-        return {r["name"] for r in await client.get_dead_code_candidates("proj", "")}
+        return {r["name"] for r in await client.get_dead_code_candidates("proj", "", view=View.base(["proj"]))}
 
     async def test_a_referenced_callable_is_alive(self, client: SqliteGraphClient) -> None:
         """REFERENCES is proof of life: handed to a registry, the framework calls it."""
@@ -1636,7 +1641,7 @@ class TestExternalPackageVersionsLiveOnTheDependencyEdge:
         await _seed_importer(client, "app", "requests", "loguru")
         await client.update_external_package_versions("app", {"pypi/requests": "2.31.0"})
 
-        rows = (await client.get_structure_overview("app", "", 20))["external_deps"]
+        rows = (await client.get_structure_overview("app", "", 20, view=View.base(["app"])))["external_deps"]
 
         by_name = {r["package"]: r for r in rows}
         assert by_name["requests"] == {
@@ -1675,7 +1680,7 @@ class TestExternalPackageVersionsLiveOnTheDependencyEdge:
         await client.update_external_package_versions("app", {"pypi/requests": "2.31.0"})
         await _insert_edge(client, "lib", "app:ext/pypi/requests", "DEPENDS_ON", {"version": "2.28.0"})
 
-        rows = (await client.get_structure_overview("app", "", 20))["external_deps"]
+        rows = (await client.get_structure_overview("app", "", 20, view=View.base(["app"])))["external_deps"]
 
         assert rows == [{"package": "requests", "ecosystem": ECOSYSTEM_PYPI, "version": "2.31.0", "imported_by": 1}]
 

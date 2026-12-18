@@ -128,8 +128,21 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import CoroutineType
 
+    from code_atlas.graph.protocol import View
     from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
     from code_atlas.parsing.detectors import PropertyEnrichment
+
+
+def _require_plain(view: View) -> None:
+    """Refuse a view this backend cannot answer (ADR-0057).
+
+    This backend implements no overlay or hidden-project filtering, so every read here
+    answers the plain view and nothing else. Loud rather than ignored: a filtered view answered unfiltered is a wrong
+    answer that looks right.
+    """
+    if not view.is_plain:
+        raise ValueError(f"the SQLite backend answers only a plain view, not {view!r}")
+
 
 _VEC_LABEL_VALUES: frozenset[str] = frozenset(lbl.value for lbl in _EMBEDDABLE_LABELS)
 _TEXT_LABEL_VALUES: frozenset[str] = frozenset(lbl.value for lbl in _TEXT_SEARCHABLE_LABELS)
@@ -3742,8 +3755,16 @@ class SqliteGraphClient:
     # -- Search -------------------------------------------------------------------
 
     async def graph_search(
-        self, query: str, label: str = "", limit: int = 20, project: str = "", projects: list[str] | None = None
+        self,
+        query: str,
+        label: str = "",
+        limit: int = 20,
+        project: str = "",
+        projects: list[str] | None = None,
+        *,
+        view: View,
     ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         filter_projects = projects if projects is not None else ([project] if project else None)
         label_clause = "AND labels = ?" if label else ""
@@ -3808,8 +3829,16 @@ class SqliteGraphClient:
         return [{"node": node, "score": score} for node, score in results[:limit]]
 
     async def text_search(
-        self, query: str, label: str = "", limit: int = 20, project: str = "", projects: list[str] | None = None
+        self,
+        query: str,
+        label: str = "",
+        limit: int = 20,
+        project: str = "",
+        projects: list[str] | None = None,
+        *,
+        view: View,
     ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         filter_projects = projects if projects is not None else ([project] if project else None)
         indices = [f"text_{label.lower()}"] if label else [spec.name for spec in TEXT_INDICES]
@@ -3850,7 +3879,10 @@ class SqliteGraphClient:
         project: str = "",
         threshold: float = 0.0,
         projects: list[str] | None = None,
+        *,
+        view: View,
     ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         filter_projects = projects if projects is not None else ([project] if project else None)
         specs = [
@@ -4077,7 +4109,8 @@ class SqliteGraphClient:
                 await conn.execute(stmt)
         await conn.commit()
 
-    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5) -> dict[str, CallStats]:
+    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5, view: View) -> dict[str, CallStats]:
+        _require_plain(view)
         if not uids:
             return {}
         conn = await self._get_conn()
@@ -4126,7 +4159,8 @@ class SqliteGraphClient:
     # match the Cypher versions exactly so server/analysis.py's downstream
     # Python shaping/aggregation logic is identical for both backends.
 
-    async def node_exists(self, uid: str) -> bool:
+    async def node_exists(self, uid: str, *, view: View) -> bool:
+        _require_plain(view)
         conn = await self._get_conn()
         cur = await conn.execute("SELECT 1 FROM nodes WHERE uid = ?", (uid,))
         row = await cur.fetchone()
@@ -4192,8 +4226,15 @@ class SqliteGraphClient:
         return path
 
     async def trace_path_between(
-        self, from_uid: str, to_uid: str, max_depth: int, edge_types: tuple[str, ...]
+        self,
+        from_uid: str,
+        to_uid: str,
+        max_depth: int,
+        edge_types: tuple[str, ...],
+        *,
+        view: View,
     ) -> dict[str, Any]:
+        _require_plain(view)
         conn = await self._get_conn()
         cur = await conn.execute("SELECT uid FROM nodes WHERE uid IN (?, ?)", (from_uid, to_uid))
         found_uids = {r[0] for r in await cur.fetchall()}
@@ -4332,8 +4373,15 @@ class SqliteGraphClient:
         return reached
 
     async def compute_blast_radius(
-        self, uid: str, direction_kind: str, edge_types: tuple[str, ...], max_depth: int
+        self,
+        uid: str,
+        direction_kind: str,
+        edge_types: tuple[str, ...],
+        max_depth: int,
+        *,
+        view: View,
     ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         src_col, dst_col = ("from_uid", "to_uid") if direction_kind == "out" else ("to_uid", "from_uid")
 
@@ -4375,7 +4423,10 @@ class SqliteGraphClient:
             )
         return results
 
-    async def get_structure_overview(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_structure_overview(
+        self, project: str, path: str, limit: int, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("file_path", path)
@@ -4446,7 +4497,10 @@ class SqliteGraphClient:
 
         return {"counts": counts_raw, "packages": pkg_raw, "largest_modules": largest_raw, "external_deps": ext_raw}
 
-    async def get_centrality_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_centrality_data(
+        self, project: str, path: str, limit: int, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("n.file_path", path)
@@ -4547,12 +4601,16 @@ class SqliteGraphClient:
         await cur.close()
         return {"direct": direct_raw, "indirect": indirect_raw}
 
-    async def get_module_import_edges(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("m1.file_path", path)
         return await self._module_import_edges(conn, project, clause, extra)
 
-    async def get_dependency_external_counts(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_dependency_external_counts(
+        self, project: str, path: str, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("src.file_path", path)
@@ -4583,7 +4641,8 @@ class SqliteGraphClient:
 
         return {"ext_packages": ext_pkg_raw, "ext_symbols": ext_sym_raw}
 
-    async def get_quality_data(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_quality_data(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("m.file_path", path)
@@ -4603,7 +4662,10 @@ class SqliteGraphClient:
 
         return {"entities": entity_raw, "direct": edges["direct"], "indirect": edges["indirect"]}
 
-    async def get_patterns_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_patterns_data(
+        self, project: str, path: str, limit: int, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("child.file_path", path)
@@ -4673,7 +4735,8 @@ class SqliteGraphClient:
             "detected_patterns": pattern_raw,
         }
 
-    async def get_dead_code_candidates(self, project: str, path: str) -> list[dict[str, Any]]:
+    async def get_dead_code_candidates(self, project: str, path: str, *, view: View) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("file_path", path)
         # Mirrors GraphClient.get_dead_code_candidates: the kind gate keeps
@@ -4729,7 +4792,8 @@ class SqliteGraphClient:
             {"name": r[0], "qn": r[1], "label": r[2], "kind": r[3], "file_path": r[4], "line_start": r[5]} for r in rows
         ]
 
-    async def get_complexity_hotspots(self, project: str, path: str, limit: int) -> list[dict[str, Any]]:
+    async def get_complexity_hotspots(self, project: str, path: str, limit: int, *, view: View) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("file_path", path)
         cur = await conn.execute(
@@ -4759,8 +4823,15 @@ class SqliteGraphClient:
         ]
 
     async def get_git_signals_data(
-        self, project: str, path: str, limit: int, bus_factor_threshold: int
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        bus_factor_threshold: int,
+        *,
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("file_path", path)
@@ -4817,7 +4888,10 @@ class SqliteGraphClient:
 
         return {"hotspots": hotspots_raw, "bus_factor": bus_factor_raw, "co_change": co_change_raw}
 
-    async def get_diagram_packages(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]:
+    async def get_diagram_packages(
+        self, project: str, path: str, max_nodes: int, *, view: View
+    ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("child.file_path", path)
         cur = await conn.execute(
@@ -4835,7 +4909,10 @@ class SqliteGraphClient:
             for r in rows
         ]
 
-    async def get_diagram_inheritance(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]:
+    async def get_diagram_inheritance(
+        self, project: str, path: str, max_nodes: int, *, view: View
+    ) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("child.file_path", path)
         cur = await conn.execute(
@@ -4853,7 +4930,10 @@ class SqliteGraphClient:
             for r in rows
         ]
 
-    async def get_diagram_module_detail(self, project: str, path: str, max_nodes: int) -> dict[str, Any] | None:
+    async def get_diagram_module_detail(
+        self, project: str, path: str, max_nodes: int, *, view: View
+    ) -> dict[str, Any] | None:
+        _require_plain(view)
         conn = await self._get_conn()
         clause, extra = _prefix_clause("file_path", path)
         cur = await conn.execute(
@@ -4914,8 +4994,15 @@ class SqliteGraphClient:
         return {"module": mod, "entities": entities, "methods": methods, "inherits": inherits}
 
     async def get_module_summary(
-        self, project: str, path: str, limit: int, edge_limit: int
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        edge_limit: int,
+        *,
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
+        _require_plain(view)
         conn = await self._get_conn()
 
         clause, extra = _prefix_clause("file_path", path)
@@ -5062,7 +5149,8 @@ class SqliteGraphClient:
         await cur.close()
         return row is not None
 
-    async def get_entity_by_uid(self, uid: str, label: str = "") -> dict[str, Any] | None:
+    async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None:
+        _require_plain(view)
         conn = await self._get_conn()
         label_clause = " AND labels = ?" if label else ""
         params: list[Any] = [uid, *([label] if label else [])]
@@ -5071,7 +5159,8 @@ class SqliteGraphClient:
         await cur.close()
         return _row_to_node(row) if row else None
 
-    async def get_defining_parent(self, uid: str) -> dict[str, Any] | None:
+    async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None:
+        _require_plain(view)
         conn = await self._get_conn()
         cur = await conn.execute(
             f"SELECT {_node_columns('p')} FROM edges e JOIN nodes p ON p.uid = e.from_uid "
@@ -5082,7 +5171,8 @@ class SqliteGraphClient:
         await cur.close()
         return _row_to_node(row) if row else None
 
-    async def get_sibling_entities(self, uid: str, limit: int) -> list[dict[str, Any]]:
+    async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         cur = await conn.execute(
             f"SELECT {_node_columns('s')} FROM edges e1 "
@@ -5095,10 +5185,11 @@ class SqliteGraphClient:
         await cur.close()
         return [_row_to_node(r) for r in rows]
 
-    async def get_package_docstring(self, uid: str) -> str | None:
+    async def get_package_docstring(self, uid: str, *, view: View) -> str | None:
         """Walks up the DEFINES chain up to 3 hops, mirroring Cypher's ``[:DEFINES*1..3]``
         variable-length pattern (no native equivalent over the flat ``edges`` table).
         """
+        _require_plain(view)
         conn = await self._get_conn()
         current = uid
         for _ in range(3):
@@ -5117,11 +5208,14 @@ class SqliteGraphClient:
             current = parent_uid
         return None
 
-    async def get_callers(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callers(
+        self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+    ) -> list[dict[str, Any]]:
         """Mirror of ``GraphClient.get_callers``. The ORDER BY is the conformance
         requirement (ATL-192): a BFS returns its reachable set in traversal order, which
         is not the order Memgraph's expansion produces, so an unordered LIMIT makes the
         two backends disagree about *which* callers a truncated answer contains."""
+        _require_plain(view)
         conn = await self._get_conn()
         if not await self._label_matches(conn, uid, label):
             return []
@@ -5139,8 +5233,11 @@ class SqliteGraphClient:
         await cur.close()
         return [_row_to_node(r) for r in rows]
 
-    async def get_callees(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callees(
+        self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+    ) -> list[dict[str, Any]]:
         """Mirror of ``GraphClient.get_callees`` — see ``get_callers`` for the ORDER BY."""
+        _require_plain(view)
         conn = await self._get_conn()
         if not await self._label_matches(conn, uid, label):
             return []
@@ -5158,7 +5255,8 @@ class SqliteGraphClient:
         await cur.close()
         return [_row_to_node(r) for r in rows]
 
-    async def get_linked_docs(self, uid: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
+        _require_plain(view)
         conn = await self._get_conn()
         if not await self._label_matches(conn, uid, label):
             return []
@@ -5184,12 +5282,13 @@ class SqliteGraphClient:
 
     # -- get_node cascade / status queries (server/mcp.py, cli.py) ------------
 
-    async def get_node_exact_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_node_exact_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Mirror of ``GraphClient.get_node_exact_matches``.
 
         Only the second branch is ordered (ATL-192), matching the Cypher: ``uid`` is the
         primary key, so its LIMIT can never cut anything.
         """
+        _require_plain(view)
         conn = await self._get_conn()
         label_clause = " AND labels = ?" if label else ""
         label_params = [label] if label else []
@@ -5210,12 +5309,13 @@ class SqliteGraphClient:
         results.extend({"n": _row_to_node(r)} for r in rows)
         return results
 
-    async def get_node_partial_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_node_partial_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Mirror of ``GraphClient.get_node_partial_matches``.
 
         ``score`` ranks the three branches against each other; the ORDER BY ranks within
         one, which is what each branch's LIMIT actually cuts on (ATL-192).
         """
+        _require_plain(view)
         conn = await self._get_conn()
         label_clause = " AND labels = ?" if label else ""
         label_params = [label] if label else []

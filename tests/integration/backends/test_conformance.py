@@ -32,6 +32,7 @@ import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.graph.client import EmbedChunkWrite
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
 from code_atlas.schema import (
     ECOSYSTEM_DOCKER,
@@ -599,7 +600,7 @@ class TestSharedSurfaceAgrees:
     async def test_node_exists(self, both):
         mg, lite = both
         for uid in (f"{PROJECT}:mod.caller", f"{PROJECT}:mod.absent"):
-            assert await mg.node_exists(uid) == await lite.node_exists(uid)
+            assert await mg.node_exists(uid, view=View()) == await lite.node_exists(uid, view=View())
 
     async def test_find_entity_uids(self, both):
         """Same answer, and a present name mixed with an absent one in one call.
@@ -624,7 +625,7 @@ class TestSharedSurfaceAgrees:
     async def test_get_entity_by_uid(self, both):
         mg, lite = both
         uid = f"{PROJECT}:mod.caller"
-        a, b = await mg.get_entity_by_uid(uid), await lite.get_entity_by_uid(uid)
+        a, b = await mg.get_entity_by_uid(uid, view=View()), await lite.get_entity_by_uid(uid, view=View())
         assert (a is None) == (b is None)
         assert a["name"] == b["name"]
         assert a["qualified_name"] == b["qualified_name"]
@@ -639,14 +640,14 @@ class TestSharedSurfaceAgrees:
 
     async def test_get_node_exact_matches(self, both):
         mg, lite = both
-        assert _uids(await mg.get_node_exact_matches("caller", "", 10)) == _uids(
-            await lite.get_node_exact_matches("caller", "", 10)
+        assert _uids(await mg.get_node_exact_matches("caller", "", 10, view=View())) == _uids(
+            await lite.get_node_exact_matches("caller", "", 10, view=View())
         )
 
     async def test_get_node_partial_matches(self, both):
         mg, lite = both
-        assert _uids(await mg.get_node_partial_matches("call", "", 10)) == _uids(
-            await lite.get_node_partial_matches("call", "", 10)
+        assert _uids(await mg.get_node_partial_matches("call", "", 10, view=View())) == _uids(
+            await lite.get_node_partial_matches("call", "", 10, view=View())
         )
 
     async def test_get_project_file_paths(self, both):
@@ -657,11 +658,11 @@ class TestSharedSurfaceAgrees:
         mg, lite = both
         callee = f"{PROJECT}:mod.callee"
         caller = f"{PROJECT}:mod.caller"
-        assert _uids(await mg.get_callers(callee, "Callable", 1, 10)) == _uids(
-            await lite.get_callers(callee, "Callable", 1, 10)
+        assert _uids(await mg.get_callers(callee, "Callable", 1, 10, view=View())) == _uids(
+            await lite.get_callers(callee, "Callable", 1, 10, view=View())
         )
-        assert _uids(await mg.get_callees(caller, "Callable", 1, 10)) == _uids(
-            await lite.get_callees(caller, "Callable", 1, 10)
+        assert _uids(await mg.get_callees(caller, "Callable", 1, 10, view=View())) == _uids(
+            await lite.get_callees(caller, "Callable", 1, 10, view=View())
         )
 
     async def test_read_embed_hashes(self, both):
@@ -727,7 +728,11 @@ class TestSharedSurfaceAgrees:
         assert await mg.clear_embeddings_for_uids([doomed]) == await lite.clear_embeddings_for_uids([doomed]) == 1
         assert await mg.read_embed_hashes([kept, doomed]) == await lite.read_embed_hashes([kept, doomed])
         # The node itself survives on both: excluded from embeddings is not unindexed.
-        assert _uid_of(await mg.get_entity_by_uid(doomed)) == _uid_of(await lite.get_entity_by_uid(doomed)) == doomed
+        assert (
+            _uid_of(await mg.get_entity_by_uid(doomed, view=View()))
+            == _uid_of(await lite.get_entity_by_uid(doomed, view=View()))
+            == doomed
+        )
         # Idempotent on both, and honest about it — the count is what the sweep logs.
         assert await mg.clear_embeddings_for_uids([doomed]) == await lite.clear_embeddings_for_uids([doomed]) == 0
 
@@ -785,11 +790,11 @@ class TestSharedSurfaceAgrees:
 
         a = {
             r["package"]: (r["version"], r["imported_by"])
-            for r in (await mg.get_structure_overview(PROJECT, "", 20))["external_deps"]
+            for r in (await mg.get_structure_overview(PROJECT, "", 20, view=View.base([PROJECT])))["external_deps"]
         }
         b = {
             r["package"]: (r["version"], r["imported_by"])
-            for r in (await lite.get_structure_overview(PROJECT, "", 20))["external_deps"]
+            for r in (await lite.get_structure_overview(PROJECT, "", 20, view=View.base([PROJECT])))["external_deps"]
         }
         assert a == {"requests": ("2.31.0", 1), "loguru": (None, 1)}
         assert a == b, f"only in memgraph: {a.items() - b.items()}; only in sqlite: {b.items() - a.items()}"
@@ -844,11 +849,13 @@ class TestSharedSurfaceAgrees:
 
             overview = {
                 (r["package"], r["ecosystem"]): r["version"]
-                for r in (await client.get_structure_overview(project, "", 20))["external_deps"]
+                for r in (await client.get_structure_overview(project, "", 20, view=View.base([project])))[
+                    "external_deps"
+                ]
             }
             assert overview == {("redis", "docker"): "7", ("redis", "pypi"): "~=7.1"}, (label, overview)
 
-            counts = await client.get_dependency_external_counts(project, "")
+            counts = await client.get_dependency_external_counts(project, "", view=View.base([project]))
             by_key = {(r["package"], r["ecosystem"]): r["cnt"] for r in counts["ext_packages"]}
             assert by_key == {("redis", "docker"): 1, ("redis", "pypi"): 1}, (label, by_key)
 
@@ -1166,15 +1173,15 @@ class TestTheDefectsThatMotivatedThis:
             assert written == 2
 
         for client, label in ((mg, "memgraph"), (lite, "sqlite")):
-            known = await client.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.known")
+            known = await client.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.known", view=View())
             assert known is not None, f"{label}: the stub write lost a node the resolver had minted"
             assert known["signature"] == "def known(a: int) -> str", f"{label}: no signature"
             assert known["package"] == "pkgstub", f"{label}: the upsert lost the package link"
             versions = await client.get_stubbed_package_versions("stub_proj")
             assert versions == {"pypi/pkgstub": "1.0"}, f"{label}: {versions}"
 
-        a = await mg.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.unknown")
-        b = await lite.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.unknown")
+        a = await mg.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.unknown", view=View())
+        b = await lite.get_entity_by_uid("stub_proj:ext/pypi/pkgstub.unknown", view=View())
         assert a is not None, "memgraph: an entrypoint nobody imported was not created"
         assert b is not None, "sqlite: an entrypoint nobody imported was not created"
         assert a["docstring"] == b["docstring"]
@@ -1202,7 +1209,7 @@ class TestTheDefectsThatMotivatedThis:
             await client.upsert_external_stubs("stub_v", "pypi/movingpkg", new, version="2.5", source="source")
 
         for client, label in ((mg, "movingpkg/memgraph"), (lite, "movingpkg/sqlite")):
-            node = await client.get_entity_by_uid("stub_v:ext/pypi/movingpkg.api")
+            node = await client.get_entity_by_uid("stub_v:ext/pypi/movingpkg.api", view=View())
             assert node is not None
             assert node["signature"] == "def api(added: bool) -> None", f"{label}: stale signature survived"
             assert await client.get_stubbed_package_versions("stub_v") == {"pypi/movingpkg": "2.5"}, label
@@ -1296,8 +1303,8 @@ class TestTheDefectsThatMotivatedThis:
         """`_` matched any character, so searching `weird_name` also returned
         `weirdXname`. Both backends must now agree that it does not."""
         mg, lite = both
-        a = _uids(await mg.graph_search("weird_name", project=PROJECT, limit=20))
-        b = _uids(await lite.graph_search("weird_name", project=PROJECT, limit=20))
+        a = _uids(await mg.graph_search("weird_name", project=PROJECT, limit=20, view=View.base([PROJECT])))
+        b = _uids(await lite.graph_search("weird_name", project=PROJECT, limit=20, view=View.base([PROJECT])))
         assert a == b
         assert f"{PROJECT}:mod.weirdXname" not in b
 
@@ -1314,10 +1321,10 @@ class TestTheDefectsThatMotivatedThis:
         limit = 5
 
         cases = {
-            "get_callers": (lambda c: c.get_callers(target, "", 1, limit), limit),
-            "get_callees": (lambda c: c.get_callees(target, "", 1, limit), limit),
-            "get_node_exact_matches": (lambda c: c.get_node_exact_matches("dupe", "", limit), limit),
-            "get_node_partial_matches": (lambda c: c.get_node_partial_matches("edge", "", limit), limit),
+            "get_callers": (lambda c: c.get_callers(target, "", 1, limit, view=View()), limit),
+            "get_callees": (lambda c: c.get_callees(target, "", 1, limit, view=View()), limit),
+            "get_node_exact_matches": (lambda c: c.get_node_exact_matches("dupe", "", limit, view=View()), limit),
+            "get_node_partial_matches": (lambda c: c.get_node_partial_matches("edge", "", limit, view=View()), limit),
         }
         for name, (call, expected) in cases.items():
             a = _ranked_uids(await call(mg))
@@ -1332,9 +1339,9 @@ class TestTheDefectsThatMotivatedThis:
         and those two failures want telling apart."""
         target = f"{LIMITED_PROJECT}:mod.edge_target"
         for client in self._both(limited_both):
-            first = _ranked_uids(await client.get_callers(target, "", 1, 5))
+            first = _ranked_uids(await client.get_callers(target, "", 1, 5, view=View()))
             for _ in range(3):
-                assert _ranked_uids(await client.get_callers(target, "", 1, 5)) == first
+                assert _ranked_uids(await client.get_callers(target, "", 1, 5, view=View())) == first
 
     async def test_graph_search_returns_the_same_order_from_both_backends(self, ordered_both):
         """ATL-186: every stage truncates at `limit * 3`, so *which* rows survive is part
@@ -1347,8 +1354,12 @@ class TestTheDefectsThatMotivatedThis:
         """
         mg, lite = ordered_both
         for limit in (5, 8):
-            a = _ranked_uids(await mg.graph_search("parse", project=ORDER_PROJECT, limit=limit))
-            b = _ranked_uids(await lite.graph_search("parse", project=ORDER_PROJECT, limit=limit))
+            a = _ranked_uids(
+                await mg.graph_search("parse", project=ORDER_PROJECT, limit=limit, view=View.base([ORDER_PROJECT]))
+            )
+            b = _ranked_uids(
+                await lite.graph_search("parse", project=ORDER_PROJECT, limit=limit, view=View.base([ORDER_PROJECT]))
+            )
             assert a == b, f"backends disagree about graph_search order at limit={limit}"
             assert len(a) == limit, "the LIMIT must actually bind, or this compares nothing"
 
@@ -1358,7 +1369,7 @@ class TestTheDefectsThatMotivatedThis:
         3's flat 1.0 bucket that rule simply did not apply, so a node matching only on
         its module path could outrank one matching on its own name."""
         for client in self._both(ordered_both):
-            rows = await client.graph_search("parse", project=ORDER_PROJECT, limit=12)
+            rows = await client.graph_search("parse", project=ORDER_PROJECT, limit=12, view=View.base([ORDER_PROJECT]))
             names = [(r["node"]["uid"].rsplit(".", 1)[-1]) for r in rows]
             name_hits = [i for i, n in enumerate(names) if "parse" in n]
             path_only = [i for i, n in enumerate(names) if "parse" not in n]
@@ -1371,9 +1382,18 @@ class TestTheDefectsThatMotivatedThis:
         invisible. The claim worth pinning is agreement *between* backends plus
         stability, not stability alone."""
         for client in self._both(ordered_both):
-            first = _ranked_uids(await client.graph_search("parse", project=ORDER_PROJECT, limit=8))
+            first = _ranked_uids(
+                await client.graph_search("parse", project=ORDER_PROJECT, limit=8, view=View.base([ORDER_PROJECT]))
+            )
             for _ in range(3):
-                assert _ranked_uids(await client.graph_search("parse", project=ORDER_PROJECT, limit=8)) == first
+                assert (
+                    _ranked_uids(
+                        await client.graph_search(
+                            "parse", project=ORDER_PROJECT, limit=8, view=View.base([ORDER_PROJECT])
+                        )
+                    )
+                    == first
+                )
 
     @staticmethod
     def _both(pair: Any) -> list[Any]:
@@ -1381,8 +1401,8 @@ class TestTheDefectsThatMotivatedThis:
 
     async def test_a_percent_query_does_not_match_everything(self, both):
         mg, lite = both
-        a = _uids(await mg.graph_search("%", project=PROJECT, limit=20))
-        b = _uids(await lite.graph_search("%", project=PROJECT, limit=20))
+        a = _uids(await mg.graph_search("%", project=PROJECT, limit=20, view=View.base([PROJECT])))
+        b = _uids(await lite.graph_search("%", project=PROJECT, limit=20, view=View.base([PROJECT])))
         assert a == b
         assert len(b) < 8, "a bare % matched the whole corpus"
 
@@ -1399,8 +1419,8 @@ class TestTheDefectsThatMotivatedThis:
         """
         mg, lite = both
         uid = _qn("caller")
-        a = _uids(await mg.compute_blast_radius(uid, "dependents", ("DEFINES",), 2))
-        b = _uids(await lite.compute_blast_radius(uid, "dependents", ("DEFINES",), 2))
+        a = _uids(await mg.compute_blast_radius(uid, "dependents", ("DEFINES",), 2, view=View()))
+        b = _uids(await lite.compute_blast_radius(uid, "dependents", ("DEFINES",), 2, view=View()))
         assert a == b, f"only in memgraph: {a - b}; only in sqlite: {b - a}"
         assert f"{PROJECT}:mod" in b, "a structural edge was dropped from the traversal"
 
@@ -1419,8 +1439,8 @@ class TestTheDefectsThatMotivatedThis:
         returning nothing).
         """
         mg, lite = both
-        a = _keys(await mg.get_dead_code_candidates(PROJECT, ""), "uid", "qn")
-        b = _keys(await lite.get_dead_code_candidates(PROJECT, ""), "uid", "qn")
+        a = _keys(await mg.get_dead_code_candidates(PROJECT, "", view=View.base([PROJECT])), "uid", "qn")
+        b = _keys(await lite.get_dead_code_candidates(PROJECT, "", view=View.base([PROJECT])), "uid", "qn")
         assert a, "no candidates at all — the comparison would be vacuous"
         assert a == b, f"only in memgraph: {a - b}; only in sqlite: {b - a}"
         assert not any("registered" in k for k in b), "a decorated callable is registered, not dead"
@@ -1485,36 +1505,36 @@ class TestCyclesAgree:
         pairs += [("d", "a"), ("lone", "lone"), ("a", "missing")]
         for src, dst in pairs:
             for depth in (1, 2, 3, 4):
-                a = await mg.trace_path_between(self._uid(src), self._uid(dst), depth, ("CALLS",))
-                b = await lite.trace_path_between(self._uid(src), self._uid(dst), depth, ("CALLS",))
+                a = await mg.trace_path_between(self._uid(src), self._uid(dst), depth, ("CALLS",), view=View())
+                b = await lite.trace_path_between(self._uid(src), self._uid(dst), depth, ("CALLS",), view=View())
                 assert a == b, f"trace {src} -> {dst} depth={depth}\n  memgraph={a}\n  sqlite  ={b}"
                 found += bool(a["found"])
         assert found >= 12, f"only {found} traces found a path, so the comparison says little"
-        ping = await lite.trace_path_between(self._uid("ping"), self._uid("ping"), 2, ("CALLS",))
+        ping = await lite.trace_path_between(self._uid("ping"), self._uid("ping"), 2, ("CALLS",), view=View())
         assert ping["found"], "mutual recursion is a two-hop cycle"
         assert [h["at_line"] for h in ping["hops"]] == [5, 6]
-        three = await lite.trace_path_between(self._uid("a"), self._uid("a"), 3, ("CALLS",))
+        three = await lite.trace_path_between(self._uid("a"), self._uid("a"), 3, ("CALLS",), view=View())
         assert three["hop_count"] == 3
-        assert not (await lite.trace_path_between(self._uid("a"), self._uid("a"), 2, ("CALLS",)))["found"]
+        assert not (await lite.trace_path_between(self._uid("a"), self._uid("a"), 2, ("CALLS",), view=View()))["found"]
 
     async def test_callers_and_callees_include_the_recursive_function(self, cycle_both):
         mg, lite = cycle_both
         for name in ("rec", "ping", "a", "d", "lone"):
             for depth in (1, 2, 3):
                 for method in ("get_callers", "get_callees"):
-                    a = _ranked_uids(await getattr(mg, method)(self._uid(name), "", depth, 20))
-                    b = _ranked_uids(await getattr(lite, method)(self._uid(name), "", depth, 20))
+                    a = _ranked_uids(await getattr(mg, method)(self._uid(name), "", depth, 20, view=View()))
+                    b = _ranked_uids(await getattr(lite, method)(self._uid(name), "", depth, 20, view=View()))
                     assert a == b, f"{method}({name}, depth={depth})\n  memgraph={a}\n  sqlite  ={b}"
-        assert self._uid("a") in _ranked_uids(await lite.get_callers(self._uid("a"), "", 3, 20))
-        assert self._uid("ping") not in _ranked_uids(await lite.get_callees(self._uid("ping"), "", 1, 20))
-        assert self._uid("ping") in _ranked_uids(await lite.get_callees(self._uid("ping"), "", 2, 20))
+        assert self._uid("a") in _ranked_uids(await lite.get_callers(self._uid("a"), "", 3, 20, view=View()))
+        assert self._uid("ping") not in _ranked_uids(await lite.get_callees(self._uid("ping"), "", 1, 20, view=View()))
+        assert self._uid("ping") in _ranked_uids(await lite.get_callees(self._uid("ping"), "", 2, 20, view=View()))
 
     async def test_blast_radius_never_reports_the_entity_itself(self, cycle_both):
         mg, lite = cycle_both
         for name in ("rec", "ping", "a"):
             for direction in ("out", "in"):
-                a = _uids(await mg.compute_blast_radius(self._uid(name), direction, ("CALLS",), 3))
-                b = _uids(await lite.compute_blast_radius(self._uid(name), direction, ("CALLS",), 3))
+                a = _uids(await mg.compute_blast_radius(self._uid(name), direction, ("CALLS",), 3, view=View()))
+                b = _uids(await lite.compute_blast_radius(self._uid(name), direction, ("CALLS",), 3, view=View()))
                 assert a == b, f"{name} {direction}: only in memgraph: {a - b}; only in sqlite: {b - a}"
                 assert self._uid(name) not in b
 

@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import parse_file
 
 if TYPE_CHECKING:
@@ -77,7 +78,7 @@ async def _run_concurrent_queries(graph: GraphClient, concurrency: int, total: i
             name = random.choice(_QUERIES)
             t0 = time.perf_counter()
             try:
-                await graph.graph_search(name, limit=5)
+                await graph.graph_search(name, limit=5, view=View())
                 latencies.append((time.perf_counter() - t0) * 1000)
             except Exception:
                 errors += 1

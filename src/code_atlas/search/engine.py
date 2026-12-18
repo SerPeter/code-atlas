@@ -17,31 +17,38 @@ import pathspec
 import tiktoken
 from loguru import logger
 
+from code_atlas.graph.protocol import View
 from code_atlas.schema import NodeLabel
 from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN
 from code_atlas.telemetry import get_meter, get_metrics, get_tracer
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Protocol
 
+    from code_atlas.graph.protocol import GraphBackend
     from code_atlas.settings import ImportanceSettings, SearchSettings
 
     class GraphExecutor(Protocol):
         """Structural subset of GraphClient needed by expand_context (neighborhood navigation)."""
 
-        async def get_entity_by_uid(self, uid: str, label: str = "") -> dict[str, Any] | None: ...
+        async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None: ...
 
-        async def get_defining_parent(self, uid: str) -> dict[str, Any] | None: ...
+        async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None: ...
 
-        async def get_sibling_entities(self, uid: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]: ...
 
-        async def get_package_docstring(self, uid: str) -> str | None: ...
+        async def get_package_docstring(self, uid: str, *, view: View) -> str | None: ...
 
-        async def get_callers(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]: ...
+        async def get_callers(
+            self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_callees(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]: ...
+        async def get_callees(
+            self, uid: str, label: str, call_depth: int, limit: int, *, view: View
+        ) -> list[dict[str, Any]]: ...
 
-        async def get_linked_docs(self, uid: str, label: str, limit: int) -> list[dict[str, Any]]: ...
+        async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]: ...
 
     class SearchGraph(Protocol):
         """Structural subset of GraphClient needed by hybrid_search's three channels.
@@ -52,15 +59,30 @@ if TYPE_CHECKING:
         """
 
         async def graph_search(
-            self, query: str, *, limit: int, projects: list[str] | None = None
+            self,
+            query: str,
+            *,
+            limit: int,
+            projects: list[str] | None = None,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def text_search(
-            self, query: str, *, limit: int, projects: list[str] | None = None
+            self,
+            query: str,
+            *,
+            limit: int,
+            projects: list[str] | None = None,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
         async def vector_search(
-            self, vector: list[float], *, limit: int, projects: list[str] | None = None
+            self,
+            vector: list[float],
+            *,
+            limit: int,
+            projects: list[str] | None = None,
+            view: View,
         ) -> list[dict[str, Any]]: ...
 
     class EmbedOne(Protocol):
@@ -427,6 +449,38 @@ def expand_scope(
             result.append(name)
 
     return result
+
+
+async def resolve_view(
+    graph: GraphBackend, project: str, *, vaults: Sequence[str] = (), include_subs: bool = True
+) -> View:
+    """The view a session on *project* reads in, when nobody named a scope.
+
+    Its search scope is *project*, its monorepo sub-projects, and the extra *vaults*.
+    Sub-project entities are stored with ``project_name = '{root}/{sub}'``
+    (orchestrator.py, watcher.py); without this expansion a search with no explicit scope
+    resolves to the bare root name and silently excludes all sub-project code.
+    ``include_subs=False`` is the explicit-project form: *project* and the vaults only.
+
+    Analyses take one project and never its subs, so ``code_projects`` is *project* alone.
+    """
+    scope = [project]
+    if include_subs:
+        try:
+            project_rows = await graph.get_project_status()
+        except Exception as exc:
+            logger.debug("Could not resolve monorepo sub-projects for default scope: {}", exc)
+            project_rows = []
+        all_names: list[str] = []
+        for row in project_rows:
+            node = row.get("n")
+            if node:
+                props = dict(node.items()) if hasattr(node, "items") else node
+                name = props.get("name", "")
+                if name:
+                    all_names.append(name)
+        scope = [n for n in all_names if n == project or n.startswith(f"{project}/")] or scope
+    return View.base([*scope, *(n for n in vaults if n not in scope)], code_projects=[project])
 
 
 # ---------------------------------------------------------------------------
@@ -960,6 +1014,7 @@ async def hybrid_search(  # noqa: PLR0912, PLR0915
     settings: SearchSettings,
     query: str,
     *,
+    view: View,
     search_types: list[SearchType] | None = None,
     limit: int = 20,
     scope: str = "",
@@ -986,6 +1041,8 @@ async def hybrid_search(  # noqa: PLR0912, PLR0915
         SearchSettings with rrf_k and default_weights.
     query:
         Search query string.
+    view:
+        The read view all three channels answer in. *scope* still names the projects.
     search_types:
         Channels to search (default: all three).
     limit:
@@ -1061,13 +1118,17 @@ async def hybrid_search(  # noqa: PLR0912, PLR0915
         fetch_limit = limit * 3  # over-fetch for fusion quality
 
         if SearchType.GRAPH in search_types:
-            tasks["graph"] = asyncio.create_task(graph.graph_search(query, limit=fetch_limit, projects=scope_projects))
+            tasks["graph"] = asyncio.create_task(
+                graph.graph_search(query, limit=fetch_limit, projects=scope_projects, view=view)
+            )
         if SearchType.VECTOR in search_types and vector is not None:
             tasks["vector"] = asyncio.create_task(
-                graph.vector_search(vector, limit=fetch_limit, projects=scope_projects)
+                graph.vector_search(vector, limit=fetch_limit, projects=scope_projects, view=view)
             )
         if SearchType.BM25 in search_types:
-            tasks["bm25"] = asyncio.create_task(graph.text_search(query, limit=fetch_limit, projects=scope_projects))
+            tasks["bm25"] = asyncio.create_task(
+                graph.text_search(query, limit=fetch_limit, projects=scope_projects, view=view)
+            )
 
         # Collect results
         channel_results: dict[str, list[dict[str, Any]]] = {}
@@ -1222,6 +1283,7 @@ async def expand_context(
     graph: GraphExecutor,
     uid: str,
     *,
+    view: View,
     label: str | None = None,
     include_hierarchy: bool = True,
     include_calls: bool = True,
@@ -1240,6 +1302,8 @@ async def expand_context(
         Connected GraphClient instance.
     uid:
         The unique identifier of the target node.
+    view:
+        The read view every neighbourhood query answers in.
     include_hierarchy:
         Include parent and sibling nodes.
     include_calls:
@@ -1257,6 +1321,7 @@ async def expand_context(
         return await _expand_context_inner(
             graph,
             uid,
+            view=view,
             label=label,
             span=span,
             include_hierarchy=include_hierarchy,
@@ -1272,6 +1337,7 @@ async def _expand_context_inner(
     graph: GraphExecutor,
     uid: str,
     *,
+    view: View,
     label: str | None = None,
     span: Any,
     include_hierarchy: bool,
@@ -1289,7 +1355,7 @@ async def _expand_context_inner(
     label_value = label or ""
 
     # Always fetch the target node
-    target_node = await graph.get_entity_by_uid(uid, label_value)
+    target_node = await graph.get_entity_by_uid(uid, label_value, view=view)
     if target_node is None:
         return None
 
@@ -1301,16 +1367,16 @@ async def _expand_context_inner(
     coros: dict[str, tuple[Any, Any]] = {}
 
     if include_hierarchy:
-        coros["parent"] = (graph.get_defining_parent(uid), None)
-        coros["siblings"] = (graph.get_sibling_entities(uid, max_siblings), [])
-        coros["package_ctx"] = (graph.get_package_docstring(uid), None)
+        coros["parent"] = (graph.get_defining_parent(uid, view=view), None)
+        coros["siblings"] = (graph.get_sibling_entities(uid, max_siblings, view=view), [])
+        coros["package_ctx"] = (graph.get_package_docstring(uid, view=view), None)
 
     if include_calls:
-        coros["callers"] = (graph.get_callers(uid, label_value, call_depth, max_callers * 2), [])
-        coros["callees"] = (graph.get_callees(uid, label_value, call_depth, 20), [])
+        coros["callers"] = (graph.get_callers(uid, label_value, call_depth, max_callers * 2, view=view), [])
+        coros["callees"] = (graph.get_callees(uid, label_value, call_depth, 20, view=view), [])
 
     if include_docs:
-        coros["docs"] = (graph.get_linked_docs(uid, label_value, 10), [])
+        coros["docs"] = (graph.get_linked_docs(uid, label_value, 10, view=view), [])
 
     # Fire all sub-queries in parallel
     keys = list(coros.keys())

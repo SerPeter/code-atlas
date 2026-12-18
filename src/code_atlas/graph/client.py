@@ -75,6 +75,7 @@ if TYPE_CHECKING:
 
     from neo4j import AsyncDriver
 
+    from code_atlas.graph.protocol import View
     from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
     from code_atlas.parsing.detectors import PropertyEnrichment
     from code_atlas.schema import VectorIndexSpec
@@ -5595,6 +5596,8 @@ class GraphClient:
         limit: int = 20,
         project: str = "",
         projects: list[str] | None = None,
+        *,
+        view: View,  # noqa: ARG002
     ) -> list[dict[str, Any]]:
         """BM25 text search across text indices.
 
@@ -5672,6 +5675,8 @@ class GraphClient:
         project: str = "",
         threshold: float = 0.0,
         projects: list[str] | None = None,
+        *,
+        view: View,  # noqa: ARG002
     ) -> list[dict[str, Any]]:
         """Semantic similarity search using pre-computed vector.
 
@@ -5804,6 +5809,8 @@ class GraphClient:
         limit: int = 20,
         project: str = "",
         projects: list[str] | None = None,
+        *,
+        view: View,  # noqa: ARG002
     ) -> list[dict[str, Any]]:
         """Name-based graph search with scored matching.
 
@@ -5859,7 +5866,7 @@ class GraphClient:
         results.sort(key=lambda rec: rec["score"], reverse=True)
         return results[:limit]
 
-    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5) -> dict[str, CallStats]:
+    async def batch_call_stats(self, uids: list[str], *, top_n: int = 5, view: View) -> dict[str, CallStats]:  # noqa: ARG002
         """Return caller/callee counts and top-N names per uid in a single round-trip."""
         with _tracer.start_as_current_span("graph.batch_call_stats", attributes={"count": len(uids)}):
             if not uids:
@@ -5891,7 +5898,7 @@ class GraphClient:
     # GraphBackend in graph/protocol.py). Each method returns plain dicts;
     # the Python-side shaping/aggregation stays in analysis.py, unchanged.
 
-    async def node_exists(self, uid: str) -> bool:
+    async def node_exists(self, uid: str, *, view: View) -> bool:  # noqa: ARG002
         """Single-node existence check, used by ``server.analysis.blast_radius``."""
         exist_raw = await self.execute(
             f"OPTIONAL MATCH (n:{NodeLabel.ENTITY} {{uid: $uid}}) RETURN n IS NOT NULL AS exists", {"uid": uid}
@@ -5899,7 +5906,13 @@ class GraphClient:
         return bool(exist_raw and exist_raw[0]["exists"])
 
     async def trace_path_between(
-        self, from_uid: str, to_uid: str, max_depth: int, edge_types: tuple[str, ...]
+        self,
+        from_uid: str,
+        to_uid: str,
+        max_depth: int,
+        edge_types: tuple[str, ...],
+        *,
+        view: View,  # noqa: ARG002
     ) -> dict[str, Any]:
         """Existence check + shortest-path traversal for ``server.analysis.trace_path``.
 
@@ -6002,7 +6015,13 @@ class GraphClient:
         }
 
     async def compute_blast_radius(
-        self, uid: str, direction_kind: str, edge_types: tuple[str, ...], max_depth: int
+        self,
+        uid: str,
+        direction_kind: str,
+        edge_types: tuple[str, ...],
+        max_depth: int,
+        *,
+        view: View,  # noqa: ARG002
     ) -> list[dict[str, Any]]:
         """One directional (``"out"``/``"in"``) traversal for ``server.analysis.blast_radius``.
 
@@ -6135,7 +6154,14 @@ class GraphClient:
             )
         return results
 
-    async def get_structure_overview(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_structure_overview(
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> dict[str, list[dict[str, Any]]]:
         """Entity counts, package breakdown, largest modules, external deps —
         ``analyze_repo(analysis="structure")``.
         """
@@ -6186,7 +6212,14 @@ class GraphClient:
         )
         return {"counts": counts_raw, "packages": pkg_raw, "largest_modules": largest_raw, "external_deps": ext_raw}
 
-    async def get_centrality_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_centrality_data(
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> dict[str, list[dict[str, Any]]]:
         """Hub entities, hub modules, and leaf entities — ``analyze_repo(analysis="centrality")``."""
         params: dict[str, Any] = {"project": project, "path": path}
         pa = " AND n.file_path STARTS WITH $path" if path else ""
@@ -6225,7 +6258,7 @@ class GraphClient:
         )
         return {"hubs": hubs_raw, "hub_modules": hub_modules_raw, "leaves": leaf_raw}
 
-    async def get_module_import_edges(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:  # noqa: ARG002
         """Direct module-to-module and entity-level import edges.
 
         Shared by ``analyze_repo(analysis="dependencies")`` and
@@ -6252,7 +6285,13 @@ class GraphClient:
         )
         return {"direct": direct_raw, "indirect": indirect_raw}
 
-    async def get_dependency_external_counts(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_dependency_external_counts(
+        self,
+        project: str,
+        path: str,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> dict[str, list[dict[str, Any]]]:
         """External package/symbol import counts — ``analyze_repo(analysis="dependencies")``."""
         params: dict[str, Any] = {"project": project, "path": path}
         pa_src = " AND src.file_path STARTS WITH $path" if path else ""
@@ -6270,7 +6309,7 @@ class GraphClient:
         )
         return {"ext_packages": ext_pkg_raw, "ext_symbols": ext_sym_raw}
 
-    async def get_quality_data(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_quality_data(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:  # noqa: ARG002
         """Per-module entity counts and fan-in-inclusive import edges —
         ``analyze_repo(analysis="quality")``.
         """
@@ -6303,7 +6342,14 @@ class GraphClient:
         )
         return {"entities": entity_raw, "direct": direct_raw, "indirect": indirect_raw}
 
-    async def get_patterns_data(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_patterns_data(
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> dict[str, list[dict[str, Any]]]:
         """Inheritance, enums, visibility distribution, docstring coverage, and
         detected patterns — ``analyze_repo(analysis="patterns")``.
         """
@@ -6355,7 +6401,7 @@ class GraphClient:
             "detected_patterns": pattern_raw,
         }
 
-    async def get_dead_code_candidates(self, project: str, path: str) -> list[dict[str, Any]]:
+    async def get_dead_code_candidates(self, project: str, path: str, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """Invocable Callables/TypeDefs nothing references — ``analyze_repo(analysis="dead_code")``.
 
         Restricted to ``_CODE_ENTITY_KINDS`` so that config/infra declarations
@@ -6459,7 +6505,7 @@ class GraphClient:
             params,
         )
 
-    async def get_complexity_hotspots(self, project: str, path: str, limit: int) -> list[dict[str, Any]]:
+    async def get_complexity_hotspots(self, project: str, path: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """Top-N Callables by LOC span — ``analyze_repo(analysis="complexity")``."""
         params: dict[str, Any] = {"project": project, "path": path}
         pa = " AND n.file_path STARTS WITH $path" if path else ""
@@ -6473,7 +6519,13 @@ class GraphClient:
         )
 
     async def get_git_signals_data(
-        self, project: str, path: str, limit: int, bus_factor_threshold: int
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        bus_factor_threshold: int,
+        *,
+        view: View,  # noqa: ARG002
     ) -> dict[str, list[dict[str, Any]]]:
         """Commit-count hotspots, bus-factor risks, and co-change pairs —
         ``analyze_repo(analysis="git_signals")``.
@@ -6508,7 +6560,14 @@ class GraphClient:
         )
         return {"hotspots": hotspots_raw, "bus_factor": bus_factor_raw, "co_change": co_change_raw}
 
-    async def get_diagram_packages(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]:
+    async def get_diagram_packages(
+        self,
+        project: str,
+        path: str,
+        max_nodes: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
         """Package→child (Package|Module) CONTAINS edges — ``generate_diagram(diagram_type="packages")``."""
         params: dict[str, Any] = {"project": project, "path": path, "limit": max_nodes}
         pa = " AND child.file_path STARTS WITH $path" if path else ""
@@ -6521,7 +6580,14 @@ class GraphClient:
             params,
         )
 
-    async def get_diagram_inheritance(self, project: str, path: str, max_nodes: int) -> list[dict[str, Any]]:
+    async def get_diagram_inheritance(
+        self,
+        project: str,
+        path: str,
+        max_nodes: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
         """Child→parent TypeDef INHERITS edges — ``generate_diagram(diagram_type="inheritance")``."""
         params: dict[str, Any] = {"project": project, "path": path, "limit": max_nodes}
         pa = " AND child.file_path STARTS WITH $path" if path else ""
@@ -6535,7 +6601,14 @@ class GraphClient:
             params,
         )
 
-    async def get_diagram_module_detail(self, project: str, path: str, max_nodes: int) -> dict[str, Any] | None:
+    async def get_diagram_module_detail(
+        self,
+        project: str,
+        path: str,
+        max_nodes: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> dict[str, Any] | None:
         """Module lookup + its top-level entities/methods/inheritance —
         ``generate_diagram(diagram_type="module_detail")``. Returns ``None``
         when no module matches *path*.
@@ -6574,7 +6647,13 @@ class GraphClient:
         return {"module": mod, "entities": entities, "methods": methods, "inherits": inherits}
 
     async def get_module_summary(
-        self, project: str, path: str, limit: int, edge_limit: int
+        self,
+        project: str,
+        path: str,
+        limit: int,
+        edge_limit: int,
+        *,
+        view: View,  # noqa: ARG002
     ) -> dict[str, list[dict[str, Any]]]:
         """Whole-scope skeleton + boundary — ``analyze_repo(analysis="module_summary")``.
 
@@ -6654,20 +6733,20 @@ class GraphClient:
 
     # -- Context expansion / navigation (search/engine.py's expand_context) ---
 
-    async def get_entity_by_uid(self, uid: str, label: str = "") -> dict[str, Any] | None:
+    async def get_entity_by_uid(self, uid: str, label: str = "", *, view: View) -> dict[str, Any] | None:  # noqa: ARG002
         """Single node fetch by uid (optionally label-scoped) — ``expand_context``'s target lookup."""
         label_clause = f":{label}" if label else f":{NodeLabel.ENTITY}"
         records = await self.execute(f"MATCH (n{label_clause} {{uid: $uid}}) RETURN n", {"uid": uid})
         return records[0].get("n") if records else None
 
-    async def get_defining_parent(self, uid: str) -> dict[str, Any] | None:
+    async def get_defining_parent(self, uid: str, *, view: View) -> dict[str, Any] | None:  # noqa: ARG002
         """The entity that DEFINES *uid* (its enclosing class/module) — ``expand_context``'s parent."""
         records = await self.execute(
             f"MATCH (p)-[:{RelType.DEFINES}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}) RETURN p AS n LIMIT 1", {"uid": uid}
         )
         return records[0].get("n") if records else None
 
-    async def get_sibling_entities(self, uid: str, limit: int) -> list[dict[str, Any]]:
+    async def get_sibling_entities(self, uid: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """Other entities DEFINEd by *uid*'s same parent — ``expand_context``'s siblings."""
         records = await self.execute(
             f"MATCH (p)-[:{RelType.DEFINES}]->(n:{NodeLabel.ENTITY} {{uid: $uid}}), (p)-[:{RelType.DEFINES}]->(s) "
@@ -6676,7 +6755,7 @@ class GraphClient:
         )
         return [r["n"] for r in records]
 
-    async def get_package_docstring(self, uid: str) -> str | None:
+    async def get_package_docstring(self, uid: str, *, view: View) -> str | None:  # noqa: ARG002
         """Docstring of the nearest enclosing Module (1-3 DEFINES hops) — ``expand_context``'s package context."""
         records = await self.execute(
             f"MATCH (pkg:{NodeLabel.MODULE})-[:{RelType.DEFINES}*1..3]->(target:{NodeLabel.ENTITY} {{uid: $uid}}) "
@@ -6685,11 +6764,27 @@ class GraphClient:
         )
         return records[0].get("docstring") if records else None
 
-    async def get_callers(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callers(
+        self,
+        uid: str,
+        label: str,
+        call_depth: int,
+        limit: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
         """Callables reaching *uid* via 1..call_depth CALLS hops — ``expand_context``'s callers."""
         return await self._call_neighbours(uid, label, call_depth, limit, callers=True)
 
-    async def get_callees(self, uid: str, label: str, call_depth: int, limit: int) -> list[dict[str, Any]]:
+    async def get_callees(
+        self,
+        uid: str,
+        label: str,
+        call_depth: int,
+        limit: int,
+        *,
+        view: View,  # noqa: ARG002
+    ) -> list[dict[str, Any]]:
         """Callables reached from *uid* via 1..call_depth CALLS hops — ``expand_context``'s callees."""
         return await self._call_neighbours(uid, label, call_depth, limit, callers=False)
 
@@ -6727,7 +6822,7 @@ class GraphClient:
         )
         return [_without_embedding(r["n"]) for r in records]
 
-    async def get_linked_docs(self, uid: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_linked_docs(self, uid: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """DocFile/DocSection/Note entities documenting *uid* — ``expand_context``'s docs.
 
         Each item is ``{"node": ..., "link_type": ..., "stale": ..., "anchor_hash": ...}``;
@@ -6758,7 +6853,7 @@ class GraphClient:
 
     # -- get_node cascade / status queries (server/mcp.py, cli.py) ------------
 
-    async def get_node_exact_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_node_exact_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """Exact match cascade (uid + exact name) — ``get_node`` stage A.
 
         Only the second branch is ordered. The first matches on ``uid``, which carries a
@@ -6776,7 +6871,7 @@ class GraphClient:
             {"name": name},
         )
 
-    async def get_node_partial_matches(self, name: str, label: str, limit: int) -> list[dict[str, Any]]:
+    async def get_node_partial_matches(self, name: str, label: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
         """Partial match cascade (suffix > prefix > contains) — ``get_node`` stage B.
 
         ``_match_score`` ranks the three branches against each other; the ORDER BY ranks

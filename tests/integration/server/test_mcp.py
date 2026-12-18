@@ -540,8 +540,8 @@ class TestDefaultScopeMonorepo:
 
     async def test_text_search_default_scope_resolves_to_root_and_sub_projects(self, app_ctx, graph_client):
         """text_search's default (unscoped) project resolution must include sub-projects —
-        verified against the same _default_scope_projects helper hybrid_search relies on."""
-        from code_atlas.server.mcp import _default_scope_projects
+        verified against the same _resolve_view helper hybrid_search relies on."""
+        from code_atlas.server.mcp import _resolve_view
         from code_atlas.settings import derive_project_name
 
         await graph_client.ensure_schema()
@@ -550,7 +550,7 @@ class TestDefaultScopeMonorepo:
         await graph_client.merge_project_node(root_name, file_count=1, entity_count=1)
         await graph_client.merge_project_node(sub_name, file_count=1, entity_count=1)
 
-        resolved = await _default_scope_projects(app_ctx)
+        resolved = list((await _resolve_view(app_ctx)).projects)
         assert set(resolved) == {root_name, sub_name}
 
 

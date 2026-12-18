@@ -19,7 +19,7 @@ from code_atlas.server.web.export import StaticExporter, export_project
 from code_atlas.server.web.services import ProjectNotIndexedError
 
 if TYPE_CHECKING:
-    from code_atlas.graph.protocol import GraphBackend
+    from code_atlas.graph.protocol import GraphBackend, View
 
 
 class _Graph:
@@ -43,10 +43,12 @@ class _Graph:
         # `[{"n": <node>}]` with the node's own property names — the real backend shape.
         return [{"n": p} for p in self._projects]
 
-    async def get_structure_overview(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_structure_overview(
+        self, project: str, path: str, limit: int, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
         return {"counts": [{"label": "Module", "kind": "module", "cnt": 3}], "largest_modules": [], "packages": []}
 
-    async def get_module_import_edges(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
         return {
             "direct": [
                 {"from_mod": "app.api", "to_mod": "app.service"},
@@ -59,7 +61,7 @@ class _Graph:
 
 
 def _patch_map(monkeypatch, *, modules: tuple[str, ...] = ("app.api", "app.service", "app.repo")) -> None:
-    async def _fake_graph(graph, project, path, *, test_patterns=()):
+    async def _fake_graph(graph, project, path, *, test_patterns=(), view):
         return ModuleGraph(
             modules={
                 m: {"uid": f"u:{m}", "name": m.rsplit(".", 1)[-1], "qn": m, "file_path": f"{m}.py"} for m in modules
@@ -69,7 +71,7 @@ def _patch_map(monkeypatch, *, modules: tuple[str, ...] = ("app.api", "app.servi
             partition=[list(modules)],
         )
 
-    async def _fake_external(graph, project):
+    async def _fake_external(graph, project, *, view):
         return []
 
     monkeypatch.setattr("code_atlas.server.analysis.build_module_graph", _fake_graph)
