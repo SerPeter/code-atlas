@@ -163,7 +163,14 @@ if TYPE_CHECKING:
 
         async def get_batch_file_hashes(self, project_name: str, file_paths: list[str]) -> dict[str, str | None]: ...
 
-        async def set_batch_file_hashes(self, project_name: str, file_hashes: dict[str, str]) -> None: ...
+        async def set_batch_file_hashes(
+            self,
+            project_name: str,
+            file_hashes: dict[str, str],
+            *,
+            raw_hashes: Mapping[str, str] | None = None,
+            raw_fill_only: Collection[str] = (),
+        ) -> None: ...
 
         async def get_batch_rels_hashes(self, project_name: str, file_paths: list[str]) -> dict[str, str | None]: ...
 
@@ -180,6 +187,23 @@ if TYPE_CHECKING:
         async def delete_project_data(self, project_name: str) -> None: ...
 
         async def update_project_metadata(self, project_name: str, **metadata: Any) -> None: ...
+
+        # ADR-0057 bookkeeping. set_overlay_state records how a project was indexed (mode,
+        # mode_reason, base_project; shadow_paths advances overlay_generation when it changes);
+        # bump_content_epoch advances content_epoch once per AST flush that wrote the project.
+        # The embedded backend has no overlays: it stores mode/mode_reason/base_project and
+        # treats shadow_paths and the epoch as no-ops.
+        async def set_overlay_state(
+            self,
+            project: str,
+            *,
+            mode: str,
+            mode_reason: str,
+            base_project: str | None,
+            shadow_paths: Sequence[str] | None = None,
+        ) -> None: ...
+
+        async def bump_content_epoch(self, projects: Sequence[str]) -> None: ...
 
         async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]: ...
 

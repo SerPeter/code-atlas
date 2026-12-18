@@ -12,10 +12,12 @@ from typing import TYPE_CHECKING
 import pathspec
 import pytest
 
+from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.indexing import orchestrator as orchestrator_module
 from code_atlas.indexing.orchestrator import (
     _DEFAULT_EXCLUDE,
     _DEFAULT_INCLUDE,
+    Eligibility,
     EmbeddingDimensionMismatchError,
     FileScope,
     StalenessChecker,
@@ -31,6 +33,7 @@ from code_atlas.indexing.orchestrator import (
     assert_embedding_dimension_matches,
     check_worktree_budget,
     gc_worktree_projects,
+    overlay_eligibility,
     project_groups,
     queue_owner,
     register_manifest_parser,
@@ -42,7 +45,18 @@ from code_atlas.indexing.orchestrator import (
 )
 from code_atlas.parsing.ast import _EXTENSION_MAP, _FILENAME_MAP
 from code_atlas.parsing.languages import discover_plugins
-from code_atlas.settings import AtlasSettings, ScopeSettings, WorktreeSettings, derive_project_name, resolve_git_dir
+from code_atlas.settings import (
+    AtlasSettings,
+    EmbeddingSettings,
+    IndexSettings,
+    ScopeSettings,
+    SearchSettings,
+    WorktreeSettings,
+    derive_project_name,
+    extraction_key,
+    resolve_git_dir,
+)
+from tests.support.overlay_world import overlay_enabled  # noqa: F401 -- a fixture, used by name
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1878,6 +1892,152 @@ class TestWorktreeBudget:
         await check_worktree_budget(main_settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
 
         assert graph.deleted == []
+
+
+class TestOverlayBudget:
+    """The budget counts full copies of the graph (ADR-0057, plan C21): only mode=full siblings."""
+
+    async def test_a_sibling_recorded_as_an_overlay_does_not_count(self, tmp_path: Path):
+        settings, graph = TestWorktreeBudget._setup(tmp_path, max_projects=2)
+        older = next(r["n"] for r in graph._projects if r["n"]["project_name"] == "older@o")
+        older["mode"] = "overlay"
+
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
+
+        assert graph.deleted == []
+
+    async def test_a_new_worktree_that_will_overlay_is_not_gated(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+        settings, graph = TestWorktreeBudget._setup(tmp_path, max_projects=1)
+
+        async def overlay(*_args, **_kwargs) -> Eligibility:
+            return Eligibility("overlay", "test", base="repo")
+
+        monkeypatch.setattr(orchestrator_module, "overlay_eligibility", overlay)
+
+        await check_worktree_budget(settings, graph, open_bus=_open_fake_bus, now=_NOW)  # ty: ignore[invalid-argument-type]
+
+        assert graph.deleted == []
+
+
+class TestOverlayEligibility:
+    """T10 at the unit level: every check that can turn a worktree into a full copy, in order."""
+
+    @staticmethod
+    def _world(tmp_path: Path, **base_props) -> tuple[AtlasSettings, FakeGCGraph, Path]:
+        """A worktree `wt@b` of `repo`, whose main checkout is indexed and drained."""
+        main, wt = _fake_worktree(tmp_path, "repo", "wt", "b")
+        settings = AtlasSettings(project_root=wt, embeddings=EmbeddingSettings(enabled=False))
+        props = {"extraction_key": extraction_key(settings), **base_props}
+        graph = FakeGCGraph([_project("repo", main, **props)])
+        return settings, graph, main
+
+    @staticmethod
+    def _bus(holder: str | None):
+        @contextlib.asynccontextmanager
+        async def open_bus(_owner: str):
+            yield FakeLeaseBus(holder)
+
+        return open_bus
+
+    async def test_the_closed_gate_answers_full_before_anything_else(self, tmp_path: Path):
+        settings, graph, _ = self._world(tmp_path)
+
+        verdict = await overlay_eligibility(graph, settings)  # ty: ignore[invalid-argument-type]
+
+        assert verdict == Eligibility("full", "overlay indexing not enabled (ADR-0057 rollout)")
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_an_eligible_worktree_overlays_its_main_checkout(self, tmp_path: Path):
+        settings, graph, _ = self._world(tmp_path)
+
+        verdict = await overlay_eligibility(graph, settings)  # ty: ignore[invalid-argument-type]
+
+        assert (verdict.mode, verdict.base) == ("overlay", "repo")
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_sqlite_is_full(self, tmp_path: Path):
+        settings, _, _ = self._world(tmp_path)
+
+        verdict = await overlay_eligibility(SqliteGraphClient(tmp_path / "g.db"), settings)
+
+        assert verdict.mode == "full"
+        assert "SQLite" in verdict.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_a_main_checkout_is_full(self, tmp_path: Path):
+        _, graph, main = self._world(tmp_path)
+
+        verdict = await overlay_eligibility(graph, AtlasSettings(project_root=main))  # ty: ignore[invalid-argument-type]
+
+        assert verdict == Eligibility("full", "not a linked worktree")
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_an_unindexed_base_is_full(self, tmp_path: Path):
+        settings, _, _ = self._world(tmp_path)
+
+        verdict = await overlay_eligibility(FakeGCGraph([]), settings)  # ty: ignore[invalid-argument-type]
+
+        assert verdict.mode == "full"
+        assert "not indexed" in verdict.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_different_extraction_settings_are_full(self, tmp_path: Path):
+        settings, graph, _ = self._world(tmp_path)
+        settings = settings.model_copy(update={"index": IndexSettings(max_source_chars=1234)})
+
+        verdict = await overlay_eligibility(graph, settings, open_bus=self._bus("someone"))  # ty: ignore[invalid-argument-type]
+
+        assert verdict.mode == "full"
+        assert "extraction settings differ" in verdict.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    @pytest.mark.parametrize("stored", [None, "stale-key"], ids=["never-drained", "older-code"])
+    async def test_a_base_not_yet_under_the_current_key_waits_only_while_it_is_being_indexed(
+        self, tmp_path: Path, stored
+    ):
+        """Plan C2/C11: the base's own settings give W's key, so the mismatch is the base
+        lagging behind the code -- wait for it, but only while something is indexing it."""
+        settings, graph, _ = self._world(tmp_path, extraction_key=stored)
+
+        waiting = await overlay_eligibility(graph, settings, open_bus=self._bus("host:1:abc"))  # ty: ignore[invalid-argument-type]
+        idle = await overlay_eligibility(graph, settings, open_bus=self._bus(None))  # ty: ignore[invalid-argument-type]
+
+        assert (waiting.mode, waiting.base) == ("wait", "repo")
+        assert "host:1:abc" in waiting.reason
+        assert idle.mode == "full"
+        assert "nothing is indexing it" in idle.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_a_different_embedding_model_is_full(self, tmp_path: Path):
+        settings, graph, _ = self._world(tmp_path, embedding_model="some/model")
+
+        verdict = await overlay_eligibility(graph, settings)  # ty: ignore[invalid-argument-type]
+
+        assert verdict.mode == "full"
+        assert "embedding model none differs" in verdict.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_different_test_patterns_are_full(self, tmp_path: Path):
+        """Resolution-only, so outside the extraction key -- compared on its own."""
+        settings, graph, _ = self._world(tmp_path)
+        settings = settings.model_copy(update={"search": SearchSettings(test_patterns=["spec_*.py"])})
+
+        verdict = await overlay_eligibility(graph, settings)  # ty: ignore[invalid-argument-type]
+
+        assert verdict.mode == "full"
+        assert "test_patterns" in verdict.reason
+
+    @pytest.mark.usefixtures("overlay_enabled")
+    async def test_sub_projects_pair_by_path_and_a_missing_one_is_full(self, tmp_path: Path):
+        settings, graph, main = self._world(tmp_path)
+        graph._projects.append(_project("repo/core", main / "libs" / "core"))
+
+        paired = await overlay_eligibility(graph, settings, sub_paths={"wt@b/core": "libs/core"})  # ty: ignore[invalid-argument-type]
+        missing = await overlay_eligibility(graph, settings, sub_paths={"wt@b/web": "apps/web"})  # ty: ignore[invalid-argument-type]
+
+        assert paired.base_subs == {"wt@b/core": "repo/core"}
+        assert missing.mode == "full"
+        assert "apps/web" in missing.reason
 
 
 class TestRemovalGuard:
