@@ -624,9 +624,13 @@ def _node_ok(var: str) -> str:
 
 
 def _edge_ok(rvar: str) -> str:
-    """*rvar* is in the view: a base edge, or an overlay edge of this view's own. With no view
-    (``v`` null) every overlay edge is out."""
-    return f"(NOT type({rvar}) STARTS WITH 'OVL_' OR {rvar}.view = v)"
+    """*rvar* is in the view: a base edge, or an overlay edge of one of the view's overlays.
+
+    ``v`` is the ``views`` map (``View.params``), so a union of several overlays (plan C26)
+    needs no other text than one overlay does; with none (``v`` empty) every overlay edge is
+    out. An ``OVL_`` edge always carries ``view``, and a null key reads as null anyway.
+    """
+    return f"(NOT type({rvar}) STARTS WITH 'OVL_' OR v[{rvar}.view] IS NOT NULL)"
 
 
 def _view_params(view: View) -> dict[str, Any]:

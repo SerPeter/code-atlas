@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
+import os
 import re
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
@@ -454,15 +456,126 @@ def expand_scope(
     return result
 
 
-async def resolve_view(
+CHECKOUT_ALL = "all"
+"""The ``checkout`` override that reads every checkout of the repository physically (plan C26)."""
+CHECKOUT_MAIN = "main"
+"""The ``checkout`` alias for the repository's main checkout, whatever it is named."""
+
+
+class UnknownCheckoutError(ValueError):
+    """A ``checkout`` override named something that is not a checkout of the asking repository."""
+
+    def __init__(self, unknown: Sequence[str], valid: Sequence[str]) -> None:
+        self.unknown = tuple(unknown)
+        self.valid = tuple(valid)
+        super().__init__(
+            f"Unknown checkout {', '.join(map(repr, self.unknown))}. Valid checkouts of this repository: "
+            f"{', '.join(self.valid) or '(none indexed)'}; or '{CHECKOUT_MAIN}' for the main checkout, "
+            f"'{CHECKOUT_ALL}' for every checkout."
+        )
+
+
+def parse_checkout(spec: str | Sequence[str] | None) -> list[str] | None:
+    """A ``checkout`` override as names: ``None`` for the session's own checkout (empty or
+    omitted), else the listed names. Accepts a list, a JSON list, or a comma-separated string;
+    ``"all"`` comes back as ``["all"]``. Raises ``ValueError`` on a malformed JSON list."""
+    if spec is None:
+        return None
+    if isinstance(spec, str):
+        text = spec.strip()
+        if text.startswith("["):
+            parsed = json.loads(text)
+            if not isinstance(parsed, list) or not all(isinstance(p, str) for p in parsed):
+                msg = f"checkout must be a list of names, got {text!r}"
+                raise ValueError(msg)
+            items: Sequence[str] = parsed
+        else:
+            items = text.split(",")
+    else:
+        items = spec
+    names = list(dict.fromkeys(s.strip() for s in items if s.strip()))
+    return names or None
+
+
+def _norm_path(path: str) -> str:
+    norm = path.replace("\\", "/").rstrip("/")
+    return norm.casefold() if os.name == "nt" else norm
+
+
+@lru_cache(maxsize=4096)
+def _legacy_main_root(root_path: str) -> str | None:
+    """The main checkout behind a project indexed before ``main_root`` was stamped, from its
+    directory (the orchestrator's own derivation, minus its name-matching last resort): a
+    project's name never says which repository it belongs to. Cached per path, because
+    the answer is the filesystem's and every query-tool call resolves a view."""
+    from code_atlas.indexing.orchestrator import _checkout_dir, _worktree_main_root  # noqa: PLC0415
+
+    found = _worktree_main_root({"project_name": ""}, _checkout_dir(root_path), {})
+    return _norm_path(str(found)) if found is not None else None
+
+
+@dataclass(frozen=True)
+class _Checkouts:
+    """The graph's Project nodes, grouped into checkouts (plan C26). A worktree project is one
+    with a ``main_root`` -- stamped at index time, else derived from its directory; never
+    from its name. Its monorepo sub-projects carry no ``main_root`` of their own and are its
+    members by the ``{top}/{sub}`` naming every sub-project has."""
+
+    nodes: dict[str, dict[str, Any]]
+    worktrees: dict[str, str]
+    """Worktree top project -> its normalised main root."""
+
+    @classmethod
+    def read(cls, nodes: dict[str, dict[str, Any]]) -> _Checkouts:
+        stamped = {n: _norm_path(p["main_root"]) for n, p in nodes.items() if p.get("main_root")}
+        derived = {
+            n: root
+            for n, p in nodes.items()
+            if n not in stamped and p.get("root_path") and (root := _legacy_main_root(p["root_path"])) is not None
+        }
+        # An overlay is a worktree by definition, even one whose main root went unrecorded.
+        unrooted = {n: "" for n, p in nodes.items() if p.get("mode") == "overlay"}
+        flagged = {**unrooted, **derived, **stamped}
+
+        def under_another(n: str) -> bool:
+            return any(n != o and n.startswith(f"{o}/") for o in flagged)
+
+        # A stamped project is always a checkout of its own: only a top-level worktree gets one.
+        tops = {n: r for n, r in flagged.items() if n in stamped or not under_another(n)}
+        return cls(nodes=nodes, worktrees=tops)
+
+    def owner(self, name: str) -> str | None:
+        """The worktree checkout *name* belongs to, or None for a main-side project."""
+        owners = [t for t in self.worktrees if name == t or name.startswith(f"{t}/")]
+        return max(owners, key=len) if owners else None
+
+    def members(self, top: str) -> list[str]:
+        """*top* and its monorepo sub-projects. For a main checkout, never a worktree's."""
+        if top in self.worktrees:
+            return [top, *(n for n in self.nodes if n != top and self.owner(n) == top)]
+        return [top, *(n for n in self.nodes if n.startswith(f"{top}/") and self.owner(n) is None)]
+
+    def worktree_owned(self) -> set[str]:
+        return {n for n in self.nodes if self.owner(n) is not None}
+
+    def main_of(self, repo: str) -> str | None:
+        """The main checkout's project of *repo* (a normalised path), if it is indexed."""
+        for name, props in self.nodes.items():
+            if props.get("root_path") and _norm_path(props["root_path"]) == repo and self.owner(name) is None:
+                return name
+        return None
+
+
+async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kind
     graph: GraphBackend,
     project: str,
     *,
     vaults: Sequence[str] = (),
     include_subs: bool = True,
+    checkout: Sequence[str] | None = None,
     cache: MutableMapping[Hashable, tuple[Hashable, View]] | None = None,
 ) -> View:
-    """The view a session on *project* reads in, when nobody named a scope.
+    """The view a session on *project* reads in (ADR-0057, plan C26).
 
     Its search scope is *project*, its monorepo sub-projects, and the extra *vaults*.
     Sub-project entities are stored with ``project_name = '{root}/{sub}'``
@@ -470,16 +583,27 @@ async def resolve_view(
     resolves to the bare root name and silently excludes all sub-project code.
     ``include_subs=False`` is the explicit-project form: *project* and the vaults only.
 
-    Analyses take one project and never its subs, so ``code_projects`` is *project* alone.
+    **A session answers for its own checkout, never for every worktree.** Every worktree
+    project in the graph -- full or overlay, of this repository or any other, with its
+    sub-projects -- is hidden except the asking checkout's own. A worktree is never a
+    repository in its own right; other repositories' main checkouts stay visible for
+    cross-repository reads. So:
 
-    A project indexed as an overlay (``mode = "overlay"``, ADR-0057) gets its overlay view:
-    its own projects, each one's stored ``base_project`` (paired from the Project node, never
-    from the name), the bases' files outside the shadow set, and every other worktree of the
-    same repository -- full or overlay, found by ``main_root`` -- hidden, along with every
-    other overlay anywhere (plan C4). Any other project gets a base view that hides every
-    overlay but its own (plan D2); with no overlay in the graph that view is plain, and every
-    read in it sends today's query. *cache* keeps the last overlay view per scope, keyed by
-    what it was built from, so an unchanged overlay is not re-read on every call.
+    - from a main checkout: a base view hiding every worktree;
+    - from an overlay worktree: its overlay view -- its own nodes, and its base's nodes
+      outside its shadow set (paired by the stored ``base_project``, never by name);
+    - from a full worktree: its own copy, with the main checkout hidden too.
+
+    *checkout* overrides the selection (only with ``include_subs``): ``["all"]`` reads every
+    checkout of *project*'s repository physically (no shadow, and only other repositories'
+    worktrees hidden: a plain view unless one is indexed); a list of checkout names (a project
+    name, a branch, or ``"main"``) answers for their union -- each one's version of a file,
+    plus main's where some listed checkout left it unchanged. Raises ``UnknownCheckoutError``
+    naming the valid checkouts.
+
+    *cache* keeps the last overlay view per scope, keyed by what it was built from -- the
+    overlays' own state and the hidden set -- so an unchanged overlay is not re-read on every
+    call, and a new or removed worktree anywhere invalidates it.
     """
     try:
         project_rows = await graph.get_project_status()
@@ -493,43 +617,147 @@ async def resolve_view(
             props = dict(node.items()) if hasattr(node, "items") else node
             if name := props.get("name", ""):
                 nodes[name] = props
-    scope = [project]
-    if include_subs:
-        scope = [n for n in nodes if n == project or n.startswith(f"{project}/")] or scope
-    overlays = {n for n, props in nodes.items() if props.get("mode") == "overlay"}
-    if nodes.get(project, {}).get("mode") != "overlay":
+    found = _Checkouts.read(nodes)
+
+    # The asking checkout and the repository it belongs to.
+    asking = found.owner(project)
+    if asking is not None:
+        repo: str | None = found.worktrees[asking]
+        main = found.main_of(repo)
+    else:
+        asking = project
+        root_path = nodes.get(project, {}).get("root_path")
+        repo = _norm_path(root_path) if root_path else None
+        main = project
+    repo_checkouts = [
+        *([main] if main is not None else []),
+        *sorted(t for t, r in found.worktrees.items() if r == repo and t != main),
+    ]
+
+    if checkout:
+        selected = _select_checkouts(checkout, repo_checkouts, main)
+        if selected is None:  # "all": every checkout physically, as before overlays existed
+            projects = [m for c in repo_checkouts for m in found.members(c)] or [project]
+            # Of *this* repository: another one's worktrees stay hidden, so the view is plain
+            # whenever no other repository has a worktree indexed.
+            return View.base(
+                [*dict.fromkeys(projects), *(n for n in vaults if n not in projects)],
+                code_projects=list(repo_checkouts) or [project],
+                hidden=sorted(found.worktree_owned() - set(projects)),
+                checkouts=repo_checkouts or [project],
+            )
+    else:
+        selected = [asking]
+
+    def own_of(top: str) -> list[str]:
+        if not include_subs:
+            return [project]
+        return found.members(top) if top in nodes else [top]
+
+    own = [n for top in selected for n in own_of(top)]
+    owned_members = {n for top in selected for n in found.members(top)} | set(own)
+    mode = {top: nodes.get(top, {}).get("mode") for top in selected}
+    overlays = [top for top in selected if mode[top] == "overlay"]
+    main_visible = main in selected or bool(overlays)
+    hidden = found.worktree_owned() - owned_members
+    if not main_visible and main is not None:
+        hidden |= set(found.members(main)) - owned_members
+    hidden_sorted = sorted(hidden)
+    checkouts = list(selected)
+
+    if not overlays:
+        # A main checkout, full worktrees, or both: no shadow, every listed copy as stored.
+        code = [project] if not checkout else list(selected)
         return View.base(
-            [*scope, *(n for n in vaults if n not in scope)],
-            code_projects=[project],
-            hidden=sorted(overlays - set(scope)),
+            [*dict.fromkeys(own), *(n for n in vaults if n not in own)],
+            code_projects=code,
+            hidden=hidden_sorted,
+            checkouts=checkouts,
         )
 
-    own = [project, *(n for n in scope if n != project)]
-    repo = nodes[project].get("main_root")
-    worktrees = [n for n, props in nodes.items() if repo and props.get("main_root") == repo]
-    # A sub-project carries no main_root of its own; it sits under its worktree's name.
-    siblings = {n for n in nodes for w in worktrees if n == w or n.startswith(f"{w}/")}
-    hidden = sorted((overlays | siblings) - set(own))
-
-    slot = (project, include_subs, tuple(vaults))
+    overlay_own = [n for top in overlays for n in own_of(top)]
+    slot = (project, include_subs, tuple(vaults), tuple(selected))
     stamp = (
-        tuple((n, nodes[n].get("mode"), nodes[n].get("base_project"), nodes[n].get("overlay_generation")) for n in own),
-        tuple(hidden),
+        tuple(
+            (
+                n,
+                nodes.get(n, {}).get("mode"),
+                nodes.get(n, {}).get("base_project"),
+                nodes.get(n, {}).get("overlay_generation"),
+            )
+            for n in overlay_own
+        ),
+        tuple(own),
+        tuple(hidden_sorted),
     )
     if cache is not None and (hit := cache.get(slot)) is not None and hit[0] == stamp:
         return hit[1]
 
-    twins: dict[str, str] = {}
-    shadow: dict[str, list[str]] = {}
-    for name in own:
-        inputs = await graph.get_view_inputs(name)
-        if inputs and inputs.get("mode") == "overlay" and (base := inputs.get("base_project")):
-            twins[base] = name
-            shadow[base] = inputs["shadow_paths"]
-    view = View.overlay(own=own, twins=twins, shadow_paths=shadow, extra=vaults, hidden=hidden)
+    twins: dict[str, list[str]] = {}
+    shadow_paths: list[dict[str, list[str]]] = []
+    for top in overlays:
+        paths: dict[str, list[str]] = {}
+        for name in own_of(top):
+            inputs = await graph.get_view_inputs(name)
+            if inputs and inputs.get("mode") == "overlay" and (base := inputs.get("base_project")):
+                twins.setdefault(base, []).append(name)
+                paths[base] = inputs["shadow_paths"]
+        shadow_paths.append(paths)
+
+    if len(selected) == 1:
+        view = View.overlay(
+            own=own,
+            twins={base: ws[0] for base, ws in twins.items()},
+            shadow_paths=shadow_paths[0],
+            extra=vaults,
+            hidden=hidden_sorted,
+            checkouts=checkouts,
+        )
+    else:
+        # A file shows main's version only where some listed checkout left it unchanged: main
+        # itself, or a full worktree (a copy of everything), or an overlay not shadowing it.
+        if main in selected or len(overlays) < len(selected):
+            shadow: set[str] = set()
+        else:
+            shadow = set.intersection(*({f"{b}|{p}" for b, ps in paths.items() for p in ps} for paths in shadow_paths))
+        bases = found.members(main) if main in selected and main is not None else list(twins)
+        view = View.union(
+            own=own,
+            overlays=[own_of(top)[0] for top in overlays],
+            twins=twins,
+            shadow=sorted(shadow),
+            bases=[b for b in bases if b not in own],
+            extra=vaults,
+            hidden=hidden_sorted,
+            checkouts=checkouts,
+        )
     if cache is not None:
         cache[slot] = (stamp, view)
     return view
+
+
+def _select_checkouts(names: Sequence[str], repo_checkouts: Sequence[str], main: str | None) -> list[str] | None:
+    """*names* as checkouts of the repository, in the order given; ``None`` for ``"all"``."""
+    if CHECKOUT_ALL in names:
+        return None
+    selected: list[str] = []
+    unknown: list[str] = []
+    for name in names:
+        if name == CHECKOUT_MAIN and main is not None:
+            hit = [main]
+        elif name in repo_checkouts:
+            hit = [name]
+        else:
+            # A branch: the part of a worktree's name after its '@'. A convenience to look a
+            # name up by, never how a checkout's repository is decided.
+            hit = [c for c in repo_checkouts if c != main and c.endswith(f"@{name}")]
+        if len(hit) == 1:
+            selected.append(hit[0])
+        else:
+            unknown.append(name)
+    if unknown:
+        raise UnknownCheckoutError(unknown, repo_checkouts)
+    return list(dict.fromkeys(selected))
 
 
 # ---------------------------------------------------------------------------
@@ -1406,9 +1634,11 @@ async def _expand_context_inner(
     # Always fetch the target node. A base uid the view shadows answers as its twin in the
     # overlay (R5), and every neighbourhood read below is anchored on the twin.
     target_node = await graph.get_entity_by_uid(uid, label_value, view=view)
-    if target_node is None and (twin := view.twin_uid(uid)) is not None:
-        target_node = await graph.get_entity_by_uid(twin, label_value, view=view)
-        uid = twin
+    # A union view (plan C26) may list several overlays: the first that has the twin answers.
+    for twin in view.twin_uids(uid) if target_node is None else []:
+        if (target_node := await graph.get_entity_by_uid(twin, label_value, view=view)) is not None:
+            uid = twin
+            break
     if target_node is None:
         return None
 

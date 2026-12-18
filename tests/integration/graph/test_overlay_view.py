@@ -16,7 +16,7 @@ EnvVar is not one the indexer writes; it puts the label test on a traversal path
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -135,15 +135,24 @@ class TestResolveView:
         assert view.projects == (W, B)
         assert view.code_projects == (W, B)
         assert dict(view.shadow) == {"tb|mod.py": True, "tb|pkg/__init__.py": True}
-        assert dict(view.twins) == {B: W}
-        # Every other worktree of the repository, full or overlay (plan C4); not other repositories.
+        assert dict(view.twins) == {B: (W,)}
+        # Every other worktree, full or overlay (plan C26); never another repository's main.
         assert set(view.hidden) == {W2, FULL}
+        assert view.checkouts == (W,)
 
-    async def test_the_base_hides_overlays_and_nothing_else(self, world):
+    async def test_the_base_hides_every_worktree_and_nothing_else(self, world):
+        """C26: main answers for main -- a full worktree is a copy of it, not a repository."""
         view = await resolve_view(world, B)
         assert not view.is_overlay
         assert view.projects == (B,)
-        assert set(view.hidden) == {W, W2}
+        assert set(view.hidden) == {W, W2, FULL}
+        assert view.checkouts == (B,)
+
+    async def test_a_full_worktree_answers_from_its_own_copy(self, world):
+        view = await resolve_view(world, FULL)
+        assert not view.is_overlay
+        assert view.projects == (FULL,)
+        assert set(view.hidden) == {B, W, W2}
 
     async def test_a_cached_overlay_view_is_reused_until_the_overlay_changes(self, world):
         cache: dict = {}
@@ -189,8 +198,9 @@ class TestGetNode:
         cases = (
             (W, ["tb@br:mod.target_fn"]),
             (W2, ["tb:mod.target_fn"]),
-            # Main's base view: its own and the full worktree's (as today), never an overlay's.
-            (B, ["tb:mod.target_fn", "tb@full:mod.target_fn"]),
+            # Main's base view: its own only, never a worktree's, full or overlay (C26).
+            (B, ["tb:mod.target_fn"]),
+            (FULL, ["tb@full:mod.target_fn"]),
         )
         for project, expected in cases:
             view = await resolve_view(world, project)
@@ -286,8 +296,8 @@ class TestContext:
         assert stats["tb:mod.target_fn"].caller_names == ["run2"]
 
     async def test_the_base_view_answers_as_if_no_overlay_existed(self, world):
-        """T3 (seeded): main's context, call stats, get_node and search are the same with the
-        overlays deleted."""
+        """T3 (seeded): main's context, call stats, get_node and search are the same with every
+        worktree deleted."""
         vec = [1.0] + [0.0] * (world._dimension - 1)
         await world.write_embeddings(
             [
@@ -325,8 +335,8 @@ class TestContext:
         assert "tb:mod.target_fn" in text
         assert "tb:mod.target_fn" in vector  # the control: each channel answers at all
         await world.execute_write("MATCH ()-[r]->() WHERE type(r) STARTS WITH 'OVL_' DELETE r")
-        await world.execute_write("MATCH (n) WHERE n.project_name IN [$w, $w2] DETACH DELETE n", {"w": W, "w2": W2})
-        await world.execute_write("MATCH (p:Project) WHERE p.uid IN [$w, $w2] DELETE p", {"w": W, "w2": W2})
+        await world.execute_write("MATCH (n) WHERE n.project_name IN $ws DETACH DELETE n", {"ws": [W, W2, FULL]})
+        await world.execute_write("MATCH (p:Project) WHERE p.uid IN $ws DELETE p", {"ws": [W, W2, FULL]})
         plain = await resolve_view(world, B)
         assert plain.is_plain
         assert await answers(plain) == with_overlays
@@ -436,13 +446,13 @@ class TestGlobScope:
         assert not {W2, FULL} & set(view.projects)
         assert "tb|mod.py" in view.shadow
 
-    async def test_the_base_session_globs_past_the_overlays(self, make_session):
+    async def test_the_base_session_globs_past_every_worktree(self, make_session):
         from code_atlas.server.mcp import _resolve_hybrid_scope
 
         view = await _resolve_hybrid_scope(make_session(B), "tb*")
         assert view is not None
-        assert {B, FULL} <= set(view.projects)
-        assert not {W, W2} & set(view.projects)
+        assert B in view.projects
+        assert not {W, W2, FULL} & set(view.projects)
 
     async def test_a_name_given_outright_is_kept(self, make_session):
         from code_atlas.server.mcp import _resolve_hybrid_scope
@@ -624,7 +634,7 @@ class TestBlastRadius:
         assert "tb@br:mod.helper" in self._via(result)
 
     async def test_the_base_view_answers_as_if_no_overlay_existed(self, world):
-        """T3 (seeded) for the traversals: main's answers with the overlays deleted."""
+        """T3 (seeded) for the traversals: main's answers with every worktree deleted."""
 
         async def answers(project: str) -> tuple:
             blast = await self._blast(world, project, "tb:util.top", direction="callees", depth=3)
@@ -639,8 +649,8 @@ class TestBlastRadius:
 
         with_overlays = await answers(B)
         await world.execute_write("MATCH ()-[r]->() WHERE type(r) STARTS WITH 'OVL_' DELETE r")
-        await world.execute_write("MATCH (n) WHERE n.project_name IN [$w, $w2] DETACH DELETE n", {"w": W, "w2": W2})
-        await world.execute_write("MATCH (p:Project) WHERE p.uid IN [$w, $w2] DELETE p", {"w": W, "w2": W2})
+        await world.execute_write("MATCH (n) WHERE n.project_name IN $ws DETACH DELETE n", {"ws": [W, W2, FULL]})
+        await world.execute_write("MATCH (p:Project) WHERE p.uid IN $ws DELETE p", {"ws": [W, W2, FULL]})
         assert (await resolve_view(world, B)).is_plain
         assert await answers(B) == with_overlays
 
@@ -814,7 +824,7 @@ class TestWeights:
 
 async def test_the_base_view_traverses_as_if_no_overlay_existed(rich):
     """T3 (seeded) on the richer seed: main's trace and blast answers, counts included, are
-    unchanged when every overlay row is deleted."""
+    unchanged when every worktree row is deleted."""
     cases = [
         ("trace", "tb:util.top", "tb:util.leaf2"),
         ("trace", "tb:util.src", "tb:util.sink"),
@@ -838,8 +848,8 @@ async def test_the_base_view_traverses_as_if_no_overlay_existed(rich):
     with_overlays = await answers()
     assert [r.get("affected_count", r.get("hop_count")) for r in with_overlays] == [2, 2, 1, None, 2, 3, 6, 1]
     await rich.execute_write("MATCH ()-[r]->() WHERE type(r) STARTS WITH 'OVL_' DELETE r")
-    await rich.execute_write("MATCH (n) WHERE n.project_name IN [$w, $w2] DETACH DELETE n", {"w": W, "w2": W2})
-    await rich.execute_write("MATCH (p:Project) WHERE p.uid IN [$w, $w2] DELETE p", {"w": W, "w2": W2})
+    await rich.execute_write("MATCH (n) WHERE n.project_name IN $ws DETACH DELETE n", {"ws": [W, W2, FULL]})
+    await rich.execute_write("MATCH (p:Project) WHERE p.uid IN $ws DELETE p", {"ws": [W, W2, FULL]})
     assert (await resolve_view(rich, B)).is_plain
     assert await answers() == with_overlays
 
@@ -891,3 +901,618 @@ class TestTraversalToolTranslation:
         assert blast["code"] == "NOT_FOUND"
         trace = await _invoke_tool(session, "trace_path", from_uid="tb:mod.helper", to_uid="tb:util.leaf2")
         assert trace["code"] == "NOT_FOUND"
+
+
+# -- C26: a session answers for its own checkout; `checkout` overrides it ---------------------
+
+
+async def test_the_views_map_reads_null_and_missing_keys_as_null(world):
+    """The edge predicate ``v[r.view] IS NOT NULL`` on real Memgraph: an empty map (a base view)
+    and a missing or null key all read as null, so they admit no OVL_ edge."""
+    (row,) = await world.execute(
+        "WITH $v AS v, $e AS e RETURN v['tb@br'] IS NULL AS missing, v[null] IS NULL AS null_key, "
+        "e['tb@br'] IS NULL AS empty, v['tb@br'] IS NOT NULL AS hit",
+        {"v": {"tb@other": True, "tb@br": True}, "e": {}},
+    )
+    assert row == {"missing": False, "null_key": True, "empty": True, "hit": True}
+
+
+class TestCheckoutRule:
+    async def test_worktrees_of_other_repositories_are_hidden_too(self, world):
+        """A worktree is never a repository of its own; another repository's main stays visible."""
+        await world.execute_write(
+            "CREATE (:Project:Entity {uid: 'lib@x', name: 'lib@x', project_name: 'lib@x', main_root: '/r/lib'})"
+        )
+        for project in (B, W, FULL, "lib"):
+            view = await resolve_view(world, project)
+            assert "lib@x" in view.hidden, project
+            assert "lib" not in view.hidden, project
+        # "all" is every checkout of *this* repository: another repository's worktree stays
+        # hidden, or get_node (which is not project-scoped) would answer from it.
+        every = await resolve_view(world, B, checkout=["all"])
+        assert set(every.hidden) == {"lib@x"}
+        assert "lib" not in every.hidden
+        assert not (set(every.hidden) & {B, W, W2, FULL})
+
+    async def test_a_worktree_indexed_before_main_root_is_found_by_its_directory(self, world):
+        """No ``main_root`` stamped: Claude Code's ``<main>/.claude/worktrees/<name>`` layout
+        still ties it to its main checkout -- never its name, which names no project here."""
+        await world.execute_write(
+            "CREATE (:Project:Entity {uid: 'agent-1@agent-1', name: 'agent-1@agent-1', "
+            "project_name: 'agent-1@agent-1', root_path: '/r/tb/.claude/worktrees/agent-1'})"
+        )
+        assert "agent-1@agent-1" in (await resolve_view(world, B)).hidden
+        assert "agent-1@agent-1" in (await resolve_view(world, B, checkout=["all"])).projects
+
+
+class TestCheckoutOverride:
+    async def test_all_is_every_checkout_physically(self, world):
+        view = await resolve_view(world, W, checkout=["all"])
+        assert view.is_plain
+        assert view.checkouts == (B, W, FULL, W2)
+        assert set(view.projects) == {B, W, W2, FULL}
+        rows = await world.get_node_exact_matches("target_fn", "", 10, view=view)
+        assert _uids(rows) == ["tb:mod.target_fn", "tb@br:mod.target_fn", "tb@full:mod.target_fn"]
+
+    async def test_names_branches_and_main_resolve_to_checkouts(self, world):
+        view = await resolve_view(world, FULL, checkout=["main", "br"])
+        assert view.checkouts == (B, W)
+        # Main is listed, so every main file shows beside W's versions.
+        assert dict(view.shadow) == {}
+        assert set(view.hidden) == {W2, FULL}
+        rows = await world.get_node_exact_matches("target_fn", "", 10, view=view)
+        assert _uids(rows) == ["tb:mod.target_fn", "tb@br:mod.target_fn"]
+
+    async def test_an_unknown_checkout_names_the_valid_ones(self, world):
+        from code_atlas.search.engine import UnknownCheckoutError
+
+        with pytest.raises(UnknownCheckoutError) as caught:
+            await resolve_view(world, B, checkout=["nope"])
+        assert caught.value.valid == (B, W, FULL, W2)
+        # Another repository's checkout is not one of this repository's.
+        with pytest.raises(UnknownCheckoutError):
+            await resolve_view(world, B, checkout=["lib"])
+
+    async def test_a_union_of_overlays_shadows_only_what_both_replace(self, world):
+        view = await resolve_view(world, B, checkout=[W, W2])
+        assert view.is_overlay
+        assert dict(view.views) == {W: True, W2: True}
+        # W shadows mod.py and pkg/__init__.py, W2 caller.py: nothing is replaced by both.
+        assert dict(view.shadow) == {}
+        assert set(view.hidden) == {FULL}
+        assert view.twin_uids("tb:mod.target_fn") == ["tb@br:mod.target_fn", "tb@other:mod.target_fn"]
+        rows = await world.get_node_exact_matches("target_fn", "", 10, view=view)
+        assert _uids(rows) == ["tb:mod.target_fn", "tb@br:mod.target_fn"]
+        # Each listed overlay's own OVL_ edges are walked, in the one query.
+        callers = await world.get_callers("tb:mod.target_fn", "", 1, 20, view=view)
+        assert sorted(r["uid"] for r in callers) == ["tb:caller.run", "tb@other:caller.run2"]
+        twin_callers = await world.get_callers("tb@br:mod.target_fn", "", 1, 20, view=view)
+        assert [r["uid"] for r in twin_callers] == ["tb:caller.run"]
+
+    async def test_a_union_shadow_is_the_intersection(self, world):
+        await world.set_overlay_state(W2, mode="overlay", mode_reason="", base_project=B, shadow_paths=["mod.py"])
+        view = await resolve_view(world, B, checkout=[W, W2])
+        assert dict(view.shadow) == {"tb|mod.py": True}
+        # A full worktree listed beside them is a copy of everything: main shows unshadowed.
+        assert dict((await resolve_view(world, B, checkout=[W, FULL])).shadow) == {}
+
+    async def test_the_cache_follows_the_selection(self, world):
+        cache: dict = {}
+        single = await resolve_view(world, B, checkout=[W], cache=cache)
+        union = await resolve_view(world, B, checkout=[W, W2], cache=cache)
+        assert union is not single
+        assert await resolve_view(world, B, checkout=[W, W2], cache=cache) is union
+
+
+class TestCheckoutTools:
+    """The query tools' ``checkout`` parameter, and the ``checkout`` every answer names."""
+
+    async def test_every_answer_names_its_checkout(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        node = await _invoke_tool(session, "get_node", name="target_fn")
+        assert node["checkout"] == [W]
+        ctx = await _invoke_tool(session, "get_context", uid="tb:mod.target_fn")
+        assert ctx["checkout"] == [W]
+        text = await _invoke_tool(session, "text_search", query="target_fn")
+        assert text["checkout"] == [W]
+        blast = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn")
+        assert blast["checkout"] == [W]
+        trace = await _invoke_tool(session, "trace_path", from_uid="tb:caller.run", to_uid="tb:mod.target_fn")
+        assert trace["checkout"] == [W]
+
+    async def test_get_node_in_a_union_returns_every_twin(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(B)
+        result = await _invoke_tool(session, "get_node", name="tb:mod.target_fn", checkout=f'["{W}", "{W2}"]')
+        assert result["checkout"] == [W, W2]
+        assert {r["uid"] for r in result["results"]} == {"tb:mod.target_fn", "tb@br:mod.target_fn"}
+        assert "translated_from" not in result
+
+    async def test_all_reads_every_checkout(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "get_node", name="target_fn", checkout="all")
+        assert result["checkout"] == [B, W, FULL, W2]
+        assert {r["uid"] for r in result["results"]} == {
+            "tb:mod.target_fn",
+            "tb@br:mod.target_fn",
+            "tb@full:mod.target_fn",
+        }
+
+    async def test_an_unknown_checkout_is_an_error_naming_the_valid_ones(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "hybrid_search", query="target_fn", checkout="nope")
+        assert result["code"] == "UNKNOWN_CHECKOUT"
+        assert all(name in result["error"] for name in (B, W, W2, FULL))
+
+    async def test_a_checkout_beside_another_repositorys_project_is_refused(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        result = await _invoke_tool(session, "text_search", query="target_fn", project="lib", checkout="all")
+        assert result["code"] == "INVALID_ARGUMENT"
+        result = await _invoke_tool(session, "hybrid_search", query="target_fn", scope="lib", checkout=W)
+        assert result["code"] == "INVALID_ARGUMENT"
+
+
+# -- C26 coverage: the tools, end to end, on the default rule and on every override --------
+#
+# Added on top of the base seed. ``env:SHARED`` is a ``_global`` EnvVar both main and the full
+# worktree reach: main's ``reader`` and FULL's own copy call it, it calls a ``hook`` in each,
+# and main's ``start`` reaches it only through ``tb@full:util.mid``. So from main, every FULL
+# row is one hop from something main legitimately sees.
+_SHARED_NODES = [
+    ("EnvVar", "env:SHARED", "_global", None, "SHARED"),
+    ("Callable", "tb:util.reader", B, "util.py", "reader"),
+    ("Callable", "tb@full:util.reader", FULL, "util.py", "reader"),
+    ("Callable", "tb:util.hook", B, "util.py", "hook"),
+    ("Callable", "tb@full:util.hook", FULL, "util.py", "hook"),
+    ("Callable", "tb:util.start", B, "util.py", "start"),
+    ("Callable", "tb@full:util.mid", FULL, "util.py", "mid"),
+]
+_SHARED_EDGES = [
+    ("tb:util.reader", "env:SHARED"),
+    ("tb@full:util.reader", "env:SHARED"),
+    ("env:SHARED", "tb:util.hook"),
+    ("env:SHARED", "tb@full:util.hook"),
+    ("tb:util.start", "tb@full:util.mid"),
+    ("tb@full:util.mid", "env:SHARED"),
+]
+
+
+@pytest.fixture
+async def shared(world: GraphClient) -> GraphClient:
+    for label, uid, project, file_path, name in _SHARED_NODES:
+        await world.execute_write(
+            f"CREATE (:{label}:Entity {{uid: $uid, project_name: $p, file_path: $f, name: $name, "
+            "qualified_name: $uid})",
+            {"uid": uid, "p": project, "f": file_path, "name": name},
+        )
+    for a, b in _SHARED_EDGES:
+        await world.execute_write("MATCH (a {uid: $a}), (b {uid: $b}) CREATE (a)-[:CALLS]->(b)", {"a": a, "b": b})
+    return world
+
+
+def _result_uids(result: dict) -> set[str]:
+    """The code uids of a result; ``tb:note:why`` (docstring "why target_fn") left out."""
+    assert "error" not in result, result
+    return {r["uid"] for r in result["results"]} - {"tb:note:why"}
+
+
+def _affected(result: dict) -> set[str]:
+    assert "error" not in result, result
+    return {a["uid"] for a in result["affected"]}
+
+
+class TestMainSessionHidesAFullWorktree:
+    """C26: a full worktree is a copy of main, not a repository of its own, so main's session
+    never answers from it -- not by name, not by uid, and not one hop past a shared node.
+    Each test's ``checkout="all"`` control shows the row exists and the tool would return it."""
+
+    @pytest.fixture
+    def session(self, shared, make_session):
+        return make_session(B)
+
+    async def test_search_tools(self, session, monkeypatch):
+        from code_atlas.server import mcp
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        vec = [1.0] + [0.0] * (session.graph._dimension - 1)
+        await session.graph.write_embeddings([("tb:mod.target_fn", vec), ("tb@full:mod.target_fn", vec)])
+
+        async def embed(_app, _query):
+            return vec
+
+        monkeypatch.setattr(mcp, "_embed_query", embed)
+        calls = {
+            "text_search": {"query": "target_fn"},
+            "hybrid_search": {"query": "target_fn", "search_types": "graph,bm25"},
+            "vector_search": {"query": "target_fn"},
+        }
+        for tool, kwargs in calls.items():
+            mine = _result_uids(await _invoke_tool(session, tool, **kwargs))
+            assert "tb:mod.target_fn" in mine, tool
+            assert not any(u.startswith("tb@") for u in mine), (tool, mine)
+            everything = _result_uids(await _invoke_tool(session, tool, checkout="all", **kwargs))
+            assert "tb@full:mod.target_fn" in everything, tool
+
+    async def test_get_node_by_name_and_by_uid(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        assert _result_uids(await _invoke_tool(session, "get_node", name="target_fn")) == {"tb:mod.target_fn"}
+        assert _result_uids(await _invoke_tool(session, "get_node", name="reader")) == {"tb:util.reader"}
+        by_uid = await _invoke_tool(session, "get_node", name="tb@full:mod.target_fn")
+        assert _result_uids(by_uid) == set()
+        assert "translated_from" not in by_uid
+        control = await _invoke_tool(session, "get_node", name="tb@full:mod.target_fn", checkout="all")
+        assert _result_uids(control) == {"tb@full:mod.target_fn"}
+
+    async def test_get_context(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        assert (await _invoke_tool(session, "get_context", uid="tb@full:mod.target_fn"))["code"] == "NOT_FOUND"
+        # The shared global's neighbourhood keeps main's side of it only.
+        ctx = await _invoke_tool(session, "get_context", uid="env:SHARED")
+        assert {c["uid"] for c in ctx["callers"]} == {"tb:util.reader"}
+        assert {c["uid"] for c in ctx["callees"]} == {"tb:util.hook"}
+        control = await _invoke_tool(session, "get_context", uid="env:SHARED", checkout="all")
+        assert {c["uid"] for c in control["callers"]} == {"tb:util.reader", "tb@full:util.reader", "tb@full:util.mid"}
+
+    async def test_blast_radius_through_a_shared_global(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        callers = await _invoke_tool(session, "blast_radius", uid="env:SHARED", max_depth=2)
+        assert _affected(callers) == {"tb:util.reader"}
+        callees = await _invoke_tool(session, "blast_radius", uid="tb:util.reader", direction="callees", max_depth=2)
+        assert _affected(callees) == {"env:SHARED", "tb:util.hook"}
+        control = await _invoke_tool(session, "blast_radius", uid="env:SHARED", max_depth=2, checkout="all")
+        assert _affected(control) == {"tb:util.reader", "tb@full:util.reader", "tb@full:util.mid", "tb:util.start"}
+        assert (await _invoke_tool(session, "blast_radius", uid="tb@full:util.reader"))["code"] == "NOT_FOUND"
+
+    async def test_trace_path_through_a_shared_global(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        # Both ends are main's; the only route runs through FULL's ``mid``.
+        hidden_middle = await _invoke_tool(session, "trace_path", from_uid="tb:util.start", to_uid="env:SHARED")
+        assert hidden_middle["found"] is False, hidden_middle
+        to_full = await _invoke_tool(session, "trace_path", from_uid="tb:util.reader", to_uid="tb@full:util.hook")
+        assert to_full["code"] == "NOT_FOUND"
+        assert (await _invoke_tool(session, "trace_path", from_uid="tb:util.reader", to_uid="tb:util.hook"))["found"]
+        for a, b in (("tb:util.start", "env:SHARED"), ("tb:util.reader", "tb@full:util.hook")):
+            control = await _invoke_tool(session, "trace_path", from_uid=a, to_uid=b, checkout="all")
+            assert control["found"] is True, (a, b, control)
+
+
+class TestWorktreeSessionFallsBackToMain:
+    """An overlay session answers with its own diff nodes, and with main's for every file it
+    left alone; never with a sibling worktree's, full or overlay."""
+
+    @pytest.fixture
+    def session(self, shared, make_session):
+        return make_session(W)
+
+    async def test_own_diff_nodes_first_then_main(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        # mod.py changed in W: W's version only.
+        assert _result_uids(await _invoke_tool(session, "get_node", name="target_fn")) == {"tb@br:mod.target_fn"}
+        assert _result_uids(await _invoke_tool(session, "text_search", query="target_fn")) == {"tb@br:mod.target_fn"}
+        # caller.py and util.py unchanged in W: main's, and never FULL's own copy beside it.
+        assert _result_uids(await _invoke_tool(session, "get_node", name="run")) == {"tb:caller.run"}
+        assert _result_uids(await _invoke_tool(session, "get_node", name="reader")) == {"tb:util.reader"}
+        assert _result_uids(await _invoke_tool(session, "get_node", name="run2")) == set()
+        # Main's unchanged caller reaches W's twin over W's retarget.
+        ctx = await _invoke_tool(session, "get_context", uid="tb:caller.run")
+        assert {c["uid"] for c in ctx["callees"]} == {"tb@br:mod.target_fn"}
+        blast = await _invoke_tool(session, "blast_radius", uid="env:SHARED", max_depth=2)
+        assert _affected(blast) == {"tb:util.reader"}
+
+
+def _git(cwd, *args: str) -> None:
+    import subprocess
+
+    subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True
+    )
+
+
+async def test_a_session_that_switches_worktrees_answers_for_the_new_one(
+    shared, event_bus, settings, tmp_path, monkeypatch
+):
+    """The real move: the hook records the session's cwd, ``_follow_session_cwd`` re-roots
+    the server, and the next answer is the new checkout's -- one AppContext, one view cache,
+    across four checkouts and back. Only the queue and the indexer are stubbed: a switch
+    starts indexing the checkout, which is not under test. Each worktree directory is
+    named ``tb`` so it derives the seeded ``tb@<branch>`` project name."""
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from code_atlas import hooks
+    from code_atlas.search.ratelimit import unpaced
+    from code_atlas.server import mcp
+    from code_atlas.settings import AtlasSettings, EmbeddingSettings
+    from tests.unit.server.test_mcp import _invoke_tool
+
+    main = tmp_path / B
+    main.mkdir()
+    _git(main, "init", "-q")
+    _git(main, "commit", "-q", "--allow-empty", "-m", "init")
+    roots = {B: main.resolve()}
+    for project in (W, W2, FULL):
+        branch = project.split("@", 1)[1]
+        _git(main, "worktree", "add", "-q", str(tmp_path / "wt" / branch / B), "-b", branch)
+        roots[project] = (tmp_path / "wt" / branch / B).resolve()
+    # A worktree with no indexed state is answered from main (``_served_project``); these are indexed.
+    import subprocess
+
+    head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=main, check=True, capture_output=True, text=True)
+    await shared.execute_write("MATCH (p:Project) SET p.git_hash = $h", {"h": head.stdout.strip()})
+
+    async def ping() -> bool:
+        return True
+
+    @asynccontextmanager
+    async def fake_use_queue(_settings, *, limiter, project_name):
+        yield SimpleNamespace(project=project_name, ping=ping), limiter
+
+    monkeypatch.setattr(mcp, "use_queue", fake_use_queue)
+    monkeypatch.setattr(mcp, "_spawn_indexing", lambda *_a, **_kw: None)
+    monkeypatch.setenv("CLAUDE_PID", "4242")
+    launch = AtlasSettings(project_root=roots[B], backend=settings.backend, embeddings=EmbeddingSettings(enabled=False))
+    app = mcp.AppContext(
+        graph=shared,
+        bus=event_bus,
+        settings=launch,
+        embed=None,
+        limiter=unpaced(),
+        launch_settings=launch,
+        launch_bus=event_bus,
+        bound_project=B,
+        launch_project=B,
+    )
+    expected = {
+        W: {"tb@br:mod.target_fn"},
+        B: {"tb:mod.target_fn"},
+        W2: {"tb:mod.target_fn"},
+        FULL: {"tb@full:mod.target_fn"},
+    }
+    for project in (W, B, W2, FULL, W):
+        hooks.record_session_cwd({"session_id": "s1", "new_cwd": str(roots[project])}, "cwd-changed")
+        result = await _invoke_tool(app, "get_node", name="target_fn")
+        assert app.bound_project == project
+        assert result["checkout"] == [project]
+        assert _result_uids(result) == expected[project], project
+        (target,) = expected[project]
+        callers = await _invoke_tool(app, "blast_radius", uid=target)
+        assert callers["checkout"] == [project]
+        assert ("tb@other:caller.run2" in _affected(callers)) == (project == W2), project
+
+
+class TestCheckoutOverrideTools:
+    """The ``checkout`` parameter through the tools: one other checkout, unions, main, all."""
+
+    async def test_a_single_other_worktree(self, shared, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        # By branch name: tb@other's view, which reads mod.py from main and has run2.
+        node = await _invoke_tool(session, "get_node", name="target_fn", checkout="other")
+        assert node["checkout"] == [W2]
+        assert _result_uids(node) == {"tb:mod.target_fn"}
+        assert _result_uids(await _invoke_tool(session, "get_node", name="run2", checkout=W2)) == {
+            "tb@other:caller.run2"
+        }
+        # W2 changed caller.py, so main's caller.run is shadowed there: only W2's own caller.
+        blast = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn", checkout=[W2])
+        assert _affected(blast) == {"tb@other:caller.run2"}
+        # From main, a full worktree by its project name: its own copy alone.
+        main = make_session(B)
+        assert _result_uids(await _invoke_tool(main, "get_node", name="target_fn", checkout=FULL)) == {
+            "tb@full:mod.target_fn"
+        }
+        assert _affected(await _invoke_tool(main, "blast_radius", uid="env:SHARED", checkout=FULL)) == {
+            "tb@full:util.reader",
+            "tb@full:util.mid",
+        }
+
+    async def test_two_overlays_walk_both_overlays_edges(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(B)
+        callees = {}
+        for checkout in ([W], [W2], [W, W2]):
+            result = await _invoke_tool(
+                session, "blast_radius", uid="tb:util.top", direction="callees", max_depth=1, checkout=checkout
+            )
+            assert result["checkout"] == checkout
+            callees[tuple(checkout)] = _affected(result)
+        # W's retarget into its helper twin, W2's own call to util.other: each only where listed.
+        assert "tb@br:mod.helper" in callees[(W,)]
+        assert "tb:util.other" not in callees[(W,)]
+        assert "tb:util.other" in callees[(W2,)]
+        assert "tb@br:mod.helper" not in callees[(W2,)]
+        assert {"tb@br:mod.helper", "tb:util.other"} <= callees[(W, W2)]
+        # W alone shadows mod.py; the union shadows only what both replace, so main's helper shows.
+        assert "tb:mod.helper" in callees[(W, W2)]
+        assert "tb:mod.helper" not in callees[(W,)]
+
+    async def test_two_overlays_shadowing_one_file_answer_with_both_twins(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(B)
+        await session.graph.set_overlay_state(
+            W2, mode="overlay", mode_reason="", base_project=B, shadow_paths=["mod.py"]
+        )
+        await session.graph.execute_write(
+            "CREATE (:Callable:Entity {uid: 'tb@other:mod.target_fn', project_name: $w2, file_path: 'mod.py', "
+            "name: 'target_fn', qualified_name: 'mod.target_fn'})",
+            {"w2": W2},
+        )
+        await session.graph.execute_write(
+            "MATCH (a {uid: 'tb:caller.run'}), (b {uid: 'tb@other:mod.target_fn'}) "
+            "CREATE (a)-[:OVL_CALLS {view: $w2, retarget: true}]->(b)",
+            {"w2": W2},
+        )
+        node = await _invoke_tool(session, "get_node", name="tb:mod.target_fn", checkout=f"{W},{W2}")
+        # Both replace mod.py, so main's version is shadowed in the union: only the twins answer.
+        assert node["translated_from"] == "tb:mod.target_fn"
+        assert _result_uids(node) == {"tb@br:mod.target_fn", "tb@other:mod.target_fn"}
+        by_name = await _invoke_tool(session, "get_node", name="target_fn", checkout=[W, W2])
+        assert _result_uids(by_name) == {"tb@br:mod.target_fn", "tb@other:mod.target_fn"}
+        # Each twin's caller comes in over its own overlay's retarget.
+        for twin in ("tb@br:mod.target_fn", "tb@other:mod.target_fn"):
+            blast = await _invoke_tool(session, "blast_radius", uid=twin, checkout=[W, W2])
+            assert _affected(blast) == {"tb:caller.run"}, twin
+        # Main listed beside them: main's file shows again.
+        with_main = await _invoke_tool(session, "get_node", name="target_fn", checkout=["main", W, W2])
+        assert _result_uids(with_main) == {"tb:mod.target_fn", "tb@br:mod.target_fn", "tb@other:mod.target_fn"}
+
+    async def test_a_list_with_main(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W2)
+        node = await _invoke_tool(session, "get_node", name="target_fn", checkout="main,br")
+        assert node["checkout"] == [B, W]
+        assert _result_uids(node) == {"tb:mod.target_fn", "tb@br:mod.target_fn"}
+        # By uid too: main's row is found, and the listed overlay's version still answers beside
+        # it -- each listed checkout's version of a file, not just the first one found.
+        by_uid = await _invoke_tool(session, "get_node", name="tb:mod.target_fn", checkout="main,br")
+        assert _result_uids(by_uid) == {"tb:mod.target_fn", "tb@br:mod.target_fn"}
+        assert "translated_from" not in by_uid
+        # The asking checkout is not listed: its own node and its own edge are out.
+        assert _result_uids(await _invoke_tool(session, "get_node", name="run2", checkout="main,br")) == set()
+        base_callers = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn", checkout="main,br")
+        assert _affected(base_callers) == {"tb:caller.run"}
+        twin_callers = await _invoke_tool(session, "blast_radius", uid="tb@br:mod.target_fn", checkout="main,br")
+        assert _affected(twin_callers) == {"tb:caller.run"}
+        text = await _invoke_tool(session, "text_search", query="target_fn", checkout='["main", "br"]')
+        assert text["checkout"] == [B, W]
+        assert _result_uids(text) == {"tb:mod.target_fn", "tb@br:mod.target_fn"}
+
+    async def test_all_through_the_search_and_traversal_tools(self, shared, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        every = {"tb:mod.target_fn", "tb@br:mod.target_fn", "tb@full:mod.target_fn"}
+        for tool, kwargs in (
+            ("text_search", {"query": "target_fn"}),
+            ("hybrid_search", {"query": "target_fn", "search_types": "graph,bm25"}),
+        ):
+            result = await _invoke_tool(session, tool, checkout="all", **kwargs)
+            assert result["checkout"] == [B, W, FULL, W2], tool
+            assert _result_uids(result) == every, tool
+        # Physically: nothing shadowed, nothing hidden -- and a plain view's text walks base edge
+        # types only, so W2's OVL_CALLS into main's target_fn is not walked (an open question
+        # for C26, pinned here so a change to it is deliberate).
+        callers = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn", checkout="all")
+        assert _affected(callers) == {"tb:caller.run"}
+
+    @pytest.mark.parametrize(
+        ("tool", "kwargs"),
+        [
+            ("get_node", {"name": "target_fn"}),
+            ("get_context", {"uid": "tb:mod.target_fn"}),
+            ("text_search", {"query": "target_fn"}),
+            ("vector_search", {"query": "target_fn"}),
+            ("hybrid_search", {"query": "target_fn"}),
+            ("trace_path", {"from_uid": "tb:caller.run", "to_uid": "tb:mod.target_fn"}),
+            ("blast_radius", {"uid": "tb:mod.target_fn"}),
+        ],
+    )
+    async def test_every_tool_refuses_an_unknown_checkout(self, make_session, tool, kwargs):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), tool, checkout=["br", "nope"], **kwargs)
+        assert result["code"] == "UNKNOWN_CHECKOUT", result
+        assert "'nope'" in result["error"]
+        assert all(name in result["error"] for name in (B, W, W2, FULL))
+
+    async def test_vector_search_beside_another_repositorys_project_is_refused(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "vector_search", query="x", project="lib", checkout=W)
+        assert result["code"] == "INVALID_ARGUMENT"
+
+    async def test_hybrid_and_vector_search_name_their_checkout(self, make_session, monkeypatch):
+        from code_atlas.server import mcp
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        vec = [1.0] + [0.0] * (session.graph._dimension - 1)
+        await session.graph.write_embeddings([("tb@br:mod.target_fn", vec)])
+
+        async def embed(_app, _query):
+            return vec
+
+        monkeypatch.setattr(mcp, "_embed_query", embed)
+        for checkout, expected in (("", [W]), ("main", [B]), ("br,other", [W, W2])):
+            hybrid = await _invoke_tool(
+                session, "hybrid_search", query="target_fn", search_types="graph,bm25", checkout=checkout
+            )
+            assert hybrid["checkout"] == expected, checkout
+            vector = await _invoke_tool(session, "vector_search", query="target_fn", checkout=checkout)
+            assert vector["checkout"] == expected, checkout
+
+
+class TestCliSearchCheckout:
+    """``atlas search`` answers for the checkout it runs in, and ``--checkout`` overrides it.
+
+    Synchronous on purpose: the command runs its own event loop, which cannot start inside
+    the test's. The seeded graph stays on the testcontainer the CLI connects to."""
+
+    @staticmethod
+    def _search(settings, monkeypatch, root, *args: str) -> tuple[int, Any]:
+        import json
+
+        from typer.testing import CliRunner
+
+        from code_atlas import cli
+
+        monkeypatch.setattr(cli, "_load_settings", lambda **_: settings.model_copy(update={"project_root": root}))
+        result = CliRunner().invoke(cli.app, ["--json", "search", "target_fn", "--type", "bm25", *args])
+        if result.exit_code != 0:
+            return result.exit_code, result.output
+        return 0, json.loads(result.stdout)
+
+    @pytest.fixture
+    def roots(self, world, tmp_path):
+        out = {}
+        for name in (B, W):
+            out[name] = tmp_path / name
+            out[name].mkdir()
+        return out
+
+    def test_the_default_is_the_checkout_you_are_in(self, settings, monkeypatch, roots):
+        for project, expected in ((B, {"tb:mod.target_fn"}), (W, {"tb@br:mod.target_fn"})):
+            code, payload = self._search(settings, monkeypatch, roots[project])
+            assert code == 0, payload
+            assert payload["checkout"] == [project]
+            assert {r["uid"] for r in payload["results"]} - {"tb:note:why"} == expected, project
+
+    def test_checkout_repeated_comma_separated_and_all(self, settings, monkeypatch, roots):
+        cases = (
+            (("--checkout", "main"), [B], {"tb:mod.target_fn"}),
+            (("--checkout", "main", "--checkout", "br"), [B, W], {"tb:mod.target_fn", "tb@br:mod.target_fn"}),
+            (("--checkout", "main,br"), [B, W], {"tb:mod.target_fn", "tb@br:mod.target_fn"}),
+            (
+                ("--checkout", "all"),
+                [B, W, FULL, W2],
+                {"tb:mod.target_fn", "tb@br:mod.target_fn", "tb@full:mod.target_fn"},
+            ),
+        )
+        for args, checkouts, expected in cases:
+            code, payload = self._search(settings, monkeypatch, roots[W], *args)
+            assert code == 0, (args, payload)
+            assert payload["checkout"] == checkouts, args
+            assert {r["uid"] for r in payload["results"]} - {"tb:note:why"} == expected, args
+
+    def test_an_unknown_checkout_and_a_scope_beside_it_exit_1(self, settings, monkeypatch, roots):
+        code, output = self._search(settings, monkeypatch, roots[B], "--checkout", "nope")
+        assert code == 1
+        assert "nope" in output
+        code, output = self._search(settings, monkeypatch, roots[B], "--checkout", "br", "--scope", B)
+        assert code == 1

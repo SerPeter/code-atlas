@@ -399,7 +399,17 @@ class TestGetContext:
     async def test_get_context_response_shape(self, app_ctx, seeded_graph):
         """Verify all expected top-level keys are present."""
         result = await _invoke_tool(app_ctx, "get_context", uid="test-project:mypackage.mymodule.MyClass")
-        expected_keys = {"node", "parent", "siblings", "callers", "callees", "docs", "package_context", "query_ms"}
+        expected_keys = {
+            "node",
+            "parent",
+            "siblings",
+            "callers",
+            "callees",
+            "docs",
+            "package_context",
+            "query_ms",
+            "checkout",  # the checkout it answered for (plan C26)
+        }
         assert expected_keys == set(result.keys())
 
 
