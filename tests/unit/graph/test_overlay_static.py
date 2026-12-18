@@ -1,0 +1,602 @@
+"""Static guards for the overlay query form (ADR-0057 Decision 2, tests T9 and T14).
+
+Layer A reads the source: every relationship pattern the Cypher-building modules write is
+found, classified as typed or untyped, and checked against ``overlay_patterns.toml``.
+Layer B renders the queries: every view-taking ``GraphBackend`` read is called against a
+recording ``execute`` and the text it would send is checked.
+
+Both layers carry the same ratchet, ``[[not_yet_view_aware]]``: a function on it has a
+``view`` parameter but does not yet build its query from the view, so the view rules skip
+it. Converting a read means taking it off the list; an empty list is the end state.
+"""
+
+from __future__ import annotations
+
+import ast
+import functools
+import inspect
+import re
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+import code_atlas
+from code_atlas.graph.client import GraphClient
+from code_atlas.graph.protocol import View
+from code_atlas.settings import AtlasSettings
+
+SRC = Path(code_atlas.__file__).parent
+ALLOWLIST = tomllib.loads((Path(__file__).parent / "overlay_patterns.toml").read_text(encoding="utf-8"))
+
+# The modules that build Memgraph Cypher by hand. search/guidance.py holds examples for
+# agents, backends/sqlite_graph.py is SQL, and dream.py and indexing/ reach the graph
+# only through GraphBackend methods.
+SCANNED = ("graph/client.py", "server/analysis.py", "server/mcp.py", "hooks.py")
+
+# ---------------------------------------------------------------------------
+# Layer A: the source scan
+# ---------------------------------------------------------------------------
+
+# A placeholder is rendered as \x00<index>\x01 while scanning, so brackets inside an
+# interpolated expression (``{x[0]}``) never unbalance the bracket counter.
+_OPEN, _CLOSE = "\x00", "\x01"
+_PLACEHOLDER = re.compile(f"{_OPEN}(\\d+){_CLOSE}")
+_BARE_ARROW = re.compile(r"\)\s*(<--|-->|--)\s*\(")
+_TYPE_TEST = re.compile(r"type\(\s*\w+\s*\)\s*(?:=|<>|IN\b|STARTS\s+WITH\b)", re.IGNORECASE)
+_TYPED_BODY = re.compile(r"^\s*[A-Za-z_]?\w*\s*:")
+_VIEW_HELPERS = ("view_types(", "view_type_list(")
+
+
+@dataclass(frozen=True)
+class Site:
+    file: str
+    function: str
+    kind: str  # "untyped", "typed" or "type_test"
+    pattern: str  # whitespace-normalised, placeholders rendered as {expr}
+    via_view: bool  # the type text comes from view_types()/view_type_list()
+
+
+@dataclass(frozen=True)
+class _Text:
+    text: str
+    exprs: tuple[str, ...]
+    function: str  # the outermost enclosing def, "Class.method" or "function"; "" at module level
+
+
+def _render(node: ast.Constant | ast.JoinedStr) -> tuple[str, tuple[str, ...]]:
+    if isinstance(node, ast.Constant):
+        return str(node.value), ()
+    parts: list[str] = []
+    exprs: list[str] = []
+    for value in node.values:
+        if isinstance(value, ast.Constant):
+            parts.append(str(value.value))
+        else:
+            assert isinstance(value, ast.FormattedValue)
+            parts.append(f"{_OPEN}{len(exprs)}{_CLOSE}")
+            exprs.append(ast.unparse(value.value))
+    return "".join(parts), tuple(exprs)
+
+
+_LOG_METHODS = frozenset({"debug", "info", "warning", "error", "exception", "critical"})
+
+
+def _prose(tree: ast.Module) -> set[int]:
+    """Strings that are never sent to the database: docstrings and log-call arguments."""
+    ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            body = node.body
+            if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):
+                ids.add(id(body[0].value))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr in _LOG_METHODS
+            and ast.unparse(node.func.value) in {"logger", "log", "logging"}
+        ):
+            ids.update(id(arg) for arg in node.args)
+    return ids
+
+
+def _texts(tree: ast.Module) -> list[_Text]:
+    """Every string in the module with its outermost enclosing function. A JoinedStr is one
+    text; its literal parts are not visited again, but strings nested inside its
+    interpolated expressions are (``{expand(f'*BFS ..{n}')}``)."""
+    skip = _prose(tree)
+    out: list[_Text] = []
+
+    def visit(node: ast.AST, scope: str, cls: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not scope:
+            scope = f"{cls}.{node.name}" if cls else node.name
+        elif isinstance(node, ast.ClassDef) and not scope:
+            cls = node.name
+        if isinstance(node, ast.JoinedStr) or (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+            if id(node) not in skip:
+                text, exprs = _render(node)
+                out.append(_Text(text, exprs, scope))
+            if isinstance(node, ast.JoinedStr):
+                for value in node.values:
+                    if isinstance(value, ast.FormattedValue):
+                        visit(value.value, scope, cls)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, scope, cls)
+
+    visit(tree, "", "")
+    return out
+
+
+def _balanced(text: str, start: int, open_: str, close: str) -> int:
+    """Index just past the bracket closing the one at *start*, or -1."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == open_:
+            depth += 1
+        elif text[i] == close:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _node_before(text: str, end: int) -> str:
+    """The ``(...)`` node pattern ending at *end* (exclusive), or "" when there is none."""
+    i = end - 1
+    while i >= 0 and text[i].isspace():
+        i -= 1
+    if i < 0 or text[i] != ")":
+        return ""
+    depth = 0
+    for j in range(i, -1, -1):
+        if text[j] == ")":
+            depth += 1
+        elif text[j] == "(":
+            depth -= 1
+            if depth == 0:
+                return text[j : i + 1]
+    return ""
+
+
+def _node_after(text: str, start: int) -> str:
+    i = start
+    while i < len(text) and text[i].isspace():
+        i += 1
+    if i >= len(text) or text[i] != "(":
+        return ""
+    end = _balanced(text, i, "(", ")")
+    return text[i:end] if end > 0 else ""
+
+
+def _show(fragment: str, exprs: tuple[str, ...]) -> str:
+    shown = _PLACEHOLDER.sub(lambda m: "{" + exprs[int(m.group(1))] + "}", fragment)
+    return " ".join(shown.split())
+
+
+# The overlay-aware type tests that need no helper: the ADR's edge predicate, and its
+# per-type lambda form ``type(r) IN [t, 'OVL_' + t]``.
+_OVERLAY_TYPE_TEST = re.compile(r"^\s*(?:'OVL_'|\[\s*(\w+)\s*,\s*'OVL_'\s*\+\s*\1\s*\])")
+
+
+def _view_routed(type_expr: str, exprs: tuple[str, ...], view_locals: set[str]) -> bool:
+    """True when the type expression is interpolations only, each from a view helper (or a
+    local assigned from one) -- so it names no type of its own beside them."""
+    found = [exprs[int(m.group(1))] for m in _PLACEHOLDER.finditer(type_expr)]
+    own = re.sub(r"[\s|]", "", _PLACEHOLDER.sub("", type_expr))
+    return bool(found) and not own and all(e.startswith(_VIEW_HELPERS) or e in view_locals for e in found)
+
+
+def _relationships(t: _Text, view_locals: set[str]) -> list[tuple[str, str, bool]]:
+    """``(kind, pattern, via_view)`` for every relationship pattern and type test in *t*."""
+    text, found = t.text, []
+    for m in re.finditer(r"<?-\[", text):
+        bracket = m.end() - 1
+        close = _balanced(text, bracket, "[", "]")
+        if close < 0:
+            # The pattern is split across concatenated strings, so its type cannot be read here.
+            found.append(("untyped", _show(_node_before(text, m.start()) + text[m.start() :], t.exprs), False))
+            continue
+        if not text.startswith("-", close):
+            continue
+        right = close + (2 if text.startswith("->", close) else 1)
+        body = text[bracket + 1 : close - 1]
+        pattern = _show(_node_before(text, m.start()) + text[m.start() : right] + _node_after(text, right), t.exprs)
+        if not _TYPED_BODY.match(body):
+            found.append(("untyped", pattern, False))
+            continue
+        # The type expression runs to the first space, quantifier or property map: `:A|B *..3 {x: 1}`.
+        type_expr = re.split(r"[\s*{]", body.split(":", 1)[1].lstrip(), maxsplit=1)[0]
+        found.append(("typed", pattern, _view_routed(type_expr, t.exprs, view_locals)))
+    for m in _BARE_ARROW.finditer(text):
+        pattern = _node_before(text, m.start() + 1) + m.group(1) + _node_after(text, m.end() - 1)
+        found.append(("untyped", _show(pattern, t.exprs), False))
+    for m in _TYPE_TEST.finditer(text):
+        operand = text[m.end() :].split("\n", 1)[0][:200]
+        first = operand.split(maxsplit=1)[0] if operand.strip() else ""
+        routed = bool(_OVERLAY_TYPE_TEST.match(operand)) or _view_routed(first, t.exprs, view_locals)
+        found.append(("type_test", _show(m.group(0) + operand, t.exprs), routed))
+    return found
+
+
+def _view_aware_functions(tree: ast.Module) -> dict[str, set[str]]:
+    """Outermost functions taking a ``view`` parameter -> names their body assigns from a view helper."""
+    out: dict[str, set[str]] = {}
+
+    def defs(body: list[ast.stmt], cls: str) -> None:
+        for node in body:
+            if isinstance(node, ast.ClassDef) and not cls:
+                defs(node.body, node.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                a = node.args
+                if any(p.arg == "view" for p in (*a.posonlyargs, *a.args, *a.kwonlyargs)):
+                    out[f"{cls}.{node.name}" if cls else node.name] = {
+                        target.id
+                        for sub in ast.walk(node)
+                        if isinstance(sub, ast.Assign) and ast.unparse(sub.value).startswith(_VIEW_HELPERS)
+                        for target in sub.targets
+                        if isinstance(target, ast.Name)
+                    }
+
+    defs(tree.body, "")
+    return out
+
+
+@functools.cache
+def _parse(rel: str) -> ast.Module:
+    return ast.parse((SRC / rel).read_text(encoding="utf-8"))
+
+
+@functools.cache
+def scan_sites() -> tuple[list[Site], dict[tuple[str, str], int]]:
+    """Every relationship site in the scanned modules, and ``DETACH DELETE`` counts per function."""
+    sites: list[Site] = []
+    detach: dict[tuple[str, str], int] = {}
+    for rel in SCANNED:
+        tree = _parse(rel)
+        view_locals = _view_aware_functions(tree)
+        for t in _texts(tree):
+            locals_ = view_locals.get(t.function, set())
+            sites.extend(Site(rel, t.function, k, p, v) for k, p, v in _relationships(t, locals_))
+            n = len(re.findall(r"\bDETACH\s+DELETE\b", t.text))
+            if n:
+                detach[rel, t.function] = detach.get((rel, t.function), 0) + n
+    return sites, detach
+
+
+def view_aware() -> dict[tuple[str, str], set[str]]:
+    return {(rel, fn): names for rel in SCANNED for fn, names in _view_aware_functions(_parse(rel)).items()}
+
+
+RATCHET = {(e["file"], fn) for e in ALLOWLIST["not_yet_view_aware"] for fn in e["functions"]}
+
+
+# ---------------------------------------------------------------------------
+# Layer B: rendered queries
+# ---------------------------------------------------------------------------
+
+
+def _protocol_methods() -> dict[str, ast.AsyncFunctionDef]:
+    """``GraphBackend``'s methods, read from the source: the Protocol exists only under
+    TYPE_CHECKING, so there is no runtime class to introspect."""
+    tree = _parse("graph/protocol.py")
+    (proto,) = [n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "GraphBackend"]
+    return {n.name: n for n in proto.body if isinstance(n, ast.AsyncFunctionDef)}
+
+
+def _takes_view(fn: ast.AsyncFunctionDef) -> bool:
+    a = fn.args
+    return any(p.arg == "view" for p in (*a.posonlyargs, *a.args, *a.kwonlyargs))
+
+
+VIEW_READS = sorted(name for name, fn in _protocol_methods().items() if _takes_view(fn))
+
+# Minimal arguments by parameter name. A new read with a parameter not named here fails
+# loudly in _call_args rather than being skipped.
+_ARGS: dict[str, Any] = {
+    "uid": "p:mod.fn",
+    "from_uid": "p:mod.a",
+    "to_uid": "p:mod.b",
+    "uids": ["p:mod.fn"],
+    "project": "p",
+    "path": "",
+    "name": "fn",
+    "query": "fn",
+    "label": "",
+    "vector": [0.1, 0.2, 0.3],
+    "direction_kind": "out",
+    "edge_types": ("CALLS", "IMPORTS"),
+    "limit": 5,
+    "max_depth": 3,
+    "max_nodes": 5,
+    "edge_limit": 5,
+    "call_depth": 2,
+    "bus_factor_threshold": 2,
+}
+
+
+def _call_args(method: str) -> dict[str, Any]:
+    params = list(inspect.signature(getattr(GraphClient, method)).parameters.values())[1:]
+    missing = [p.name for p in params if p.name != "view" and p.default is p.empty and p.name not in _ARGS]
+    assert not missing, f"{method}: add a minimal value for {missing} to _ARGS"
+    return {p.name: _ARGS[p.name] for p in params if p.name in _ARGS}
+
+
+class _Recorder:
+    """Stands in for ``GraphClient.execute``/``execute_write``: records every query and
+    answers with ``rows`` (an empty result unless a test says otherwise)."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+        self.queries: list[tuple[str, dict[str, Any]]] = []
+        self.rows = rows or []
+
+    async def __call__(self, query: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        self.queries.append((query, dict(params or {})))
+        return self.rows
+
+
+def _recording_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows=None) -> tuple[GraphClient, _Recorder]:
+    client = GraphClient(AtlasSettings(project_root=tmp_path), driver=MagicMock())
+    recorder = _Recorder(rows)
+    monkeypatch.setattr(client, "execute", recorder)
+    monkeypatch.setattr(client, "execute_write", recorder)
+    return client, recorder
+
+
+# The query-read sections of GraphBackend, by their section comments.
+_READ_SECTIONS = ("# -- Search", "# -- Dream-mode")
+
+
+def _query_reads_without_view() -> set[str]:
+    lines = (SRC / "graph/protocol.py").read_text(encoding="utf-8").splitlines()
+    first, last = (next(i for i, line in enumerate(lines, 1) if line.strip().startswith(m)) for m in _READ_SECTIONS)
+    return {name for name, fn in _protocol_methods().items() if first < fn.lineno < last and not _takes_view(fn)}
+
+
+# --- Layer A tests -----------------------------------------------------------------------
+
+
+class TestAllowlist:
+    def test_every_entry_has_a_reason(self):
+        entries = [*ALLOWLIST["untyped"], *ALLOWLIST["physical"], *ALLOWLIST["not_yet_view_aware"]]
+        entries.append(ALLOWLIST["detach_delete"])
+        assert all(str(e.get("reason", "")).strip() for e in entries)
+
+
+class TestUntypedPatterns:
+    """An untyped pattern matches OVL_ edges as well, so each one is a reviewed decision."""
+
+    @staticmethod
+    def _found() -> set[tuple[str, str, str]]:
+        return {(s.file, s.function, s.pattern) for s in scan_sites()[0] if s.kind == "untyped"}
+
+    @staticmethod
+    def _listed() -> set[tuple[str, str, str]]:
+        return {(e["file"], e["function"], e["pattern"]) for e in ALLOWLIST["untyped"]}
+
+    def test_every_untyped_pattern_is_allowlisted(self):
+        unlisted = self._found() - self._listed()
+        assert not unlisted, f"untyped relationship patterns missing from overlay_patterns.toml: {sorted(unlisted)}"
+
+    def test_no_allowlist_entry_is_stale(self):
+        stale = self._listed() - self._found()
+        assert not stale, f"[[untyped]] entries matching no site any more: {sorted(stale)}"
+
+    def test_detach_delete_sites_are_the_listed_ones(self):
+        # The list names GraphClient methods; a site in another module shows up as unlisted "file:function".
+        found = {fn if rel == "graph/client.py" else f"{rel}:{fn}" for rel, fn in scan_sites()[1]}
+        listed = set(ALLOWLIST["detach_delete"]["functions"])
+        assert found == listed, f"unlisted: {sorted(found - listed)}, stale: {sorted(listed - found)}"
+
+
+class TestViewAwareReads:
+    """In a function that takes a ``view``, relationship types come from ``view_types`` /
+    ``view_type_list``. The ratchet exempts reads not converted yet."""
+
+    def test_the_ratchet_names_only_existing_view_aware_functions(self):
+        stale = RATCHET - view_aware().keys()
+        assert not stale, f"[[not_yet_view_aware]] names functions without a view parameter: {sorted(stale)}"
+
+    def test_typed_patterns_go_through_the_view_helpers(self):
+        checked = view_aware().keys() - RATCHET
+        raw = [
+            (s.file, s.function, s.pattern)
+            for s in scan_sites()[0]
+            if (s.file, s.function) in checked and s.kind != "untyped" and not s.via_view
+        ]
+        assert not raw, f"view-aware functions naming relationship types without view_types(): {raw}"
+
+
+class TestPhysicalReads:
+    """A query read that takes no view is a declared physical/global read (plan C17)."""
+
+    def test_query_reads_without_a_view_are_listed(self):
+        listed = {e["method"] for e in ALLOWLIST["physical"]}
+        unlisted = _query_reads_without_view() - listed
+        assert not unlisted, f"query reads without a view parameter, not in [[physical]]: {sorted(unlisted)}"
+
+    def test_no_physical_entry_is_stale(self):
+        methods = _protocol_methods()
+        stale = [
+            e["method"]
+            for e in ALLOWLIST["physical"]
+            if e["method"] not in methods or _takes_view(methods[e["method"]])
+        ]
+        assert not stale, f"[[physical]] entries that are not view-less GraphBackend methods: {stale}"
+
+
+class TestScanner:
+    """The scanner itself, on hand-written source: a guard that finds nothing proves nothing."""
+
+    @staticmethod
+    def _scan(source: str) -> list[tuple[str, str, bool]]:
+        tree = ast.parse(source)
+        view_locals = _view_aware_functions(tree)
+        return [r for t in _texts(tree) for r in _relationships(t, view_locals.get(t.function, set()))]
+
+    SOURCE = """
+def f(view):
+    rel = view_types(["CALLS"], view)
+    a = f"MATCH (a)-[:{RelType.CALLS}]->(b)"
+    b = "MATCH (a)<-[r:IMPORTS *1..2]-(b)"
+    c = f"MATCH (a)-[:{rel}]->(b)"
+    d = f"MATCH (a)-[:{view_types(['CALLS'], view)} *BFS ..3]->(b)"
+    e = f"MATCH (a)-[:CALLS|{rel}]->(b)"
+    g = "MATCH (a)-[r]->(b) WHERE NOT ()-->(a)"
+    h = f"{expand(f'*BFS ..3 (r, n | type(r) = t)')}"
+    i = f"WHERE type(r) IN {view_type_list(['CALLS'], view)} AND type(r) IN ['CALLS']"
+    j = "WHERE type(r) IN [t, 'OVL_' + t] OR NOT type(r) STARTS WITH 'OVL_'"
+    k = "MATCH (a)-[" + rel + "]->(b)"
+"""
+
+    def test_it_classifies_each_rendering_style(self):
+        assert self._scan(self.SOURCE) == [
+            ("typed", "(a)-[:{RelType.CALLS}]->(b)", False),
+            ("typed", "(a)<-[r:IMPORTS *1..2]-(b)", False),
+            ("typed", "(a)-[:{rel}]->(b)", True),
+            ("typed", "(a)-[:{view_types(['CALLS'], view)} *BFS ..3]->(b)", True),
+            ("typed", "(a)-[:CALLS|{rel}]->(b)", False),  # a helper beside a type of its own
+            ("untyped", "(a)-[r]->(b)", False),
+            ("untyped", "()-->(a)", False),
+            ("type_test", "type(r) = t)", False),
+            ("type_test", "type(r) IN {view_type_list(['CALLS'], view)} AND type(r) IN ['CALLS']", True),
+            ("type_test", "type(r) IN ['CALLS']", False),
+            ("type_test", "type(r) IN [t, 'OVL_' + t] OR NOT type(r) STARTS WITH 'OVL_'", True),
+            ("type_test", "type(r) STARTS WITH 'OVL_'", True),
+            ("untyped", "(a)-[", False),  # split by concatenation: unreadable, so never passed
+        ]
+
+    def test_docstrings_and_log_messages_are_not_queries(self):
+        assert not self._scan('def f():\n    """(a)-[r]->(b)"""\n    logger.info("(a)-[r]->(b)")\n')
+
+
+# --- Layer B: query-form checks ----------------------------------------------------------
+
+# A Memgraph filter lambda opens as ``(r, n | ...)`` or ``(r, n, p | ...)``.
+_LAMBDA_OPEN = re.compile(r"\(\s*\w+\s*,\s*\w+\s*(?:,\s*\w+\s*)?\|")
+_PRELUDE = re.compile(
+    r"WITH\s+\$atlas_shadow_map\s+AS\s+m\s*,\s*\$atlas_projects\s+AS\s+ps\s*,\s*\$atlas_view\s+AS\s+v\b"
+)
+
+
+def atlas_params_in_lambdas(query: str) -> list[str]:
+    """Lambda bodies that read an ``$atlas_*`` parameter directly. Inside a lambda that
+    form is evaluated per expanded edge -- 10-1300x slower, and still correct, so nothing
+    else would notice (ADR-0057 Decision 2, T14). Parentheses are counted rather than
+    matched by regex, because the bodies nest (``coalesce(...)``)."""
+    bodies = []
+    for m in _LAMBDA_OPEN.finditer(query):
+        end = _balanced(query, m.start(), "(", ")")
+        body = query[m.start() : end if end > 0 else len(query)]
+        if "$atlas_" in body:
+            bodies.append(body)
+    return bodies
+
+
+def prelude_precedes_first_match(query: str) -> bool:
+    """The view parameters are WITH-bound to ``m``, ``ps``, ``v`` before the first MATCH."""
+    first_match = re.search(r"\bMATCH\b", query)
+    prelude = _PRELUDE.search(query)
+    return prelude is not None and (first_match is None or prelude.start() < first_match.start())
+
+
+def overlay_form_violations(query: str) -> list[str]:
+    if "$atlas_" not in query:
+        return []
+    problems = [f"$atlas_ inside a lambda: {body}" for body in atlas_params_in_lambdas(query)]
+    if not prelude_precedes_first_match(query):
+        problems.append(
+            "no 'WITH $atlas_shadow_map AS m, $atlas_projects AS ps, $atlas_view AS v' before the first MATCH"
+        )
+    return problems
+
+
+class TestQueryFormChecks:
+    """The Layer B checks on hand-written Cypher, so they are known to bite before any read
+    is converted and the overlay half of Layer B starts applying them."""
+
+    GOOD = (
+        "WITH $atlas_shadow_map AS m, $atlas_projects AS ps, $atlas_view AS v "
+        "MATCH (s {uid: $uid}) CALL { WITH s, m, ps, v "
+        "MATCH (s)-[:CALLS|OVL_CALLS *BFS ..3 (r, n | n.project_name IN ps "
+        "AND m[coalesce(n.project_name, '') + '|' + n.file_path] IS NULL)]->(a) RETURN a } RETURN a"
+    )
+
+    def test_the_mandatory_form_passes(self):
+        assert overlay_form_violations(self.GOOD) == []
+
+    def test_a_parameter_inside_a_lambda_is_found_through_nested_parentheses(self):
+        query = self.GOOD.replace("n.project_name IN ps", "coalesce(n.project_name, '') IN $atlas_projects")
+        (body,) = atlas_params_in_lambdas(query)
+        assert body.startswith("(r, n |")
+        assert body.endswith("IS NULL)")
+
+    def test_a_parameter_outside_any_lambda_is_not_flagged(self):
+        query = self.GOOD.replace("RETURN a } RETURN a", "RETURN a } WHERE a.project_name IN $atlas_projects RETURN a")
+        assert atlas_params_in_lambdas(query) == []
+
+    def test_a_prelude_after_the_first_match_is_found(self):
+        query = "MATCH (s {uid: $uid}) WITH $atlas_shadow_map AS m, $atlas_projects AS ps, $atlas_view AS v, s RETURN s"
+        assert not prelude_precedes_first_match(query)
+        assert overlay_form_violations(query)
+
+    def test_a_query_that_never_reads_the_view_needs_no_prelude(self):
+        assert overlay_form_violations("MATCH (n {uid: $uid}) RETURN n") == []
+
+
+# --- Layer B tests -----------------------------------------------------------------------
+
+# Rows for reads that return early on an empty first result; everything else gets [].
+_ROWS: dict[str, list[dict[str, Any]]] = {
+    "get_diagram_module_detail": [{"name": "mod", "qn": "mod", "uid": "p:mod"}],
+}
+
+_OVERLAY = View(
+    view="p@br",
+    projects=("p@br", "p", "_global"),
+    code_projects=("p@br", "p"),
+    bases=("p",),
+    shadow={"p|mod.py": True},
+    hidden={"p@other": True},
+)
+
+
+async def _record(
+    method: str, view: View, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[str, dict[str, Any]]]:
+    client, recorder = _recording_client(tmp_path, monkeypatch, _ROWS.get(method))
+    await getattr(client, method)(**_call_args(method), view=view)
+    assert recorder.queries, f"{method} sent no query, so there is nothing to check"
+    return recorder.queries
+
+
+class TestRenderedQueries:
+    """Every view-taking GraphBackend read, enumerated from the Protocol so a new read is
+    covered without editing this test, called against a recording ``execute``."""
+
+    def test_every_view_read_is_enumerated(self):
+        # PR1a threaded `view` through 29 reads; fewer means the enumeration broke.
+        assert len(VIEW_READS) >= 29
+
+    @pytest.mark.parametrize("view", [View(), View.base(["p", "p/sub"])], ids=["empty", "base"])
+    @pytest.mark.parametrize("method", VIEW_READS)
+    async def test_a_base_view_sends_todays_query(self, method, view, tmp_path, monkeypatch):
+        """T3, statically: a base view's query carries nothing of the overlay machinery."""
+        for query, _ in await _record(method, view, tmp_path, monkeypatch):
+            assert "OVL_" not in query, f"{method}: {query}"
+            assert "$atlas_" not in query, f"{method}: {query}"
+
+    @pytest.mark.parametrize("method", VIEW_READS)
+    async def test_an_overlay_view_uses_the_mandatory_form(self, method, tmp_path, monkeypatch):
+        if ("graph/client.py", f"GraphClient.{method}") in RATCHET:
+            pytest.skip("on the [[not_yet_view_aware]] ratchet")
+        overlay = await _record(method, _OVERLAY, tmp_path, monkeypatch)
+        # Off the ratchet means converted: the overlay view must change what is sent.
+        assert overlay != await _record(method, View.base(["p"]), tmp_path, monkeypatch), (
+            f"{method} is off the ratchet but sends the same queries in an overlay view"
+        )
+        problems = [p for q, _ in overlay for p in overlay_form_violations(q)]
+        assert not problems, f"{method}: {problems}"

@@ -394,6 +394,14 @@ class TestView:
         # A null file_path makes a null map key, and a null key is never shadowed.
         assert view.visible("repo", None)
 
+    def test_a_null_file_path_is_never_shadowed_but_can_be_hidden(self):
+        """T13 at the View level: a base Package/Project (no file_path) stays visible under a
+        non-empty shadow -- even one holding the key a naive ``f"{project}|{None}"`` would
+        build -- while a hidden project hides it regardless."""
+        view = View(view="repo@br", shadow={"repo|a.py": True, "repo|None": True}, hidden={"repo@other": True})
+        assert view.visible("repo", None)
+        assert not view.visible("repo@other", None)
+
     def test_the_mappings_are_read_only_copies(self):
         shadow = {"repo|a.py": True}
         view = View(shadow=shadow)
