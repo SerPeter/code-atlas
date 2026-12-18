@@ -271,6 +271,18 @@ async def generate_diagram(
 # ---------------------------------------------------------------------------
 
 
+async def _translate_uid(graph: GraphBackend, uid: str, *, view: View) -> tuple[str, str | None]:
+    """*uid* as *view* answers for it. A base uid the overlay shadows answers as its twin, as
+    ``get_node`` does (R5): ``(twin, uid)``. Anything else is returned unchanged, ``(uid, None)``,
+    and the caller's own existence check decides."""
+    twin = view.twin_uid(uid) if view.is_overlay else None
+    if twin is None or await graph.node_exists(uid, view=view):
+        return uid, None
+    if await graph.node_exists(twin, view=view):
+        return twin, uid
+    return uid, None
+
+
 async def trace_path(
     graph: GraphBackend,
     from_uid: str,
@@ -292,10 +304,17 @@ async def trace_path(
     to the higher ``path_weight`` (the product of the path's edge weights), so
     an all-resolved production route wins over an equally short route through
     ambiguous or test-provenance calls.
+
+    In an overlay view a shadowed base uid is traced as its worktree twin; the result names
+    the uids traced and maps each translated one back under ``translated_from``.
     """
     t0 = time.monotonic()
+    from_uid, from_original = await _translate_uid(graph, from_uid, view=view)
+    to_uid, to_original = await _translate_uid(graph, to_uid, view=view)
+    translated = {k: v for k, v in (("from_uid", from_original), ("to_uid", to_original)) if v is not None}
     result = await graph.trace_path_between(from_uid, to_uid, max_depth, edge_types, view=view)
     elapsed = (time.monotonic() - t0) * 1000
+    extra: dict[str, Any] = {"translated_from": translated} if translated else {}
 
     if not result["from_exists"]:
         return {"error": f"Node not found: {from_uid}", "code": "NOT_FOUND"}
@@ -310,6 +329,7 @@ async def trace_path(
             "max_depth": max_depth,
             "message": f"No path found within {max_depth} hops",
             "query_ms": round(elapsed, 1),
+            **extra,
         }
 
     path_weight = result.get("path_weight")
@@ -321,6 +341,7 @@ async def trace_path(
         "hops": result["hops"],
         "path_weight": round(path_weight, 6) if isinstance(path_weight, int | float) else None,
         "query_ms": round(elapsed, 1),
+        **extra,
     }
 
 
@@ -359,10 +380,14 @@ async def blast_radius(
     likely breaks in production surfaces above heuristic and test-only hits.
     Backends that predate these fields (or hand-built test doubles) simply
     fall back to the neutral "production, fully-weighted" defaults.
+
+    In an overlay view a shadowed base uid answers as its worktree twin, reported as
+    ``translated_from``.
     """
     t0 = time.monotonic()
 
-    if not await graph.node_exists(uid, view=view):
+    uid, translated_from = await _translate_uid(graph, uid, view=view)
+    if translated_from is None and not await graph.node_exists(uid, view=view):
         return {"error": f"Node not found: {uid}", "code": "NOT_FOUND"}
 
     dir_kinds = _BLAST_DIRECTIONS.get(direction)
@@ -431,6 +456,7 @@ async def blast_radius(
             "The cut entries are the lowest-impact ones; `affected_count` is the true total.",
         ),
         "query_ms": round(elapsed, 1),
+        **({"translated_from": translated_from} if translated_from is not None else {}),
     }
 
 

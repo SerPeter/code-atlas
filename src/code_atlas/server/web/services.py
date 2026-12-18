@@ -2228,14 +2228,16 @@ class ImpactViewService:
         excluded, because counting containment makes "what does changing this method
         affect" mean nothing.
         """
+        from code_atlas.search.engine import resolve_view  # noqa: PLC0415
         from code_atlas.server.analysis import blast_radius  # noqa: PLC0415
 
         # Fetched at the view's own ceiling rather than at `limit`, so the resolved-only
-        # filter runs over the whole considered set instead of over one page.
+        # filter runs over the whole considered set instead of over one page. In the
+        # project's view, as search and context are (plan D14).
         result = await blast_radius(
             self._graph,
             uid,
-            view=View(),
+            view=await resolve_view(self._graph, self._project, include_subs=False),
             direction=direction,
             max_depth=max_depth,
             edge_types=_DEFAULT_BLAST_EDGE_TYPES,
@@ -2266,9 +2268,11 @@ class ImpactViewService:
 
     async def trace(self, from_uid: str, to_uid: str, *, max_depth: int = 6) -> TracePathView:
         """The shortest path between two entities, hop by hop (JSON contract)."""
+        from code_atlas.search.engine import resolve_view  # noqa: PLC0415
         from code_atlas.server.analysis import trace_path  # noqa: PLC0415
 
-        result = await trace_path(self._graph, from_uid, to_uid, max_depth=max_depth, view=View())
+        view = await resolve_view(self._graph, self._project, include_subs=False)
+        result = await trace_path(self._graph, from_uid, to_uid, max_depth=max_depth, view=view)
         if result.get("error"):
             return TracePathView(from_uid=from_uid, to_uid=to_uid, found=False, error=str(result["error"]))
         if not result.get("found"):

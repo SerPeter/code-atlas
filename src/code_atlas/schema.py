@@ -168,6 +168,16 @@ def view_type_list(types: Iterable[str], view: View) -> str:
     return "[" + ", ".join(f"'{t}'" for t in _view_rel_types(types, view)) + "]"
 
 
+def view_type_is(rvar: str, type_expr: str, view: View) -> str:
+    """A type test against a type held in a Cypher variable (``UNWIND $types AS t``), which
+    ``view_type_list`` cannot spell: ``type(r) = t``, or ``type(r) IN [t, 'OVL_' + t]`` in an
+    overlay view. Pinning the base type alone silently drops every row reached over an
+    ``OVL_`` edge (ADR-0057 Phase 0, check 7)."""
+    if not view.is_overlay:
+        return f"type({rvar}) = {type_expr}"
+    return f"type({rvar}) IN [{type_expr}, '{OVERLAY_PREFIX}' + {type_expr}]"
+
+
 # ---------------------------------------------------------------------------
 # Kind discriminators
 # ---------------------------------------------------------------------------
