@@ -494,3 +494,400 @@ class TestGetNodeTool:
 
         result = await _invoke_tool(session, "get_context", uid="tb:mod.target_fn")
         assert result["node"]["uid"] == "tb@br:mod.target_fn"
+
+
+class TestTracePath:
+    """trace_path in an overlay view (plan PR3): the predicates sit inside the BFS lambda and
+    inside the WSHORTEST filter lambda, after its cost lambda."""
+
+    @staticmethod
+    async def _trace(world, project: str, a: str, b: str, depth: int = 4) -> dict:
+        from code_atlas.server.analysis import trace_path
+
+        return await trace_path(world, a, b, max_depth=depth, view=await resolve_view(world, project))
+
+    @staticmethod
+    def _path(result: dict) -> list[tuple[str, str, bool]]:
+        return [(h["from"]["uid"], h["to"]["uid"], h.get("overlay", False)) for h in result["hops"]]
+
+    async def test_a_base_caller_reaches_the_twin_over_its_retarget(self, world):
+        result = await self._trace(world, W, "tb:caller.run", "tb:mod.target_fn")
+        assert result["found"]
+        assert result["to_uid"] == "tb@br:mod.target_fn"
+        assert result["translated_from"] == {"to_uid": "tb:mod.target_fn"}
+        assert self._path(result) == [("tb:caller.run", "tb@br:mod.target_fn", True)]
+        # An overlay edge reports its base type.
+        assert [h["edge_type"] for h in result["hops"]] == ["CALLS"]
+
+    async def test_the_base_view_takes_the_base_edge(self, world):
+        result = await self._trace(world, B, "tb:caller.run", "tb:mod.target_fn")
+        assert "translated_from" not in result
+        assert self._path(result) == [("tb:caller.run", "tb:mod.target_fn", False)]
+
+    async def test_a_sibling_overlays_edge_is_not_walked(self, world):
+        """``top -> other`` exists only as W2's OVL_CALLS."""
+        found = {p: (await self._trace(world, p, "tb:util.top", "tb:util.other"))["found"] for p in (B, W, W2)}
+        assert found == {B: False, W: False, W2: True}
+
+    async def test_a_shadowed_base_node_is_not_traversed(self, world):
+        """leaf2 is reachable only through the base helper on the shadowed mod.py."""
+        assert not (await self._trace(world, W, "tb:util.top", "tb:util.leaf2"))["found"]
+        assert (await self._trace(world, B, "tb:util.top", "tb:util.leaf2"))["hop_count"] == 2
+
+    async def test_unfiled_and_reference_nodes_are_traversed(self, world):
+        """T13 and D4 on a path: through nofile (no file_path) and the EnvVar on mod.py."""
+        via_nofile = await self._trace(world, W, "tb:util.top", "tb:util.leaf3")
+        assert self._path(via_nofile) == [("tb:util.top", "tb:nofile", False), ("tb:nofile", "tb:util.leaf3", False)]
+        via_env = await self._trace(world, W, "tb:util.top", "tb:util.leaf1")
+        assert via_env["hop_count"] == 2
+
+    async def test_a_cycle_through_the_twin(self, world):
+        """The cycle branch: back from W's helper twin to top over an OVL_ edge of W's own."""
+        await world.execute_write(
+            "MATCH (a {uid: 'tb@br:mod.helper'}), (b {uid: 'tb:util.top'}) "
+            "CREATE (a)-[:OVL_CALLS {view: $w, retarget: true}]->(b)",
+            {"w": W},
+        )
+        result = await self._trace(world, W, "tb:util.top", "tb:util.top")
+        assert self._path(result) == [
+            ("tb:util.top", "tb@br:mod.helper", True),
+            ("tb@br:mod.helper", "tb:util.top", True),
+        ]
+        assert not (await self._trace(world, W2, "tb:util.top", "tb:util.top"))["found"]
+
+    async def test_a_sibling_overlays_node_is_not_found(self, world):
+        result = await self._trace(world, W, "tb@other:caller.run2", "tb:mod.target_fn")
+        assert result["code"] == "NOT_FOUND"
+
+
+class TestBlastRadius:
+    """blast_radius in an overlay view (plan PR3): every sub-pattern of the one query applies it,
+    and the per-type `via` rows are found over OVL_ edges (the confirmed silent drop)."""
+
+    @staticmethod
+    async def _blast(world, project: str, uid: str, direction: str = "callers", depth: int = 3) -> dict:
+        from code_atlas.server.analysis import blast_radius
+
+        view = await resolve_view(world, project)
+        return await blast_radius(world, uid, direction=direction, max_depth=depth, view=view)
+
+    @staticmethod
+    def _via(result: dict) -> dict[str, list[str]]:
+        return {a["uid"]: a["via"] for a in result["affected"]}
+
+    async def test_each_view_has_its_own_callers(self, world):
+        """T4: W's twin keeps the base caller over W's retarget; W2's own caller replaces it."""
+        results = {p: await self._blast(world, p, "tb:mod.target_fn") for p in (B, W, W2)}
+        assert self._via(results[B]) == {"tb:caller.run": ["CALLS"]}
+        assert self._via(results[W]) == {"tb:caller.run": ["CALLS"]}
+        assert results[W]["uid"] == "tb@br:mod.target_fn"
+        assert results[W]["translated_from"] == "tb:mod.target_fn"
+        assert self._via(results[W2]) == {"tb@other:caller.run2": ["CALLS"]}
+        assert "translated_from" not in results[W2]
+
+    async def test_callees_cross_reference_and_unfiled_nodes_but_not_shadowed_ones(self, world):
+        result = await self._blast(world, W, "tb:util.top", direction="callees", depth=2)
+        by_uid = {a["uid"]: a for a in result["affected"]}
+        assert sorted(by_uid) == [
+            "tb:env:SECRET",
+            "tb:nofile",
+            "tb:util.leaf1",
+            "tb:util.leaf3",
+            "tb@br:mod.helper",
+        ]
+        twin = by_uid["tb@br:mod.helper"]
+        # Reached over OVL_CALLS: still a CALLS dependent, a direct one, with a WSHORTEST score.
+        assert (twin["via"], twin["min_depth"], twin["confidence_score"]) == (["CALLS"], 1, 1.0)
+        assert not twin["ambiguous_only"]
+        assert not twin["test_only"]
+
+    async def test_every_flag_query_walks_the_overlay_edge(self, world):
+        """`resolved` and `production` are separate BFS lambdas; an OVL_ edge that fails either
+        flag shows it, so neither may lose the overlay edge or its predicate."""
+        await world.execute_write(
+            "MATCH (:Callable {uid: 'tb:caller.run'})-[r:OVL_CALLS]->() "
+            "SET r.confidence = 'ambiguous', r.from_test = true, r.weight = 0.5"
+        )
+        (hit,) = (await self._blast(world, W, "tb:mod.target_fn"))["affected"]
+        assert (hit["uid"], hit["ambiguous_only"], hit["test_only"]) == ("tb:caller.run", True, True)
+        assert hit["confidence_score"] == pytest.approx(0.5)
+
+    async def test_a_return_over_an_overlay_edge_reports_its_base_type(self, world):
+        """The `returns` and `direct` rows carry type(e); an OVL_ one reads as its base type."""
+        await world.execute_write(
+            "MATCH (a {uid: 'tb@br:mod.helper'}), (b {uid: 'tb:util.top'}) "
+            "CREATE (a)-[:OVL_CALLS {view: $w, retarget: true}]->(b)",
+            {"w": W},
+        )
+        result = await self._blast(world, W, "tb:util.top", direction="callees", depth=3)
+        assert {t for via in self._via(result).values() for t in via} == {"CALLS"}
+        assert "tb@br:mod.helper" in self._via(result)
+
+    async def test_the_base_view_answers_as_if_no_overlay_existed(self, world):
+        """T3 (seeded) for the traversals: main's answers with the overlays deleted."""
+
+        async def answers(project: str) -> tuple:
+            blast = await self._blast(world, project, "tb:util.top", direction="callees", depth=3)
+            callers = await self._blast(world, project, "tb:mod.target_fn")
+            trace = await TestTracePath._trace(world, project, "tb:util.top", "tb:util.leaf2")
+            strip = ("query_ms",)
+            return (
+                {k: v for k, v in blast.items() if k not in strip},
+                {k: v for k, v in callers.items() if k not in strip},
+                {k: v for k, v in trace.items() if k not in strip},
+            )
+
+        with_overlays = await answers(B)
+        await world.execute_write("MATCH ()-[r]->() WHERE type(r) STARTS WITH 'OVL_' DELETE r")
+        await world.execute_write("MATCH (n) WHERE n.project_name IN [$w, $w2] DETACH DELETE n", {"w": W, "w2": W2})
+        await world.execute_write("MATCH (p:Project) WHERE p.uid IN [$w, $w2] DELETE p", {"w": W, "w2": W2})
+        assert (await resolve_view(world, B)).is_plain
+        assert await answers(B) == with_overlays
+
+
+class TestTraversalTools:
+    """The trace_path and blast_radius tools answer in the session's view."""
+
+    @pytest.fixture
+    def session(self, make_session):
+        return make_session(W)
+
+    async def test_blast_radius_translates_a_shadowed_uid(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn")
+        assert result["translated_from"] == "tb:mod.target_fn"
+        assert [a["uid"] for a in result["affected"]] == ["tb:caller.run"]
+
+    async def test_trace_path_walks_the_retarget(self, session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(session, "trace_path", from_uid="tb:caller.run", to_uid="tb:mod.target_fn")
+        assert result["translated_from"] == {"to_uid": "tb:mod.target_fn"}
+        assert [h["overlay"] for h in result["hops"]] == [True]
+
+
+# -- PR3: rerouting, weights and T3 on a richer seed -----------------------------------
+#
+# Added on top of the base seed, so the PR2 tests above keep their exact answers:
+#
+# - W's twin helper calls leaf2 over W's own OVL_CALLS, so ``top -> leaf2`` exists in every
+#   view but runs through a different middle node in W (the base helper is shadowed there).
+# - ``src -> {wa, wb, wc} -> ... -> sink`` carries weights: in the base view the 2-hop route
+#   through wa (0.5) beats the one through wb (0.4); W re-weights ``src -> wb`` to 0.9 over its
+#   own OVL_CALLS, and W2 re-weights ``src -> wa`` to 1.0 over its own. W also has a 3-hop
+#   route of weight 1.0 (``src -> wc -> wd -> sink``) that the hop bound must keep out.
+_RICH_NODES = [("tb:util.src", "src"), ("tb:util.wa", "wa"), ("tb:util.wb", "wb"), ("tb:util.wc", "wc")]
+_RICH_NODES += [("tb:util.wd", "wd"), ("tb:util.sink", "sink")]
+_RICH_EDGES = [
+    ("OVL_CALLS", "tb@br:mod.helper", "tb:util.leaf2", W, None),
+    ("CALLS", "tb:util.src", "tb:util.wa", None, 0.5),
+    ("CALLS", "tb:util.wa", "tb:util.sink", None, None),
+    ("CALLS", "tb:util.src", "tb:util.wb", None, 0.4),
+    ("CALLS", "tb:util.wb", "tb:util.sink", None, None),
+    ("OVL_CALLS", "tb:util.src", "tb:util.wb", W, 0.9),
+    ("OVL_CALLS", "tb:util.src", "tb:util.wa", W2, 1.0),
+    ("OVL_CALLS", "tb:util.src", "tb:util.wc", W, 1.0),
+    ("CALLS", "tb:util.wc", "tb:util.wd", None, None),
+    ("CALLS", "tb:util.wd", "tb:util.sink", None, None),
+]
+
+
+@pytest.fixture
+async def rich(world: GraphClient) -> GraphClient:
+    for uid, name in _RICH_NODES:
+        await world.execute_write(
+            "CREATE (:Callable:Entity {uid: $uid, project_name: 'tb', file_path: 'util.py', name: $name, "
+            "qualified_name: $qn})",
+            {"uid": uid, "name": name, "qn": uid.split(":", 1)[1]},
+        )
+    for rel, a, b, view, weight in _RICH_EDGES:
+        props = {k: v for k, v in (("view", view), ("weight", weight)) if v is not None}
+        if view:
+            props["retarget"] = True
+        await world.execute_write(
+            f"MATCH (a {{uid: $a}}), (b {{uid: $b}}) CREATE (a)-[r:{rel}]->(b) SET r = $props",
+            {"a": a, "b": b, "props": props},
+        )
+    return world
+
+
+def _strip_ms(result: dict) -> dict:
+    return {k: v for k, v in result.items() if k != "query_ms"}
+
+
+class TestReroutedTraversals:
+    """A path through a shadowed base node goes through the twin in W, and nowhere else."""
+
+    async def test_a_path_through_a_shadowed_node_is_rerouted_through_the_twin(self, rich):
+        paths = {}
+        for project in (B, W, W2):
+            result = await TestTracePath._trace(rich, project, "tb:util.top", "tb:util.leaf2")
+            paths[project] = TestTracePath._path(result)
+        assert paths[W] == [("tb:util.top", "tb@br:mod.helper", True), ("tb@br:mod.helper", "tb:util.leaf2", True)]
+        base = [("tb:util.top", "tb:mod.helper", False), ("tb:mod.helper", "tb:util.leaf2", False)]
+        assert paths[B] == base
+        assert paths[W2] == base  # W2 does not shadow mod.py, and W's edges are not its own
+
+    async def test_blast_callers_follow_the_reroute_and_drop_the_shadowed_node(self, rich):
+        results = {p: await TestBlastRadius._blast(rich, p, "tb:util.leaf2") for p in (B, W, W2)}
+        depths = {p: {a["uid"]: a["min_depth"] for a in r["affected"]} for p, r in results.items()}
+        assert depths[W] == {"tb@br:mod.helper": 1, "tb:util.top": 2}
+        assert depths[B] == depths[W2] == {"tb:mod.helper": 1, "tb:util.top": 2}
+        assert {p: r["affected_count"] for p, r in results.items()} == {B: 2, W: 2, W2: 2}
+        # Every one of W's rows came in over an OVL_CALLS edge, reported as its base type.
+        assert {a["uid"]: a["via"] for a in results[W]["affected"]} == {
+            "tb@br:mod.helper": ["CALLS"],
+            "tb:util.top": ["CALLS"],
+        }
+
+    async def test_the_flags_do_not_route_around_the_reroute(self, rich):
+        """`resolved` and `production` are BFS lambdas of their own. In W the only way to leaf2 is
+        W's ambiguous test edge from the twin; the clean base route through the shadowed helper
+        must not clear either flag there, as it does in the views that see it."""
+        await rich.execute_write(
+            "MATCH ({uid: 'tb@br:mod.helper'})-[r:OVL_CALLS]->({uid: 'tb:util.leaf2'}) "
+            "SET r.confidence = 'ambiguous', r.from_test = true"
+        )
+        flags = {}
+        for project in (B, W, W2):
+            result = await TestBlastRadius._blast(rich, project, "tb:util.top", "callees", depth=2)
+            (leaf2,) = [a for a in result["affected"] if a["uid"] == "tb:util.leaf2"]
+            flags[project] = (leaf2["ambiguous_only"], leaf2["test_only"])
+        assert flags == {B: (False, False), W: (True, True), W2: (False, False)}
+
+    async def test_a_path_only_through_a_siblings_edge_is_absent(self, rich):
+        """``src -> wa`` at weight 1.0 is W2's alone; ``src -> wc`` is W's alone."""
+        found = {}
+        for project in (B, W, W2):
+            trace = await TestTracePath._trace(rich, project, "tb:util.src", "tb:util.wc")
+            blast = await TestBlastRadius._blast(rich, project, "tb:util.src", "callees")
+            found[project] = (trace["found"], "tb:util.wc" in {a["uid"] for a in blast["affected"]})
+        assert found == {B: (False, False), W: (True, True), W2: (False, False)}
+
+
+class TestWeights:
+    """WSHORTEST still ranks by weight in an overlay view, over OVL_ edges too, and only over
+    the view's own; the BFS hop bound still comes first."""
+
+    async def test_trace_takes_the_heaviest_shortest_route_of_each_view(self, rich):
+        routes = {}
+        for project in (B, W, W2):
+            result = await TestTracePath._trace(rich, project, "tb:util.src", "tb:util.sink")
+            routes[project] = (result["hops"][0]["to"]["uid"], result["hop_count"], result["path_weight"])
+        assert routes == {
+            B: ("tb:util.wa", 2, pytest.approx(0.5)),
+            # 0.9 over W's own edge; W's 3-hop route of weight 1.0 is longer, so it never competes.
+            W: ("tb:util.wb", 2, pytest.approx(0.9)),
+            W2: ("tb:util.wa", 2, pytest.approx(1.0)),
+        }
+
+    async def test_blast_scores_use_each_views_weights(self, rich):
+        scores = {}
+        for project in (B, W, W2):
+            result = await TestBlastRadius._blast(rich, project, "tb:util.src", "callees", depth=2)
+            scores[project] = {a["uid"]: round(a["confidence_score"], 6) for a in result["affected"]}
+        assert scores == {
+            B: {"tb:util.wa": 0.5, "tb:util.wb": 0.4, "tb:util.sink": 0.5},
+            W: {"tb:util.wa": 0.5, "tb:util.wb": 0.9, "tb:util.wc": 1.0, "tb:util.wd": 1.0, "tb:util.sink": 0.9},
+            W2: {"tb:util.wa": 1.0, "tb:util.wb": 0.4, "tb:util.sink": 1.0},
+        }
+
+    async def test_the_cycle_branch_ranks_by_weight_in_an_overlay(self, rich):
+        """``src -> ... -> src``: the first hop and the WSHORTEST tail of the cycle branch, each
+        under the view's filter. The way back is a base edge at 0.5, or W2's own at 1.0."""
+        await rich.execute_write(
+            "MATCH (a {uid: 'tb:util.sink'}), (b {uid: 'tb:util.src'}) "
+            "CREATE (a)-[:CALLS {weight: 0.5}]->(b), (a)-[:OVL_CALLS {view: $w2, retarget: true, weight: 1.0}]->(b)",
+            {"w2": W2},
+        )
+        weights = {}
+        for project in (B, W, W2):
+            result = await TestTracePath._trace(rich, project, "tb:util.src", "tb:util.src")
+            weights[project] = (result["hops"][0]["to"]["uid"], result["hop_count"], result["path_weight"])
+        assert weights == {
+            B: ("tb:util.wa", 3, pytest.approx(0.25)),
+            W: ("tb:util.wb", 3, pytest.approx(0.45)),
+            W2: ("tb:util.wa", 3, pytest.approx(1.0)),
+        }
+
+
+async def test_the_base_view_traverses_as_if_no_overlay_existed(rich):
+    """T3 (seeded) on the richer seed: main's trace and blast answers, counts included, are
+    unchanged when every overlay row is deleted."""
+    cases = [
+        ("trace", "tb:util.top", "tb:util.leaf2"),
+        ("trace", "tb:util.src", "tb:util.sink"),
+        ("trace", "tb:caller.run", "tb:mod.target_fn"),
+        ("trace", "tb:util.src", "tb:util.wc"),
+        ("blast", "tb:util.leaf2", "callers"),
+        ("blast", "tb:util.src", "callees"),
+        ("blast", "tb:util.top", "both"),
+        ("blast", "tb:mod.target_fn", "callers"),
+    ]
+
+    async def answers() -> list[dict]:
+        out = []
+        for kind, a, b in cases:
+            if kind == "trace":
+                out.append(_strip_ms(await TestTracePath._trace(rich, B, a, b)))
+            else:
+                out.append(_strip_ms(await TestBlastRadius._blast(rich, B, a, b)))
+        return out
+
+    with_overlays = await answers()
+    assert [r.get("affected_count", r.get("hop_count")) for r in with_overlays] == [2, 2, 1, None, 2, 3, 6, 1]
+    await rich.execute_write("MATCH ()-[r]->() WHERE type(r) STARTS WITH 'OVL_' DELETE r")
+    await rich.execute_write("MATCH (n) WHERE n.project_name IN [$w, $w2] DETACH DELETE n", {"w": W, "w2": W2})
+    await rich.execute_write("MATCH (p:Project) WHERE p.uid IN [$w, $w2] DELETE p", {"w": W, "w2": W2})
+    assert (await resolve_view(rich, B)).is_plain
+    assert await answers() == with_overlays
+
+
+class TestTraversalToolTranslation:
+    """Twin translation of the start and end uids by the MCP tools."""
+
+    async def test_trace_path_translates_a_shadowed_start(self, rich, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "trace_path", from_uid="tb:mod.helper", to_uid="tb:util.leaf2")
+        assert result["translated_from"] == {"from_uid": "tb:mod.helper"}
+        assert result["from_uid"] == "tb@br:mod.helper"
+        assert [(h["from"]["uid"], h["to"]["uid"]) for h in result["hops"]] == [("tb@br:mod.helper", "tb:util.leaf2")]
+
+    async def test_trace_path_translates_both_ends_even_without_a_path(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "trace_path", from_uid="tb:mod.helper", to_uid="tb:mod.target_fn")
+        assert result["found"] is False
+        assert result["translated_from"] == {"from_uid": "tb:mod.helper", "to_uid": "tb:mod.target_fn"}
+
+    async def test_the_base_session_never_translates(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(B)
+        trace = await _invoke_tool(session, "trace_path", from_uid="tb:caller.run", to_uid="tb:mod.target_fn")
+        assert "translated_from" not in trace
+        assert [(h["to"]["uid"], h.get("overlay", False)) for h in trace["hops"]] == [("tb:mod.target_fn", False)]
+        blast = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn")
+        assert "translated_from" not in blast
+        assert blast["uid"] == "tb:mod.target_fn"
+
+    async def test_a_siblings_uid_is_not_found_by_either_tool(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        blast = await _invoke_tool(session, "blast_radius", uid="tb@other:caller.run2")
+        assert blast["code"] == "NOT_FOUND"
+        trace = await _invoke_tool(session, "trace_path", from_uid="tb:caller.run", to_uid="tb@other:caller.run2")
+        assert trace["code"] == "NOT_FOUND"
+
+    async def test_a_shadowed_uid_without_a_twin_is_not_found(self, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        await session.graph.execute_write("MATCH (n {uid: 'tb@br:mod.helper'}) DETACH DELETE n")
+        blast = await _invoke_tool(session, "blast_radius", uid="tb:mod.helper")
+        assert blast["code"] == "NOT_FOUND"
+        trace = await _invoke_tool(session, "trace_path", from_uid="tb:mod.helper", to_uid="tb:util.leaf2")
+        assert trace["code"] == "NOT_FOUND"
