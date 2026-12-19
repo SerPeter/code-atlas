@@ -2288,6 +2288,7 @@ async def _run_dream() -> None:
     """Async implementation of the ``atlas dream`` command."""
     from code_atlas.backends import connected
     from code_atlas.dream import VaultRoot, build_dream_report, render_home_md, report_to_dict
+    from code_atlas.search.engine import resolve_view
     from code_atlas.settings import derive_project_name
 
     settings = _load_settings()
@@ -2299,8 +2300,10 @@ async def _run_dream() -> None:
             VaultRoot(path=Path(v.path).expanduser().resolve(), project_name=v.project_name)
             for v in settings.knowledge.extra_vaults
         )
+        # The cwd checkout's view (ADR-0057): another worktree's notes are not this vault's.
+        view = await resolve_view(graph, project_name, vaults=[v.project_name for v in settings.knowledge.extra_vaults])
 
-        report = await build_dream_report(graph, vault_roots)
+        report = await build_dream_report(graph, vault_roots, view=view)
 
         home_path = settings.project_root / settings.knowledge.vault_path / "HOME.md"
         home_path.parent.mkdir(parents=True, exist_ok=True)

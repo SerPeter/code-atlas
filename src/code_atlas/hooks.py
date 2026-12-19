@@ -57,6 +57,14 @@ _MAX_SYMBOLS_PER_SEARCH = 3
 _STATE_TTL_S = 2 * 24 * 3600
 _CODE_LABELS = ("Callable", "TypeDef", "Module", "Value")
 _INBOUND = ("CALLS", "USES_TYPE", "INHERITS", "IMPLEMENTS", "OVERRIDES", "REFERENCES", "IMPORTS")
+# The same types as an overlay view reads them (schema.view_types): an edge a worktree overlay
+# writes onto its base keeps the base type under the OVL_ prefix (ADR-0057). Spelled out, not
+# imported: code_atlas.schema costs more to import than this hook may spend, and graph.protocol
+# pulls in the graph client. tests/unit/test_hooks.py pins the two together.
+_INBOUND_OVERLAY = tuple(t for base in _INBOUND for t in (base, f"OVL_{base}"))
+# Labels whose file_path names the file referencing them, so a shadowed path never hides them
+# (graph.protocol.REFERENCE_LABELS, plan D4).
+_REFERENCE_LABELS = ("EnvVar", "ResourceFile")
 # Subagent types whose job is finding things -- the ones a graph call can replace. A reviewer
 # or executor is delegated for its work, not its search, and is never blocked.
 _EXPLORATION_AGENTS = frozenset({"", "Explore", "explore", "general-purpose", "Plan", "claude"})
@@ -341,6 +349,10 @@ def resolve_context(cwd: str) -> dict[str, Any]:
     worker.start()
     up = dict(zip(targets, ports_open(list(targets.values()), settings.health.connect_timeout_s), strict=True))
     ctx = _probe_graph(settings, candidates, memgraph_up=up.get("memgraph", False))
+    # A linked worktree may be indexed as an overlay on main: its lookups then read through
+    # to main's nodes (_lookup_query). Known from the filesystem, so a main checkout's lookup
+    # stays exactly what it was.
+    ctx["linked_worktree"] = main_root is not None
     worker.join()
 
     results = [*_backend_results(ctx, settings, up), *embeddings]
@@ -608,6 +620,8 @@ def _count_query(ctx: dict[str, Any]) -> str:
 
 def _lookup_query(ctx: dict[str, Any]) -> str:
     rels = "|".join(_INBOUND)
+    if ctx["backend"] == "memgraph" and ctx.get("linked_worktree") and ctx["graph_project"] == ctx["project"]:
+        return _worktree_lookup_query()
     if ctx["backend"] == "memgraph":
         return (
             "UNWIND $names AS nm MATCH (n:Entity {project_name: $project, name: nm}) "
@@ -623,6 +637,43 @@ def _lookup_query(ctx: dict[str, Any]) -> str:
         f"(SELECT count(DISTINCT from_uid) FROM edges WHERE to_uid = nodes.uid AND rel_type IN ({rel_list})), "
         "(SELECT count(DISTINCT from_uid) FROM edges WHERE to_uid = nodes.uid AND rel_type = 'CALLS') "
         f"FROM nodes WHERE labels IN ({marks}) AND project_name = ? AND name IN ({{ns}}) ORDER BY 6 DESC LIMIT 12"
+    )
+
+
+def _worktree_lookup_query() -> str:
+    """The lookup for a linked worktree's own project, answering for that checkout (plan C26).
+
+    One round trip, as every lookup: the worktree's Project node is read in the same query, so
+    an overlay's current shadow set is used and nothing is cached across greps. For an overlay
+    (``mode = 'overlay'``) the names are looked up in the worktree's own nodes and in its base's
+    outside the shadow set, and a caller counts over a base edge or one of this overlay's
+    ``OVL_`` edges -- never another worktree's -- unless it sits in a shadowed base file, whose
+    replacement carries its own edges. A full worktree reads its own nodes only, as before.
+    Labels are tested on ``labels(n)``, not as a label predicate: under the UNWIND, Memgraph
+    3.15 plans a label disjunction as a Union that drops rows of every project after the first.
+    """
+    rels = "|".join(_INBOUND_OVERLAY)
+    calls = ", ".join(f"'{t}'" for t in _INBOUND_OVERLAY if t.removeprefix("OVL_") == "CALLS")
+    exempt = ", ".join(f"'{label}'" for label in _REFERENCE_LABELS)
+
+    def unshadowed(var: str) -> str:
+        return (
+            f"({var}.project_name <> b OR b IS NULL OR NOT coalesce({var}.file_path, '') IN sp "
+            f"OR any(lb IN labels({var}) WHERE lb IN [{exempt}]))"
+        )
+
+    return (
+        "OPTIONAL MATCH (w:Project {uid: $project}) "
+        "WITH CASE WHEN w.mode = 'overlay' THEN w.base_project END AS b, "
+        "CASE WHEN w.mode = 'overlay' THEN coalesce(w.shadow_paths, []) ELSE [] END AS sp "
+        "UNWIND [p IN [$project, b] WHERE p IS NOT NULL] AS p UNWIND $names AS nm "
+        f"MATCH (n:Entity {{project_name: p, name: nm}}) WHERE {unshadowed('n')} "
+        f"OPTIONAL MATCH (c)-[r:{rels}]->(n) "
+        f"WHERE (NOT type(r) STARTS WITH 'OVL_' OR r.view = $project) AND {unshadowed('c')} "
+        "WITH n, count(DISTINCT c) AS refs, "
+        f"count(DISTINCT CASE WHEN type(r) IN [{calls}] THEN c END) AS callers "
+        "RETURN n.name AS name, n.uid AS uid, labels(n) AS labels, n.file_path AS file, "
+        "n.line_start AS line, refs, callers ORDER BY refs DESC LIMIT 12"
     )
 
 
