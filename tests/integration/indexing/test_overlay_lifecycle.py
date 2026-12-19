@@ -1,30 +1,42 @@
-"""ADR-0057 base-side bookkeeping, end to end (plan PR6): raw_hash and its backfill,
-content_epoch, base_generation, the recorded mode, and overlay eligibility (T10) for a real
-linked worktree of a really indexed main checkout."""
+"""ADR-0057 end to end, against real linked worktrees of really indexed main checkouts.
+
+Base-side bookkeeping (plan PR6): raw_hash and its backfill, content_epoch, base_generation,
+the recorded mode, and overlay eligibility (T10). Storing an overlay (plan PR7): the diff, the
+shadow set, tombstones, reverts, Hook B packages, and the order of the shadow-set writes."""
 
 from __future__ import annotations
 
 import contextlib
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from code_atlas import hooks
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
-from code_atlas.indexing.consumers import RAW_HASH_EPOCH, _compute_raw_hash
+from code_atlas.events import Event, FileChanged
+from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, _compute_raw_hash
 from code_atlas.indexing.orchestrator import (
     Eligibility,
     EmbeddingDimensionMismatchError,
     assert_embedding_dimension_matches,
+    index_monorepo,
     index_project,
     overlay_eligibility,
     queue_opener,
 )
 from code_atlas.schema import FILE_HASH_LABELS, NodeLabel
+from code_atlas.search.engine import resolve_view
 from code_atlas.search.ratelimit import unpaced
-from code_atlas.settings import AtlasSettings, EmbeddingSettings, extraction_key
+from code_atlas.settings import AtlasSettings, EmbeddingSettings, derive_project_name, extraction_key
 from tests.conftest import NO_EMBED, TEST_DRAIN_TIMEOUT_S
-from tests.support.overlay_world import overlay_enabled  # noqa: F401 -- a fixture, used by name
+from tests.support.overlay_world import (
+    add_worktree,
+    commit,
+    make_repo,
+    overlay_enabled,  # noqa: F401 -- a fixture, used by name
+    write_files,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -358,3 +370,423 @@ class TestEligibility:
             await assert_embedding_dimension_matches(graph_client, settings)
 
         assert verdict.mode == "overlay", verdict.reason
+
+
+# ---------------------------------------------------------------------------
+# Storing an overlay (plan PR7)
+# ---------------------------------------------------------------------------
+
+_BASE_FILES: dict[str, str | bytes] = {
+    "pkg/__init__.py": "",
+    "pkg/core.py": "def keep():\n    return 1\n",
+    "pkg/sub/__init__.py": "",
+    "pkg/sub/leaf.py": "def leaf():\n    return 3\n",
+    "app.py": "def app():\n    return 0\n",
+    "crlf.py": b"def crlf():\r\n    return 4\r\n",
+    "gone.py": "def gone():\n    return 5\n",
+    "old.py": "def moved():\n    return 6\n",
+    "wiki/x.md": "---\nid: x\nkind: note\n---\n\nSee [[y]].\n",
+    "wiki/y.md": "---\nid: y\nkind: note\n---\n\nThe other one.\n",
+}
+# What the worktree changes, each a case of plan PR7's test list.
+_LANE_EDITS: dict[str, str | bytes | None] = {
+    "pkg/core.py": "\ndef keep():\n    return 1\n",  # a blank line only: shadowed, line numbers move (T6)
+    "crlf.py": b"def crlf():\n    return 4\n",  # line endings only: not shadowed, not parsed (T6)
+    "gone.py": None,  # deleted: a tombstone
+    "old.py": None,  # renamed: a tombstone ...
+    "new.py": "def moved():\n    return 6\n",  # ... plus an add
+    "pkg/__init__.py": "VERSION = 2\n",  # a shadowed __init__.py: a Package twin (Hook B, C1)
+    "extra/__init__.py": "",  # a package the base lacks: minted in the overlay
+    "wiki/x.md": "---\nid: x\nkind: note\n---\n\nSee [[y]], again.\n",  # links a note it left unchanged (C27)
+}
+_OWN = {"pkg/core.py", "pkg/__init__.py", "extra/__init__.py", "new.py", "wiki/x.md"}
+_SHADOW = _OWN | {"gone.py", "old.py"}
+
+
+@pytest.fixture
+async def world(tmp_path: Path, graph_client) -> dict[str, Any]:
+    """A main checkout indexed in full, and a linked worktree of it carrying _LANE_EDITS, not
+    indexed yet. Git config is isolated, so no checkout differs from its commit in line endings."""
+    repo = make_repo(tmp_path / "proj", _BASE_FILES)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "lane edits", _LANE_EDITS)
+    await graph_client.ensure_schema()
+    return {
+        "repo": repo,
+        "lane": lane,
+        "base": repo.name,
+        "own": derive_project_name(lane),
+        "base_settings": AtlasSettings(project_root=repo, embeddings=NO_EMBED),
+        "settings": AtlasSettings(project_root=lane, embeddings=NO_EMBED),
+    }
+
+
+async def _index_base(world: dict[str, Any], graph_client, event_bus) -> None:
+    await _index(world["base_settings"], graph_client, event_bus)
+
+
+async def _shadow(graph_client, project: str) -> set[str]:
+    inputs = await graph_client.get_view_inputs(project)
+    assert inputs is not None
+    return set(inputs["shadow_paths"])
+
+
+async def _one(graph_client, query: str, **params: Any) -> Any:
+    (row,) = await graph_client.execute(query, params)
+    return next(iter(row.values()))
+
+
+async def _holes(graph_client, w: str, lane: Path) -> list[str]:
+    """Files in W's checkout its view shows no copy of: shadowed in the base, absent in W."""
+    view = await resolve_view(graph_client, w)
+    held = await graph_client.get_project_file_paths(w)
+    hidden = {key.split("|", 1)[1] for key in view.shadow}
+    return sorted(p for p in hidden if (lane / p).is_file() and p not in held)
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+class TestOverlayStorage:
+    async def test_an_overlay_stores_only_what_differs(self, world, graph_client, event_bus, parse_calls):
+        """T6, tombstones, a rename, Hook B and the physical half of T3, in one index of W."""
+        b, w = world["base"], world["own"]
+        await _index_base(world, graph_client, event_bus)
+        parse_calls.clear()
+
+        result = await _index(world["settings"], graph_client, event_bus)
+
+        node = await _project(graph_client, w)
+        assert (node["mode"], node["base_project"]) == ("overlay", b), node.get("mode_reason")
+        assert result.mode == "delta"
+        assert await _shadow(graph_client, w) == _SHADOW
+        assert await graph_client.get_project_file_paths(w) == _OWN
+        # Only what differs from the base reaches the parser: not crlf.py (CRLF-only), not
+        # app.py or the unchanged package.
+        assert set(parse_calls) == _OWN
+
+        # T6: the blank line is W's, so W's copy of keep() has W's line numbers, the base's
+        # keeps the base's -- each read from the bytes of its own checkout.
+        line = "MATCH (n:Callable {uid: $u}) RETURN n.line_start AS line"
+        for project, root in ((w, world["lane"]), (b, world["repo"])):
+            source = (root / "pkg" / "core.py").read_bytes().split(b"\n")
+            assert await _one(graph_client, line, u=f"{project}:pkg.core.keep") == source.index(b"def keep():") + 1
+        assert await _one(graph_client, line, u=f"{w}:pkg.core.keep") == 2
+
+        # A deletion and a rename (W's view): the base's gone.py and old.py are hidden by
+        # tombstones, W holds moved() at its new path, and crlf.py reads through to the base.
+        view = await resolve_view(graph_client, w)
+        assert {k for k in view.shadow if k.startswith(f"{b}|")} == {f"{b}|{p}" for p in _SHADOW}
+        assert await _one(graph_client, "MATCH (n {uid: $u}) RETURN n.file_path AS fp", u=f"{w}:new.moved") == "new.py"
+        held = "MATCH (n:Callable {project_name: $p}) RETURN collect(n.name) AS names"
+        assert "gone" not in await _one(graph_client, held, p=w)
+        assert "crlf" not in await _one(graph_client, held, p=w)
+
+        # T3, physical half: no plain-typed edge crosses between W and B. Checked before the
+        # OVL_ edges below, so a cross-project edge of the wrong type fails here by name.
+        crossing = await graph_client.execute(
+            "MATCH (a)-[r]->(c) WHERE a.project_name IN $ps AND c.project_name IN $ps "
+            "AND a.project_name <> c.project_name AND NOT type(r) STARTS WITH 'OVL_' "
+            "RETURN a.uid AS a, type(r) AS t, c.uid AS c",
+            {"ps": [w, b]},
+        )
+        assert crossing == [], crossing
+
+        # Hook B: W mints the shadowed package and the one the base lacks, not pkg.sub; its
+        # twin of pkg reaches the base's pkg.sub by OVL_CONTAINS (plan C1).
+        minted = await graph_client.execute(
+            "MATCH (p:Package {project_name: $w}) RETURN p.qualified_name AS qn ORDER BY qn", {"w": w}
+        )
+        assert [r["qn"] for r in minted] == ["extra", "pkg"]
+        bridge = await graph_client.execute(
+            "MATCH (a {uid: $a})-[r:OVL_CONTAINS]->(c {uid: $c}) RETURN r.view AS view",
+            {"a": f"{w}:pkg", "c": f"{b}:pkg.sub"},
+        )
+        assert [r["view"] for r in bridge] == [w]
+
+        # C27: W's changed note links the base's unchanged one by OVL_LINKS_TO, never plain.
+        links = await graph_client.execute(
+            "MATCH (x:Note {project_name: $w, file_path: 'wiki/x.md'})-[r]->(y:Note) "
+            "RETURN type(r) AS t, y.project_name AS p, r.view AS view",
+            {"w": w},
+        )
+        assert [(r["t"], r["p"], r["view"]) for r in links] == [("OVL_LINKS_TO", b, w)]
+
+        # The base state W reconciled against, so its answers are not flagged stale (ADR-0057 §4).
+        base_node = await _project(graph_client, b)
+        node = await _project(graph_client, w)
+        assert (node["base_epoch_seen"], node["base_generation_seen"]) == (
+            base_node["content_epoch"],
+            base_node["base_generation"],
+        )
+
+    async def test_a_file_reverted_to_the_base_leaves_the_overlay(self, world, graph_client, event_bus, parse_calls):
+        """S shrinks, W's entities for it go, and so does the Package twin of a reverted
+        __init__.py with its OVL_CONTAINS; files W still changes are not re-parsed."""
+        b, w, lane = world["base"], world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        commit(lane, "revert", {p: _BASE_FILES[p] for p in ("pkg/core.py", "pkg/__init__.py")})
+        parse_calls.clear()
+
+        await _index(world["settings"], graph_client, event_bus)
+
+        reverted = {"pkg/core.py", "pkg/__init__.py"}
+        assert await _shadow(graph_client, w) == _SHADOW - reverted
+        assert await graph_client.get_project_file_paths(w) == _OWN - reverted
+        packages = await graph_client.execute(
+            "MATCH (p:Package {project_name: $w}) RETURN p.qualified_name AS qn", {"w": w}
+        )
+        assert [r["qn"] for r in packages] == ["extra"]
+        assert await _one(graph_client, "MATCH ()-[r:OVL_CONTAINS {view: $w}]->() RETURN count(r) AS n", w=w) == 0
+        # A note carries no file_hash, so it is re-parsed whenever it is published, as in a
+        # full project; every other file W still changes is skipped by its own hash gate.
+        assert set(parse_calls) <= {"wiki/x.md"}, parse_calls
+        assert await _one(graph_client, "MATCH (n {uid: $u}) RETURN count(n) AS n", u=f"{b}:pkg.core.keep") == 1
+
+    async def test_the_shadow_set_never_hides_a_file_the_overlay_has_no_copy_of(
+        self, world, graph_client, event_bus, monkeypatch
+    ):
+        """The write order under a crash (plan PR7 risks): a path present in W enters S only
+        once W's nodes for it exist, and leaves S before they are deleted. Either way round a
+        crash in between would leave a hole -- the base's copy hidden, W's absent."""
+        w, lane = world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        holes: list[tuple[str, str]] = []
+        set_state, delete_file = graph_client.set_overlay_state, graph_client.delete_file_entities
+
+        async def checked_state(project: str, **kwargs: Any) -> None:
+            if project == w and kwargs.get("shadow_paths") is not None:
+                held = await graph_client.get_project_file_paths(w)
+                holes.extend(
+                    ("S before nodes", p) for p in kwargs["shadow_paths"] if (lane / p).is_file() and p not in held
+                )
+            await set_state(project, **kwargs)
+
+        async def checked_delete(project: str, file_path: str) -> list[str]:
+            if project == w and (lane / file_path).is_file() and file_path in await _shadow(graph_client, w):
+                holes.append(("nodes before S", file_path))
+            return await delete_file(project, file_path)
+
+        monkeypatch.setattr(graph_client, "set_overlay_state", checked_state)
+        monkeypatch.setattr(graph_client, "delete_file_entities", checked_delete)
+
+        await _index(world["settings"], graph_client, event_bus)
+        commit(lane, "revert", {"pkg/core.py": _BASE_FILES["pkg/core.py"]})
+        await _index(world["settings"], graph_client, event_bus)
+
+        assert holes == []
+        assert "pkg/core.py" not in await _shadow(graph_client, w)
+
+    async def test_a_failure_between_the_upsert_and_the_shadow_write_leaves_a_duplicate_not_a_hole(
+        self, world, graph_client, event_bus, monkeypatch
+    ):
+        """The crash the write order exists for, injected (plan PR7 risks): W's nodes for a
+        changed file are written, the shadow-set write after them fails. The view then shows
+        both copies -- a duplicate, which the next run repairs -- and never neither."""
+        b, w, lane = world["base"], world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        write_files(lane, {"app.py": "def app():\n    return 9\n"})
+
+        with monkeypatch.context() as mp:
+            set_state = graph_client.set_overlay_state
+
+            async def failing(project: str, **kwargs: Any) -> None:
+                if project == w and "app.py" in (kwargs.get("shadow_paths") or ()):
+                    raise RuntimeError("injected: crashed before the shadow-set write")
+                await set_state(project, **kwargs)
+
+            mp.setattr(graph_client, "set_overlay_state", failing)
+            consumer = ASTConsumer(event_bus, graph_client, world["settings"], project_root=lane)
+            event = FileChanged(path="app.py", change_type="modified", project_name=w, project_root=str(lane))
+            with pytest.raises(RuntimeError, match="injected"):  # at the batch's flush, after its upsert
+                await consumer.process_batch([event], "crash")
+
+        assert "app.py" in await graph_client.get_project_file_paths(w), "the upsert landed"
+        assert f"{b}|app.py" not in (await resolve_view(graph_client, w)).shadow, "the base's copy still shows"
+        assert await _holes(graph_client, w, lane) == []
+
+        await _index(world["settings"], graph_client, event_bus)
+
+        assert "app.py" in await _shadow(graph_client, w), "the next run closes the duplicate"
+        assert await _holes(graph_client, w, lane) == []
+
+    async def test_a_failure_between_the_shadow_removal_and_the_delete_leaves_a_duplicate_not_a_hole(
+        self, world, graph_client, event_bus, monkeypatch
+    ):
+        """The revert's half of the same rule, injected: the path leaves the shadow set, the
+        delete of W's copy fails. Both copies show until the next run reverts it again."""
+        b, w, lane = world["base"], world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        write_files(lane, {"pkg/core.py": _BASE_FILES["pkg/core.py"]})
+
+        with monkeypatch.context() as mp:
+            delete_file = graph_client.delete_file_entities
+
+            async def failing(project: str, file_path: str) -> list[str]:
+                if (project, file_path) == (w, "pkg/core.py"):
+                    raise RuntimeError("injected: crashed before the delete")
+                return await delete_file(project, file_path)
+
+            mp.setattr(graph_client, "delete_file_entities", failing)
+            consumer = ASTConsumer(event_bus, graph_client, world["settings"], project_root=lane)
+            event = FileChanged(path="pkg/core.py", change_type="modified", project_name=w, project_root=str(lane))
+            with pytest.raises(RuntimeError, match="injected"):
+                await consumer.process_batch([event], "crash")
+
+        assert "pkg/core.py" in await graph_client.get_project_file_paths(w), "W's copy is still there"
+        assert f"{b}|pkg/core.py" not in (await resolve_view(graph_client, w)).shadow, "and so is the base's"
+        assert await _holes(graph_client, w, lane) == []
+
+        await _index(world["settings"], graph_client, event_bus)
+
+        assert "pkg/core.py" not in await graph_client.get_project_file_paths(w), "the next run reverts it"
+        assert "pkg/core.py" not in await _shadow(graph_client, w)
+        assert await _holes(graph_client, w, lane) == []
+
+    async def test_a_consumer_on_its_own_writes_the_overlay(self, world, graph_client, event_bus):
+        """Plan C5: the AST stage reads the overlay state itself, so a watcher's or a daemon's
+        consumer stores W exactly as an index run does -- without the orchestrator's help."""
+        b, w, lane = world["base"], world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        graph_client.set_overlay(w, None)  # nothing the orchestrator registered survives
+        write_files(lane, {"app.py": None, "pkg/sub/leaf.py": "def leaf():\n    return 30\n"})
+        consumer = ASTConsumer(event_bus, graph_client, world["settings"], project_root=lane)
+        events: list[Event] = [
+            FileChanged(path=p, change_type=c, project_name=w, project_root=str(lane))
+            for p, c in (("app.py", "deleted"), ("pkg/sub/leaf.py", "modified"))
+        ]
+
+        await consumer.process_batch(events, "watch")
+        await consumer._flush_deferred_resolution(final=True)
+
+        assert await _shadow(graph_client, w) == _SHADOW | {"app.py", "pkg/sub/leaf.py"}
+        assert "pkg/sub/leaf.py" in await graph_client.get_project_file_paths(w)
+        assert graph_client._overlays[w].base == b
+
+    async def test_an_overlay_that_only_deleted_files_is_indexed_for_the_hooks(
+        self, tmp_path, graph_client, event_bus, settings
+    ):
+        """C27: an overlay with no entities of its own is still the worktree's graph project, so
+        a grep hook answers from its view -- a name it deleted is not shown from main's nodes."""
+        repo = make_repo(tmp_path / "proj", _BASE_FILES)
+        lane = add_worktree(repo, tmp_path / "lane", "lane")
+        commit(lane, "delete", {"app.py": None})
+        await graph_client.ensure_schema()
+        await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+        w = derive_project_name(lane)
+        await _index(AtlasSettings(project_root=lane, embeddings=NO_EMBED), graph_client, event_bus)
+        assert await graph_client.count_entities(w) == 0
+
+        mg = settings.memgraph
+        ctx = {
+            "project": w,
+            "backend": "memgraph",
+            "uri": f"bolt://{mg.host}:{mg.port}",
+            "timeout_s": settings.health.connect_timeout_s,
+            "linked_worktree": True,
+        }
+        picked = hooks._pick_project(ctx, hooks._run(ctx, hooks._count_query(ctx), projects=[w, repo.name]))
+
+        assert picked.get("graph_project") == w, picked
+        assert {r["name"] for r in hooks.lookup(picked, ["app", "keep"])} == {"keep"}
+
+    async def test_a_base_being_rebuilt_makes_the_run_wait(self, world, graph_client, event_bus):
+        """Plan D12: while the base's lease is held under an older key, W indexes nothing."""
+        b, w = world["base"], world["own"]
+        await _index_base(world, graph_client, event_bus)
+        await graph_client.execute_write("MATCH (p:Project {name: $p}) SET p.extraction_key = 'older'", {"p": b})
+
+        async with _indexing(world["settings"], b):
+            result = await _index(world["settings"], graph_client, event_bus)
+
+        assert (result.mode, result.files_published) == ("wait", 0)
+        assert await graph_client.get_project_status(w) == []
+
+    async def test_an_overlay_note_link_keeps_the_base_note_out_of_the_orphans(self, world, graph_client, event_bus):
+        """C27: knowledge_health's orphan check in W's view counts W's link to the base's note y.
+        Without OVL_LINKS_TO, W's x links nothing and the base's x is shadowed: both orphans."""
+        b, w = world["base"], world["own"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+
+        orphans = await graph_client.get_orphan_notes(view=await resolve_view(graph_client, w))
+        assert {(r["project_name"], r["file_path"]) for r in orphans} == set()
+        base_orphans = await graph_client.get_orphan_notes(view=await resolve_view(graph_client, b))
+        assert {(r["project_name"], r["file_path"]) for r in base_orphans} == set()
+
+    async def test_a_scoped_run_decides_nothing_outside_its_scope(self, world, graph_client, event_bus):
+        """A --scope run scans a subset: a base file outside it is not a tombstone, and a held
+        file outside it is not lost. Read as the whole checkout, one scoped run would hide every
+        other base file behind nothing and delete W's own copies of the rest."""
+        b, w, lane = world["base"], world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        seen = (await _project(graph_client, w))["base_epoch_seen"]
+        await graph_client.bump_content_epoch([b])
+        write_files(lane, {"pkg/core.py": "def keep():\n    return 10\n"})
+
+        await _index(world["settings"], graph_client, event_bus, scope_paths=["pkg"])
+
+        assert await _shadow(graph_client, w) == _SHADOW
+        assert await graph_client.get_project_file_paths(w) == _OWN
+        assert await _holes(graph_client, w, lane) == []
+        # Only the subset was diffed, so the base state is not recorded as reconciled.
+        assert (await _project(graph_client, w))["base_epoch_seen"] == seen
+        # The twin of the shadowed pkg/__init__.py keeps its bridge to the base's pkg.sub.
+        bridges = await _one(
+            graph_client,
+            "MATCH ({uid: $a})-[r:OVL_CONTAINS {view: $w}]->({uid: $c}) RETURN count(r) AS n",
+            a=f"{w}:pkg",
+            c=f"{b}:pkg.sub",
+            w=w,
+        )
+        assert bridges == 1
+
+    async def test_a_first_scoped_run_hides_only_what_it_diffed(self, world, graph_client, event_bus):
+        """The same on a worktree's first index: only the scoped files it diffed are shadowed."""
+        w, lane = world["own"], world["lane"]
+        await _index_base(world, graph_client, event_bus)
+
+        await _index(world["settings"], graph_client, event_bus, scope_paths=["pkg"])
+
+        assert await _shadow(graph_client, w) == {"pkg/core.py", "pkg/__init__.py"}
+        assert await _holes(graph_client, w, lane) == []
+        assert (await _project(graph_client, w)).get("base_epoch_seen") is None
+
+
+_MONO_BASE: dict[str, str | bytes] = {
+    "tool.py": "def tool():\n    return 0\n",
+    "services/auth/pyproject.toml": '[project]\nname = "auth"\n',
+    "services/auth/auth/__init__.py": "",
+    "services/auth/auth/service.py": "def login():\n    return 1\n",
+}
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_monorepo_sub_project_shadows_by_its_own_relative_paths(tmp_path, graph_client, event_bus):
+    """The plan's first-day check: a sub-project stores file_paths relative to its own root,
+    and its overlay's shadow set uses the same convention against its paired base sub-project,
+    so the view's key ``B/sub|path`` meets the base node's ``project_name|file_path``."""
+    repo = make_repo(tmp_path / "mono", _MONO_BASE)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "edit", {"services/auth/auth/service.py": "def login():\n    return 2\n"})
+    await graph_client.ensure_schema()
+    for root in (repo, lane):
+        await index_monorepo(
+            AtlasSettings(project_root=root, embeddings=NO_EMBED),
+            graph_client,
+            event_bus,
+            drain_timeout_s=TEST_DRAIN_TIMEOUT_S,
+            limiter=unpaced(),
+        )
+    b_sub, w_sub = f"{repo.name}/auth", f"{derive_project_name(lane)}/auth"
+
+    base_paths = await graph_client.get_project_file_paths(b_sub)
+    assert "auth/service.py" in base_paths, base_paths
+    inputs = await graph_client.get_view_inputs(w_sub)
+    assert inputs is not None
+    assert (inputs["mode"], inputs["base_project"], inputs["shadow_paths"]) == ("overlay", b_sub, ["auth/service.py"])
+    view = await resolve_view(graph_client, derive_project_name(lane))
+    assert f"{b_sub}|auth/service.py" in view.shadow

@@ -37,6 +37,8 @@ from code_atlas.events import (
     decode_event,
 )
 from code_atlas.graph.client import _CONFIG_REF_REL_TYPES, EmbedChunkWrite
+from code_atlas.graph.protocol import OverlayContext
+from code_atlas.hooks import main_checkout
 from code_atlas.parsing.ast import ParsedEntity, ParsedFile, ParsedRelationship, parse_file
 from code_atlas.parsing.detectors import DetectorResult, get_enabled_detectors, run_detectors
 from code_atlas.schema import NodeLabel, RelType
@@ -52,7 +54,7 @@ from code_atlas.settings import EmbeddingSettings, derive_project_name, extracti
 from code_atlas.telemetry import get_metrics, get_tracer, timed_phase
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from code_atlas.chunking import SplitResult
     from code_atlas.graph.client import GraphClient
@@ -947,6 +949,26 @@ class _ParsedFileData:
     citations: dict[str, list[str]]
 
 
+@dataclass(frozen=True)
+class _OverlayGroup:
+    """A batch group written as an overlay (ADR-0057): the base it reads through, the shadow
+    set as this consumer sees it -- the stored set with this flush's not-yet-written changes
+    applied -- and the stored ``mode_reason``, which the shadow-set write carries over."""
+
+    base: str
+    shadow: frozenset[str]
+    reason: str
+
+
+@dataclass(frozen=True)
+class _OverlayGate:
+    """What the overlay gate made of one group's paths."""
+
+    parse: list[str]  # differ from the base, and the overlay's stored copy is not current
+    reverts: list[str]  # equal to the base again: the overlay's copy goes, the base's shows
+    base_paths: frozenset[str]  # which of the group's paths the base holds (a deletion there is a tombstone)
+
+
 _SENTINEL_DELETED = _ParsedFileData(
     file_path="",
     parsed_file=ParsedFile(file_path="", language="", entities=[], relationships=[]),
@@ -1122,6 +1144,15 @@ class ASTConsumer(TierConsumer):
         # content_epoch moves once, after its hashes are written. A batch the hash gate skipped
         # entirely is not here: it rewrites the same hashes and changes nothing a reader sees.
         self._pending_epoch_projects: set[str] = set()
+        # ADR-0057 overlays. Only a linked worktree's projects can be one, so a main checkout's
+        # consumer never reads a Project node per batch for it -- its batches are unchanged.
+        # Which projects are overlays is read from the graph per batch (plan C5), never only
+        # told by the orchestrator, so a daemon's and a watcher's consumers decide the same way.
+        self._overlay_capable = main_checkout(Path(settings.project_root).resolve()) is not None
+        # The shadow-set changes this flush owes the graph: project -> {path: in the set after}.
+        # Written once per flush, AFTER the upserts they describe -- a path enters the set only
+        # once the overlay's own nodes for it exist (a duplicate window, never a hole).
+        self._pending_shadow: dict[str, dict[str, bool]] = {}
 
     async def run(self) -> None:
         try:
@@ -1372,6 +1403,12 @@ class ASTConsumer(TierConsumer):
                 # is either of them landing before this flush -- see _pending_rels_hashes.
                 await self.graph.set_batch_rels_hashes(project_name, pending_rels_hashes)
 
+        # The overlays' shadow sets, once per flush and after every upsert they describe
+        # (ADR-0057): a path enters the set only once the overlay's own nodes for it exist.
+        for project_name, changes in self._pending_shadow.items():
+            await self._write_shadow(project_name, changes)
+        self._pending_shadow.clear()
+
         # After every project's hashes, so a reader that sees the epoch move also sees the
         # raw_hashes that moved with it (ADR-0057: a worktree re-diffs against its base when
         # the base's epoch changes). One statement for the whole flush, not one per project.
@@ -1606,6 +1643,104 @@ class ASTConsumer(TierConsumer):
                 labels=[ref.node_type for ref, _, _ in queued],
             )
 
+    async def _overlay_group(self, project_name: str) -> _OverlayGroup | None:
+        """*project_name*'s overlay state for this batch, or None when it is not an overlay.
+
+        Read from its Project node, and the write-side registry (``GraphClient.set_overlay``)
+        follows what was read, so every consumer -- the orchestrator's, a daemon's, a watcher's --
+        writes a project the same way (plan C5). Never read from a main checkout's consumer.
+        """
+        if not self._overlay_capable:
+            return None
+        inputs = await self.graph.get_view_inputs(project_name)
+        base = inputs.get("base_project") if inputs and inputs.get("mode") == "overlay" else None
+        if not base or inputs is None:
+            self.graph.set_overlay(project_name, None)
+            return None
+        self.graph.set_overlay(project_name, OverlayContext(base))
+        pending = self._pending_shadow.get(project_name, {})
+        stored: set[str] = set(inputs.get("shadow_paths") or ())
+        shadow = {p for p in stored if pending.get(p, True)} | {p for p, kept in pending.items() if kept}
+        return _OverlayGroup(base=base, shadow=frozenset(shadow), reason=inputs.get("mode_reason") or "")
+
+    async def _overlay_gate(
+        self,
+        project_name: str,
+        overlay: _OverlayGroup,
+        live_paths: list[str],
+        deleted_paths: list[str],
+        new_hashes: dict[str, str],
+        new_raw_hashes: dict[str, str],
+        *,
+        use_hash_gate: bool,
+    ) -> _OverlayGate:
+        """The overlay's hash gate (ADR-0057 §3.3, plan PR7): against the base first, then its own copy.
+
+        - Equal to the base (``raw_hash``) and the overlay holds a copy -- the path is in the
+          shadow set, or the overlay has a stored hash for it -- is a **revert**.
+        - Equal and no copy: nothing to do; the base's nodes are the overlay's.
+        - Different, in the shadow set, and the overlay's own ``file_hash`` unchanged: skip, as
+          the ordinary gate would. Without the gate (``--full``) it is parsed.
+        - Otherwise: parse into the overlay.
+
+        A path the base holds without a ``raw_hash`` yet counts as different, which can only
+        mint an overlay copy, never hide one.
+        """
+        base_raw = await self.graph.get_base_raw_hashes(overlay.base, [*live_paths, *deleted_paths])
+        stored = await self.graph.get_batch_file_hashes(project_name, live_paths) if live_paths else {}
+        parse: list[str] = []
+        reverts: list[str] = []
+        for fp in live_paths:
+            if base_raw.get(fp) == new_raw_hashes[fp]:
+                if fp in overlay.shadow or stored.get(fp) is not None:
+                    reverts.append(fp)
+                else:
+                    self.stats.files_skipped += 1
+            elif use_hash_gate and fp in overlay.shadow and stored.get(fp) == new_hashes[fp]:
+                self.stats.files_skipped += 1
+            else:
+                parse.append(fp)
+        return _OverlayGate(parse=parse, reverts=reverts, base_paths=frozenset(base_raw))
+
+    async def _revert_to_base(self, project_name: str, reverts: list[str]) -> None:
+        """Hand *reverts* back to the base: out of the shadow set FIRST, then the overlay's copies.
+
+        In that order a crash in between leaves both copies visible (a duplicate) rather than
+        neither (a hole). An ``__init__.py``'s Package twin goes too: the overlay reads the base's
+        package again, and ``delete_file_entities`` keeps a Package on purpose.
+        """
+        await self._write_shadow(project_name, dict.fromkeys(reverts, False))
+        pending = self._pending_shadow.get(project_name, {})
+        for fp in reverts:
+            pending.pop(fp, None)
+            deleted = await self.graph.delete_file_entities(project_name, fp)
+            if fp.rsplit("/", 1)[-1] == "__init__.py":
+                await self.graph.delete_overlay_package(project_name, fp)
+            self.stats.files_deleted += 1
+            self.stats.entities_deleted += len(deleted)
+        logger.debug("Overlay '{}': {} file(s) reverted to the base", project_name, len(reverts))
+
+    async def _write_shadow(self, project_name: str, changes: Mapping[str, bool]) -> None:
+        """Apply *changes* (path -> in the set) to *project_name*'s stored shadow set.
+
+        Re-read rather than cached: the set is the Project node's, and an orchestrator run may
+        have written it since this consumer last looked. A project no longer an overlay gets
+        nothing written -- it was rebuilt, and its set means nothing now.
+        """
+        inputs = await self.graph.get_view_inputs(project_name)
+        if not inputs or inputs.get("mode") != "overlay":
+            return
+        shadow: set[str] = set(inputs.get("shadow_paths") or ())
+        shadow |= {p for p, kept in changes.items() if kept}
+        shadow -= {p for p, kept in changes.items() if not kept}
+        await self.graph.set_overlay_state(
+            project_name,
+            mode="overlay",
+            mode_reason=inputs.get("mode_reason") or "",
+            base_project=inputs.get("base_project"),
+            shadow_paths=sorted(shadow),
+        )
+
     async def process_batch(self, events: list[Event], batch_id: str) -> set[str]:  # noqa: PLR0912, PLR0915
         deferred_keys: set[str] = set()
         with _tracer.start_as_current_span("ast.process_batch", attributes={"batch_id": batch_id}) as span:
@@ -1706,10 +1841,30 @@ class ASTConsumer(TierConsumer):
                 # project backfills without a re-parse (ADR-0057), and keeps the one it has.
                 new_raw_hashes = {fp: _compute_raw_hash(file_sources[fp], self._extraction_key) for fp in live_paths}
 
+                # An overlay (ADR-0057) is gated against its base before its own copy, and a
+                # file equal to the base again is reverted -- before anything below writes.
+                overlay = await self._overlay_group(project_name)
+                gate: _OverlayGate | None = None
+                if overlay is not None:
+                    gate = await self._overlay_gate(
+                        project_name,
+                        overlay,
+                        live_paths,
+                        deleted_files,
+                        new_hashes,
+                        new_raw_hashes,
+                        use_hash_gate=use_hash_gate,
+                    )
+                    live_paths = gate.parse
+                    if gate.reverts:
+                        await self._revert_to_base(project_name, gate.reverts)
+                        for fp in gate.reverts:
+                            new_hashes.pop(fp, None)
+                            new_raw_hashes.pop(fp, None)
                 # Only the SKIP DECISION is conditional. With the gate off there is
                 # nothing to compare against, so get_batch_file_hashes is a round trip
                 # that serves nobody — it exists solely to answer "may I skip this".
-                if use_hash_gate and live_paths:
+                elif use_hash_gate and live_paths:
                     stored_hashes = await self.graph.get_batch_file_hashes(project_name, live_paths)
 
                     gate_passed: list[str] = []
@@ -1756,6 +1911,11 @@ class ASTConsumer(TierConsumer):
                     deleted = await self.graph.delete_file_entities(project_name, fp)
                     self.stats.files_deleted += 1
                     self.stats.entities_deleted += len(deleted)
+                if gate is not None and deleted_files:
+                    # A file the base still holds stays hidden: deleted in this checkout, it is a
+                    # tombstone. One the base lacks has nothing left to hide.
+                    shadow = self._pending_shadow.setdefault(project_name, {})
+                    shadow.update({fp: fp in gate.base_paths for fp in deleted_files})
 
                 # Relationship fingerprints of what step 3 (and step 4b) actually write,
                 # keyed by file. Persisted with the file hashes at step 6, on the same
@@ -1795,6 +1955,9 @@ class ASTConsumer(TierConsumer):
                         results = await self.graph.upsert_batch_entities(
                             project_name, file_data, rels_unchanged=rels_unchanged
                         )
+                    if gate is not None:
+                        # The overlay's own nodes for these paths exist now, so they may hide the base's.
+                        self._pending_shadow.setdefault(project_name, {}).update(dict.fromkeys(parsed_files, True))
 
                     # 3.5. Graph-querying detectors, now that this batch's entities exist.
                     det_results: dict[str, DetectorResult] = {}
@@ -1946,7 +2109,7 @@ class ASTConsumer(TierConsumer):
                     fill = self._pending_raw_fill.setdefault(project_name, set())
                     fill.difference_update(passed_gate)
                     fill.update(new_raw_hashes.keys() - passed_gate)
-                if parsed_files or deleted_files:
+                if parsed_files or deleted_files or (gate is not None and gate.reverts):
                     self._pending_epoch_projects.add(project_name)
                 if new_rels_hashes:
                     self._pending_rels_hashes.setdefault(project_name, {}).update(new_rels_hashes)

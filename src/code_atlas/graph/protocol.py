@@ -202,6 +202,21 @@ class View:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class OverlayContext:
+    """What the write side needs to store a project as an overlay (ADR-0057, plan D8).
+
+    Held per project by ``GraphClient.set_overlay`` and read by the writes that behave
+    differently for an overlay (the package hierarchy, note links). *base* is the project the
+    overlay reads through. A monorepo sub-project is a project of its own here, registered
+    with its paired base sub-project, so no sub pairing is carried: everything a writer needs
+    is one Project node's ``base_project``, which is also all the AST consumer reads.
+    The shadow set is not held here: it changes per flush, so its readers re-read it.
+    """
+
+    base: str
+
+
 if TYPE_CHECKING:
     from code_atlas.graph.client import (
         CallStats,
@@ -281,7 +296,12 @@ if TYPE_CHECKING:
             self, project_name: str, qualified_name: str, name: str, file_path: str
         ) -> None: ...
 
-        async def merge_package_batch(self, project_name: str, packages: list[tuple[str, str, str]]) -> None: ...
+        # *shadowed*: for a project with an overlay context, the __init__.py paths whose
+        # content differs from the base's -- a package is minted in the overlay only for
+        # those, or where the base lacks it (ADR-0057 Hook B). Ignored otherwise.
+        async def merge_package_batch(
+            self, project_name: str, packages: list[tuple[str, str, str]], *, shadowed: Collection[str] = ()
+        ) -> None: ...
 
         async def create_contains_edge(self, from_uid: str, to_uid: str) -> None: ...
 
@@ -305,6 +325,19 @@ if TYPE_CHECKING:
         ) -> None: ...
 
         async def bump_content_epoch(self, projects: Sequence[str]) -> None: ...
+
+        # The write side of an overlay (ADR-0057, plan PR7). set_overlay registers -- or with
+        # None clears -- the overlay context of a project for the writes that differ for one
+        # (plan D8); the embedded backend holds no overlay, so it only accepts None.
+        # get_base_raw_hashes reads a base's shadow keys: {file_path: raw_hash or None} for
+        # *paths*, or for every file of the base when *paths* is None; a path the base lacks
+        # is absent. delete_overlay_package removes an overlay's Package twin of a reverted
+        # __init__.py.
+        def set_overlay(self, project: str, ctx: OverlayContext | None) -> None: ...
+
+        async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]: ...
+
+        async def delete_overlay_package(self, project: str, file_path: str) -> None: ...
 
         async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]: ...
 
