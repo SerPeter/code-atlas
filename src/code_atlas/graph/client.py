@@ -3936,9 +3936,12 @@ class GraphClient:
             # Revoke phase, scoped to the citing files being reparsed. Runs
             # before the MERGE below (and before the early return for an empty
             # payload) so a file whose last citation was deleted still clears.
+            # An OVL_DOCUMENTS citation goes only when it is this project's own
+            # (ADR-0057, plan D6): a base revoke never touches a worktree's citation.
             await self.execute_write(
-                f"MATCH (entity {{project_name: $p}})<-[r:{RelType.DOCUMENTS} {{link_type: 'citation'}}]-() "
-                "WHERE entity.file_path IN $fps DELETE r",
+                f"MATCH (entity {{project_name: $p}})<-[r:{RelType.DOCUMENTS}|OVL_{RelType.DOCUMENTS} "
+                "{link_type: 'citation'}]-() "
+                f"WHERE entity.file_path IN $fps AND (type(r) = '{RelType.DOCUMENTS}' OR r.view = $p) DELETE r",
                 {"p": project_name, "fps": list(file_paths)},
             )
 
@@ -4430,10 +4433,14 @@ class GraphClient:
         # for these members first. The file-scoped rel delete preserves
         # cross-file DEFINES edges (see _recreate_file_relationships), so a
         # stale type edge would otherwise linger next to the new resolution.
+        # An OVL_DEFINES goes only when it is this project's own (ADR-0057, plan D6): a
+        # base re-resolving its member leaves a worktree TypeDef's edge into it alone.
         await self.execute_write(
-            f"UNWIND $uids AS uid MATCH (a)-[r:{RelType.DEFINES}]->(b:{NodeLabel.ENTITY} {{uid: uid}}) "
-            f"WHERE a:{NodeLabel.TYPE_DEF} OR a:{NodeLabel.MODULE} DELETE r",
-            {"uids": sorted({rel.to_name for rel in member_rels})},
+            f"UNWIND $uids AS uid MATCH (a)-[r:{RelType.DEFINES}|OVL_{RelType.DEFINES}]->"
+            f"(b:{NodeLabel.ENTITY} {{uid: uid}}) "
+            f"WHERE (a:{NodeLabel.TYPE_DEF} OR a:{NodeLabel.MODULE}) "
+            f"AND (type(r) = '{RelType.DEFINES}' OR r.view = $p) DELETE r",
+            {"uids": sorted({rel.to_name for rel in member_rels}), "p": project_name},
         )
 
         if type_edges:
@@ -8070,6 +8077,14 @@ class GraphClient:
         file's next parse re-runs ``resolve_citations`` — so an inbound
         citation from some ADR must not keep a genuinely deleted function
         alive as a zombie.
+
+        Overlay edges (``OVL_*``, ADR-0057) keep nothing alive, in either
+        direction: a base function a worktree still calls is deleted, not left
+        as a zombie in main's view, and a worktree twin reached only by a
+        retarget goes too (plan D7). A preserved node loses only the outgoing
+        edges its own project owns -- every plain one, and an ``OVL_`` one only
+        when its ``view`` is that project -- so a base deletion never strips a
+        worktree's retarget out of a base caller (plan D6).
         """
         # Pass 1: read which uids have a foreign inbound edge, across all
         # labels, before any writes — so an earlier label's delete in this
@@ -8093,6 +8108,7 @@ class GraphClient:
                 "MATCH (other)-[r]->(n) WHERE (other.file_path IS NULL OR other.file_path <> n.file_path) "
                 f"AND NOT type(r) = '{RelType.DEFINES}' "
                 f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type IN ['anchor', 'citation']) "
+                "AND NOT type(r) STARTS WITH 'OVL_' "
                 "AND NOT other.uid IN $all_uids "
                 "RETURN DISTINCT uid",
                 {"uids": uids, "all_uids": all_uids},
@@ -8123,7 +8139,8 @@ class GraphClient:
                 continue
             match_n = f"MATCH (n:{label} {{uid: uid}})" if label else f"MATCH (n:{NodeLabel.ENTITY} {{uid: uid}})"
             await self.execute_write(
-                f"UNWIND $uids AS uid {match_n} OPTIONAL MATCH (n)-[out]->() DELETE out",
+                f"UNWIND $uids AS uid {match_n} OPTIONAL MATCH (n)-[out]->() "
+                "WHERE NOT type(out) STARTS WITH 'OVL_' OR out.view = n.project_name DELETE out",
                 {"uids": uids},
             )
 
@@ -8147,13 +8164,18 @@ class GraphClient:
         # which is also what deletes them, in its own file_paths-scoped revoke
         # pass, since they are inbound to the citing file and this query only
         # ever sweeps outbound edges.
+        # Overlay edges (ADR-0057) are rewritten only by the project whose view they are:
+        # a base re-parse never deletes a worktree's edge out of a base node (plan D6), and
+        # a worktree's own rewrite keeps its OVL_ twins of both carve-outs (C22).
         delete_fps = [fp for fp in file_rels if fp not in new_file_paths]
         if delete_fps:
             await self.execute_write(
                 f"MATCH (n {{project_name: $p}})-[r]->(m) "
                 f"WHERE n.file_path IN $fps AND NOT n:{NodeLabel.PACKAGE} AND NOT n:{NodeLabel.PROJECT} "
-                f"AND NOT (type(r) = '{RelType.DEFINES}' AND coalesce(m.file_path, n.file_path) <> n.file_path) "
-                f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type = 'citation') "
+                "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p) "
+                f"AND NOT (type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}'] "
+                "AND coalesce(m.file_path, n.file_path) <> n.file_path) "
+                f"AND NOT (type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation') "
                 f"DELETE r",
                 {"p": project_name, "fps": delete_fps},
             )
@@ -8182,13 +8204,20 @@ class GraphClient:
         ``resolve_citations``'s own ``file_paths``-scoped pass, which is the
         only phase that can see them: they run INTO the citing file's entities,
         and this query only deletes edges running out of them.
+
+        An ``OVL_`` edge is deleted only by the project whose view it is, with the
+        same two carve-outs for its ``OVL_DEFINES``/``OVL_DOCUMENTS`` forms (ADR-0057,
+        plan D6/C22), exactly as ``_recreate_batch_relationships``.
         """
         if not skip_delete:
             await self.execute_write(
                 f"MATCH (n {{project_name: $p, file_path: $f}})-[r]->(m) "
                 f"WHERE NOT n:{NodeLabel.PACKAGE} AND NOT n:{NodeLabel.PROJECT} "
-                f"AND NOT (type(r) = '{RelType.DEFINES}' AND coalesce(m.file_path, $f) <> $f) "
-                f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type = 'citation') DELETE r",
+                "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p) "
+                f"AND NOT (type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}'] "
+                "AND coalesce(m.file_path, $f) <> $f) "
+                f"AND NOT (type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation') "
+                "DELETE r",
                 {"p": project_name, "f": file_path},
             )
         await self._create_relationships(project_name, relationships)

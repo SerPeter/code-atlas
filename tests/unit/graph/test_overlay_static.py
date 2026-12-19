@@ -17,7 +17,7 @@ import functools
 import inspect
 import re
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -59,6 +59,9 @@ class Site:
     kind: str  # "untyped", "typed" or "type_test"
     pattern: str  # whitespace-normalised, placeholders rendered as {expr}
     via_view: bool  # the type text comes from view_types()/view_type_list()
+    # The whole string the pattern was found in, whitespace-normalised: what a `requires`
+    # clause is checked against. Not part of the site's identity.
+    query: str = field(default="", compare=False)
 
 
 @dataclass(frozen=True)
@@ -261,11 +264,33 @@ def scan_sites() -> tuple[list[Site], dict[tuple[str, str], int]]:
         view_locals = _view_aware_functions(tree)
         for t in _texts(tree):
             locals_ = view_locals.get(t.function, set())
-            sites.extend(Site(rel, t.function, k, p, v) for k, p, v in _relationships(t, locals_))
+            query = _show(t.text, t.exprs)
+            sites.extend(Site(rel, t.function, k, p, v, query) for k, p, v in _relationships(t, locals_))
             n = len(re.findall(r"\bDETACH\s+DELETE\b", t.text))
             if n:
                 detach[rel, t.function] = detach.get((rel, t.function), 0) + n
     return sites, detach
+
+
+def requires_clauses(entry: dict[str, Any]) -> list[str]:
+    clauses = entry.get("requires", [])
+    return [clauses] if isinstance(clauses, str) else list(clauses)
+
+
+def unmet_requirements(entries: list[dict[str, Any]], sites: list[Site]) -> list[tuple[str, str, str, str]]:
+    """``(file, function, pattern, clause)`` for every ``requires`` clause of an allowlist entry
+    missing from a string its pattern is found in. ``requires`` is one clause or a list;
+    whitespace is normalised on both sides. An entry matching no site is the stale check's."""
+    unmet = []
+    for e in entries:
+        for clause in requires_clauses(e):
+            wanted = " ".join(clause.split())
+            unmet.extend(
+                (s.file, s.function, s.pattern, clause)
+                for s in sites
+                if (s.file, s.function, s.pattern) == (e["file"], e["function"], e["pattern"]) and wanted not in s.query
+            )
+    return unmet
 
 
 def view_aware() -> dict[tuple[str, str], set[str]]:
@@ -393,6 +418,24 @@ class TestUntypedPatterns:
         stale = self._listed() - self._found()
         assert not stale, f"[[untyped]] entries matching no site any more: {sorted(stale)}"
 
+    def test_every_requires_clause_is_in_its_query(self):
+        """A ``requires`` entry is an enforced fix, not a waiver (map_untyped §5)."""
+        unmet = unmet_requirements(ALLOWLIST["untyped"], scan_sites()[0])
+        assert not unmet, f"[[untyped]] sites missing their required clause: {unmet}"
+
+    def test_the_overlay_delete_and_rewrite_sites_are_enforced(self):
+        """The base delete and rewrite sites carry the OVL_ exclusion as a clause, not a reason
+        (plan PR7, D6/D7): dropping their ``requires`` would turn a fix back into a waiver."""
+        enforced = {
+            (e["function"], e["pattern"]) for e in ALLOWLIST["untyped"] if any("OVL_" in c for c in requires_clauses(e))
+        }
+        assert enforced >= {
+            ("GraphClient._batch_delete_entities", "(other)-[r]->(n)"),
+            ("GraphClient._batch_delete_entities", "(n)-[out]->()"),
+            ("GraphClient._recreate_batch_relationships", "(n {project_name: $p})-[r]->(m)"),
+            ("GraphClient._recreate_file_relationships", "(n {project_name: $p, file_path: $f})-[r]->(m)"),
+        }
+
     def test_detach_delete_sites_are_the_listed_ones(self):
         # The list names GraphClient methods; a site in another module shows up as unlisted "file:function".
         found = {fn if rel == "graph/client.py" else f"{rel}:{fn}" for rel, fn in scan_sites()[1]}
@@ -488,6 +531,19 @@ def f(view):
             ("type_test", "type(r) STARTS WITH 'OVL_'", True),
             ("untyped", "(a)-[", False),  # split by concatenation: unreadable, so never passed
         ]
+
+    def test_a_requires_clause_is_checked_against_the_query_it_sits_in(self):
+        tree = ast.parse("def f():\n    a = \"MATCH (a)-[r]->(b) WHERE NOT  type(r) STARTS WITH 'OVL_'\"\n")
+        sites = [
+            Site("m.py", t.function, k, p, v, _show(t.text, t.exprs))
+            for t in _texts(tree)
+            for k, p, v in _relationships(t, set())
+        ]
+        entry = {"file": "m.py", "function": "f", "pattern": "(a)-[r]->(b)"}
+        held = {**entry, "requires": "NOT type(r) STARTS WITH 'OVL_'"}
+        missing = {**entry, "requires": ["NOT type(r) STARTS WITH 'OVL_'", "r.view = $p"]}
+        assert unmet_requirements([held], sites) == []
+        assert unmet_requirements([missing], sites) == [("m.py", "f", "(a)-[r]->(b)", "r.view = $p")]
 
     def test_docstrings_and_log_messages_are_not_queries(self):
         assert not self._scan('def f():\n    """(a)-[r]->(b)"""\n    logger.info("(a)-[r]->(b)")\n')
