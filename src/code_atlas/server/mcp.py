@@ -1055,9 +1055,9 @@ _CheckoutArg = Annotated[
         description=(
             "Which checkout to answer for. Empty = this session's current checkout (in a worktree: "
             "its own changes, falling back to main for files it left alone). 'all' = every checkout "
-            "of this repository, physically. Or a list (JSON array or comma-separated) of checkout "
-            "names, branch names or 'main', for their union. The answer's `checkout` names what it "
-            "answered for."
+            "of this repository combined, alone (not beside other names). Or a list (JSON array or "
+            "comma-separated) of checkout names, branch names or 'main', for their union. The "
+            "answer's `checkout` names what it answered for."
         ),
     ),
 ]
@@ -1085,8 +1085,8 @@ async def _checkout_view(
         return None, _error(str(exc), code="UNKNOWN_CHECKOUT")
     if outside := [p for p in (s.strip() for s in project.split(",")) if p and p not in view.projects]:
         return None, _error(
-            f"checkout {names!r} and project/scope {outside!r} name different code. Pass one: checkout "
-            "selects checkouts of this repository, project/scope selects projects.",
+            f"checkout {names!r} and project/scope {outside!r} name different code. Pass only one of them: "
+            "checkout selects checkouts of this repository, project/scope selects projects.",
             code="INVALID_ARGUMENT",
         )
     return view, None
