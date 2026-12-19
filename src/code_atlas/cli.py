@@ -1287,10 +1287,11 @@ async def _watch_after_index(settings: Any, graph: Any, bus: Any, limiter: Any, 
 
 async def _search_view(
     graph: GraphBackend, settings: AtlasSettings, scope: str | None, checkout: list[str] | None
-) -> View:
+) -> tuple[View, str | None]:
     """The view ``atlas search`` reads in: the projects ``--scope`` names exactly as given, else
     the checkout you are in -- as an MCP session answers for it (ADR-0057, plan C26) -- or the
-    ones ``--checkout`` names."""
+    ones ``--checkout`` names. Beside it, a warning when the checkout you are in is not
+    indexed: its view then holds nothing, and an empty answer must not read as "no match"."""
     from code_atlas.graph.protocol import View
     from code_atlas.search.engine import UnknownCheckoutError, parse_checkout, resolve_view
     from code_atlas.settings import derive_project_name
@@ -1299,17 +1300,26 @@ async def _search_view(
         logger.error("Pass --scope or --checkout, not both: --checkout selects checkouts of this repository")
         raise typer.Exit(code=1)
     if scope:
-        return View.base([p.strip() for p in scope.split(",") if p.strip()])
+        return View.base([p.strip() for p in scope.split(",") if p.strip()]), None
+    project = derive_project_name(settings.project_root)
     try:
-        return await resolve_view(
+        names = parse_checkout(",".join(checkout or []))
+        view = await resolve_view(
             graph,
-            derive_project_name(settings.project_root),
+            project,
             vaults=[v.project_name for v in settings.knowledge.extra_vaults],
-            checkout=parse_checkout(",".join(checkout or [])),
+            checkout=names,
         )
     except (UnknownCheckoutError, ValueError) as exc:
         logger.error("{}", exc)
         raise typer.Exit(code=1) from exc
+    # Every --checkout name resolves within the repository of the checkout you are in, so an
+    # unindexed one leaves "all" and "main" as empty as the default: only --scope reaches out.
+    warning = None
+    if not await graph.get_project_status(project):
+        warning = f"{project} is not indexed; use --scope <project> (atlas status lists them)"
+        logger.warning("{}", warning)  # stderr: a --json reader gets it in the payload
+    return view, warning
 
 
 async def _run_search(
@@ -1361,7 +1371,7 @@ async def _run_search(
         if type_ not in type_map:
             logger.error("Unknown search type '{}' — use hybrid, graph, vector, or bm25", type_)
             raise typer.Exit(code=1)
-        view = await _search_view(graph, settings, scope, checkout)
+        view, not_indexed = await _search_view(graph, settings, scope, checkout)
 
         # Check embeddings disabled — error on explicit vector search
         if not settings.embeddings.enabled and search_types and SearchType.VECTOR in search_types:
@@ -1422,6 +1432,7 @@ async def _run_search(
                     "checkout": list(view.checkouts),
                     "results": [asdict(r) for r in results],
                     "stale": info.stale if info else None,
+                    **({"warning": not_indexed} if not_indexed else {}),
                 }
             )
             return

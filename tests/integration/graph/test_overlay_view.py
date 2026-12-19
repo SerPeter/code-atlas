@@ -946,13 +946,49 @@ class TestCheckoutRule:
 
 
 class TestCheckoutOverride:
-    async def test_all_is_every_checkout_physically(self, world):
+    async def test_all_is_every_checkout_combined(self, world):
+        view = await resolve_view(world, W, checkout=["all"])
+        assert view.checkouts == (B, W, FULL, W2)
+        assert set(view.projects) == {B, W, W2, FULL}
+        # The union with main listed: nothing shadowed, nothing of this repository hidden, and
+        # every overlay's OVL_ edges admitted.
+        assert dict(view.shadow) == {}
+        assert dict(view.hidden) == {}
+        assert dict(view.views) == {W: True, W2: True}
+        rows = await world.get_node_exact_matches("target_fn", "", 10, view=view)
+        assert _uids(rows) == ["tb:mod.target_fn", "tb@br:mod.target_fn", "tb@full:mod.target_fn"]
+        callers = await world.get_callers("tb:mod.target_fn", "", 1, 20, view=view)
+        assert sorted(r["uid"] for r in callers) == ["tb:caller.run", "tb@other:caller.run2"]
+
+    async def test_all_without_an_overlay_is_the_plain_view(self, world):
+        """No overlay in the repository: "all" emits exactly today's query, as before overlays."""
+        await world.execute_write("MATCH (p:Project) WHERE p.mode = 'overlay' SET p.mode = 'full'")
         view = await resolve_view(world, W, checkout=["all"])
         assert view.is_plain
         assert view.checkouts == (B, W, FULL, W2)
         assert set(view.projects) == {B, W, W2, FULL}
-        rows = await world.get_node_exact_matches("target_fn", "", 10, view=view)
-        assert _uids(rows) == ["tb:mod.target_fn", "tb@br:mod.target_fn", "tb@full:mod.target_fn"]
+
+    async def test_all_shadows_nothing_with_main_unindexed(self, world):
+        """Main and the full worktree not indexed, both overlays replacing mod.py: a list of the two
+        shadows it, but "all" reads every checkout's nodes -- and is not served the list's view
+        from the cache, though both select the same checkouts."""
+        await world.set_overlay_state(W2, mode="overlay", mode_reason="", base_project=B, shadow_paths=["mod.py"])
+        await world.execute_write("MATCH (p:Project) WHERE p.uid IN [$b, $f] DETACH DELETE p", {"b": B, "f": FULL})
+        cache: dict = {}
+        listed = await resolve_view(world, W, checkout=[W, W2], cache=cache)
+        assert dict(listed.shadow) == {"tb|mod.py": True}
+        every = await resolve_view(world, W, checkout=["all"], cache=cache)
+        assert every.checkouts == (W, W2)
+        assert dict(every.shadow) == {}
+        assert dict(every.views) == {W: True, W2: True}
+
+    @pytest.mark.parametrize("spec", ["all,br", ["all", "main"], '["main", "all"]'])
+    def test_all_beside_other_names_is_refused(self, spec):
+        from code_atlas.search.engine import parse_checkout
+
+        with pytest.raises(ValueError, match="cannot be combined"):
+            parse_checkout(spec)
+        assert parse_checkout("all, all") == ["all"]
 
     async def test_names_branches_and_main_resolve_to_checkouts(self, world):
         view = await resolve_view(world, FULL, checkout=["main", "br"])
@@ -1055,8 +1091,18 @@ class TestCheckoutTools:
         session = make_session(W)
         result = await _invoke_tool(session, "text_search", query="target_fn", project="lib", checkout="all")
         assert result["code"] == "INVALID_ARGUMENT"
+        assert "Pass only one of them" in result["error"]
         result = await _invoke_tool(session, "hybrid_search", query="target_fn", scope="lib", checkout=W)
         assert result["code"] == "INVALID_ARGUMENT"
+
+    @pytest.mark.parametrize("checkout", ["all,br", ["all", "main"]])
+    async def test_all_beside_other_names_is_an_invalid_argument(self, make_session, checkout):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        for tool, kwargs in (("get_node", {"name": "target_fn"}), ("hybrid_search", {"query": "target_fn"})):
+            result = await _invoke_tool(make_session(W), tool, checkout=checkout, **kwargs)
+            assert result["code"] == "INVALID_ARGUMENT", (tool, result)
+            assert "cannot be combined" in result["error"], tool
 
 
 # -- C26 coverage: the tools, end to end, on the default rule and on every override --------
@@ -1370,6 +1416,9 @@ class TestCheckoutOverrideTools:
         # Main listed beside them: main's file shows again.
         with_main = await _invoke_tool(session, "get_node", name="target_fn", checkout=["main", W, W2])
         assert _result_uids(with_main) == {"tb:mod.target_fn", "tb@br:mod.target_fn", "tb@other:mod.target_fn"}
+        # "all" is every checkout combined: main's row and every overlay's twin, by uid too.
+        every = await _invoke_tool(session, "get_node", name="tb:mod.target_fn", checkout="all")
+        assert _result_uids(every) == {"tb:mod.target_fn", "tb@br:mod.target_fn", "tb@other:mod.target_fn"}
 
     async def test_a_list_with_main(self, make_session):
         from tests.unit.server.test_mcp import _invoke_tool
@@ -1405,11 +1454,11 @@ class TestCheckoutOverrideTools:
             result = await _invoke_tool(session, tool, checkout="all", **kwargs)
             assert result["checkout"] == [B, W, FULL, W2], tool
             assert _result_uids(result) == every, tool
-        # Physically: nothing shadowed, nothing hidden -- and a plain view's text walks base edge
-        # types only, so W2's OVL_CALLS into main's target_fn is not walked (an open question
-        # for C26, pinned here so a change to it is deliberate).
+        # Every checkout combined: nothing shadowed, and every overlay's edges walked -- so W2's
+        # OVL_CALLS into main's target_fn finds a caller that exists only in that worktree.
         callers = await _invoke_tool(session, "blast_radius", uid="tb:mod.target_fn", checkout="all")
-        assert _affected(callers) == {"tb:caller.run"}
+        assert callers["checkout"] == [B, W, FULL, W2]
+        assert _affected(callers) == {"tb:caller.run", "tb@other:caller.run2"}
 
     @pytest.mark.parametrize(
         ("tool", "kwargs"),
@@ -1423,13 +1472,16 @@ class TestCheckoutOverrideTools:
             ("blast_radius", {"uid": "tb:mod.target_fn"}),
         ],
     )
-    async def test_every_tool_refuses_an_unknown_checkout(self, make_session, tool, kwargs):
+    async def test_every_tool_refuses_an_unknown_checkout_and_all_beside_names(self, make_session, tool, kwargs):
         from tests.unit.server.test_mcp import _invoke_tool
 
         result = await _invoke_tool(make_session(W), tool, checkout=["br", "nope"], **kwargs)
         assert result["code"] == "UNKNOWN_CHECKOUT", result
         assert "'nope'" in result["error"]
         assert all(name in result["error"] for name in (B, W, W2, FULL))
+        mixed = await _invoke_tool(make_session(W), tool, checkout="all,br", **kwargs)
+        assert mixed["code"] == "INVALID_ARGUMENT", mixed
+        assert "cannot be combined" in mixed["error"]
 
     async def test_vector_search_beside_another_repositorys_project_is_refused(self, make_session):
         from tests.unit.server.test_mcp import _invoke_tool
@@ -1516,3 +1568,31 @@ class TestCliSearchCheckout:
         assert "nope" in output
         code, output = self._search(settings, monkeypatch, roots[B], "--checkout", "br", "--scope", B)
         assert code == 1
+        code, output = self._search(settings, monkeypatch, roots[B], "--checkout", "all", "--checkout", "br")
+        assert code == 1
+        assert "cannot be combined" in output
+
+    def test_an_unindexed_checkout_says_so(self, settings, monkeypatch, roots, tmp_path):
+        from typer.testing import CliRunner
+
+        from code_atlas import cli
+
+        nowhere = tmp_path / "nowhere"
+        nowhere.mkdir()
+        code, payload = self._search(settings, monkeypatch, nowhere)
+        assert code == 0, payload
+        assert payload["results"] == []
+        warning = "nowhere is not indexed; use --scope <project> (atlas status lists them)"
+        assert payload["warning"] == warning
+        # The text output says it too (``_load_settings`` still answers with ``nowhere``).
+        text = CliRunner().invoke(cli.app, ["search", "target_fn", "--type", "bm25"])
+        assert text.exit_code == 0, text.output
+        assert warning in text.output
+        # "all" and "main" resolve within the unindexed checkout's own repository: just as empty,
+        # so they warn too, and the warning sends nobody to them.
+        for args in (("--checkout", "all"), ("--checkout", "main")):
+            code, payload = self._search(settings, monkeypatch, nowhere, *args)
+            assert (code, payload["results"], payload["warning"]) == (0, [], warning), args
+        # An indexed checkout, or an explicit scope, carries no warning.
+        assert "warning" not in self._search(settings, monkeypatch, roots[B])[1]
+        assert "warning" not in self._search(settings, monkeypatch, nowhere, "--scope", B)[1]

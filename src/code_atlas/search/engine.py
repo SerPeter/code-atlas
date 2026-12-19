@@ -457,7 +457,7 @@ def expand_scope(
 
 
 CHECKOUT_ALL = "all"
-"""The ``checkout`` override that reads every checkout of the repository physically (plan C26)."""
+"""The ``checkout`` override that reads every checkout of the repository combined (plan C26)."""
 CHECKOUT_MAIN = "main"
 """The ``checkout`` alias for the repository's main checkout, whatever it is named."""
 
@@ -478,7 +478,8 @@ class UnknownCheckoutError(ValueError):
 def parse_checkout(spec: str | Sequence[str] | None) -> list[str] | None:
     """A ``checkout`` override as names: ``None`` for the session's own checkout (empty or
     omitted), else the listed names. Accepts a list, a JSON list, or a comma-separated string;
-    ``"all"`` comes back as ``["all"]``. Raises ``ValueError`` on a malformed JSON list."""
+    ``"all"`` comes back as ``["all"]``. Raises ``ValueError`` on a malformed JSON list, and on
+    ``"all"`` beside other names: it already names every checkout, so the mix is a mistake."""
     if spec is None:
         return None
     if isinstance(spec, str):
@@ -494,6 +495,13 @@ def parse_checkout(spec: str | Sequence[str] | None) -> list[str] | None:
     else:
         items = spec
     names = list(dict.fromkeys(s.strip() for s in items if s.strip()))
+    if CHECKOUT_ALL in names and len(names) > 1:
+        others = ", ".join(repr(n) for n in names if n != CHECKOUT_ALL)
+        msg = (
+            f"checkout '{CHECKOUT_ALL}' cannot be combined with {others}: it already names every checkout. "
+            f"Pass '{CHECKOUT_ALL}' alone, or only the checkouts you mean."
+        )
+        raise ValueError(msg)
     return names or None
 
 
@@ -594,12 +602,13 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
       outside its shadow set (paired by the stored ``base_project``, never by name);
     - from a full worktree: its own copy, with the main checkout hidden too.
 
-    *checkout* overrides the selection (only with ``include_subs``): ``["all"]`` reads every
-    checkout of *project*'s repository physically (no shadow, and only other repositories'
-    worktrees hidden: a plain view unless one is indexed); a list of checkout names (a project
-    name, a branch, or ``"main"``) answers for their union -- each one's version of a file,
-    plus main's where some listed checkout left it unchanged. Raises ``UnknownCheckoutError``
-    naming the valid checkouts.
+    *checkout* overrides the selection (only with ``include_subs``): a list of checkout names
+    (a project name, a branch, or ``"main"``) answers for their union -- each one's version of
+    a file, plus main's where some listed checkout left it unchanged, and every listed
+    overlay's ``OVL_`` edges. ``["all"]`` is the union of every checkout of *project*'s
+    repository: no shadow, every overlay's edges, only other repositories' worktrees hidden
+    -- a plain view unless an overlay or another repository's worktree is indexed. Raises
+    ``UnknownCheckoutError`` naming the valid checkouts.
 
     *cache* keeps the last overlay view per scope, keyed by what it was built from -- the
     overlays' own state and the hidden set -- so an unchanged overlay is not re-read on every
@@ -634,18 +643,16 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
         *sorted(t for t, r in found.worktrees.items() if r == repo and t != main),
     ]
 
+    every = False
     if checkout:
         selected = _select_checkouts(checkout, repo_checkouts, main)
-        if selected is None:  # "all": every checkout physically, as before overlays existed
-            projects = [m for c in repo_checkouts for m in found.members(c)] or [project]
-            # Of *this* repository: another one's worktrees stay hidden, so the view is plain
-            # whenever no other repository has a worktree indexed.
-            return View.base(
-                [*dict.fromkeys(projects), *(n for n in vaults if n not in projects)],
-                code_projects=list(repo_checkouts) or [project],
-                hidden=sorted(found.worktree_owned() - set(projects)),
-                checkouts=repo_checkouts or [project],
-            )
+        if selected is None:
+            # "all": the union of every checkout of *this* repository, main listed -- so nothing
+            # is shadowed and every overlay's edges are admitted. Another repository's
+            # worktrees stay hidden, so with no overlay and no other repository's worktree
+            # indexed this is a plain view.
+            every = True
+            selected = list(repo_checkouts)
     else:
         selected = [asking]
 
@@ -676,7 +683,7 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
         )
 
     overlay_own = [n for top in overlays for n in own_of(top)]
-    slot = (project, include_subs, tuple(vaults), tuple(selected))
+    slot = (project, include_subs, tuple(vaults), tuple(selected), every)
     stamp = (
         tuple(
             (
@@ -704,7 +711,7 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
                 paths[base] = inputs["shadow_paths"]
         shadow_paths.append(paths)
 
-    if len(selected) == 1:
+    if len(selected) == 1 and not every:
         view = View.overlay(
             own=own,
             twins={base: ws[0] for base, ws in twins.items()},
@@ -716,7 +723,8 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
     else:
         # A file shows main's version only where some listed checkout left it unchanged: main
         # itself, or a full worktree (a copy of everything), or an overlay not shadowing it.
-        if main in selected or len(overlays) < len(selected):
+        # "all" shadows nothing even with main unindexed: it reads every checkout's nodes.
+        if every or main in selected or len(overlays) < len(selected):
             shadow: set[str] = set()
         else:
             shadow = set.intersection(*({f"{b}|{p}" for b, ps in paths.items() for p in ps} for paths in shadow_paths))
@@ -737,7 +745,8 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
 
 
 def _select_checkouts(names: Sequence[str], repo_checkouts: Sequence[str], main: str | None) -> list[str] | None:
-    """*names* as checkouts of the repository, in the order given; ``None`` for ``"all"``."""
+    """*names* as checkouts of the repository, in the order given; ``None`` for ``"all"``
+    (alone: ``parse_checkout`` refuses it beside other names)."""
     if CHECKOUT_ALL in names:
         return None
     selected: list[str] = []
