@@ -24,7 +24,7 @@ from code_atlas.schema import NodeLabel, RelType
 if TYPE_CHECKING:
     from pathlib import Path
 
-    from code_atlas.graph.protocol import GraphBackend
+    from code_atlas.graph.protocol import GraphBackend, View
 
 # LINKS_TO/DERIVED_FROM/SUPERSEDES targets are deterministic note uids (see
 # markdown.py's _resolve_note_ref) — an exact-uid miss means the link is
@@ -216,11 +216,13 @@ def _check_memory_index(vault: VaultRoot) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-async def _find_dangling_links(graph: GraphBackend, links: list[tuple[str, str, str]]) -> list[DanglingLink]:
+async def _find_dangling_links(
+    graph: GraphBackend, links: list[tuple[str, str, str]], *, view: View
+) -> list[DanglingLink]:
     if not links:
         return []
     target_uids = sorted({to_uid for _, _, to_uid in links})
-    existing = await graph.get_existing_uids(target_uids)
+    existing = await graph.get_existing_uids(target_uids, view=view)
     return [
         DanglingLink(from_uid=from_uid, rel_type=rel_type, target_uid=to_uid)
         for from_uid, rel_type, to_uid in links
@@ -228,14 +230,14 @@ async def _find_dangling_links(graph: GraphBackend, links: list[tuple[str, str, 
     ]
 
 
-async def _find_orphan_notes(graph: GraphBackend) -> list[OrphanNote]:
-    rows = await graph.get_orphan_notes()
+async def _find_orphan_notes(graph: GraphBackend, *, view: View) -> list[OrphanNote]:
+    rows = await graph.get_orphan_notes(view=view)
     return [OrphanNote(**row) for row in rows]
 
 
-async def _find_broken_anchors(graph: GraphBackend) -> list[BrokenAnchor]:
+async def _find_broken_anchors(graph: GraphBackend, *, view: View) -> list[BrokenAnchor]:
     """Notes whose explicit ``anchors:`` are broken (deleted target) or unresolved (no match)."""
-    rows = await graph.get_broken_anchor_notes()
+    rows = await graph.get_broken_anchor_notes(view=view)
     return [
         BrokenAnchor(
             uid=row["uid"],
@@ -248,8 +250,8 @@ async def _find_broken_anchors(graph: GraphBackend) -> list[BrokenAnchor]:
     ]
 
 
-async def _find_inbox_notes(graph: GraphBackend) -> tuple[int, list[str]]:
-    paths = await graph.get_inbox_note_paths()
+async def _find_inbox_notes(graph: GraphBackend, *, view: View) -> tuple[int, list[str]]:
+    paths = await graph.get_inbox_note_paths(view=view)
     return len(paths), paths
 
 
@@ -344,7 +346,7 @@ def _fragmentation(note_count: int, merge_pairs: list[SimilarPair]) -> Fragmenta
 
 
 async def _find_similar_pairs(
-    graph: GraphBackend, merge_threshold: float, review_threshold: float
+    graph: GraphBackend, merge_threshold: float, review_threshold: float, *, view: View
 ) -> list[SimilarPair]:
     """Candidate duplicate pairs, split into a merge band and a review band.
 
@@ -357,7 +359,7 @@ async def _find_similar_pairs(
     all-pairs one, so pulling every vector once and comparing in Python stays simpler.
     The title pass is hash-grouped and adds no second quadratic sweep.
     """
-    rows = await graph.get_notes_for_dedup()
+    rows = await graph.get_notes_for_dedup(view=view)
     embedded = [r for r in rows if r.get("embedding")]
 
     seen: set[tuple[str, str]] = set()
@@ -400,6 +402,7 @@ async def build_dream_report(
     graph: GraphBackend,
     vault_roots: list[VaultRoot],
     *,
+    view: View,
     similarity_merge: float = _DEFAULT_SIMILARITY_MERGE,
     similarity_review: float = _DEFAULT_SIMILARITY_REVIEW,
 ) -> DreamReport:
@@ -407,7 +410,9 @@ async def build_dream_report(
 
     *vault_roots* are scanned on disk for duplicate ids and link targets;
     everything else is computed from the graph, which already spans every
-    indexed vault regardless of source.
+    indexed vault regardless of source -- as the asking checkout's *view* sees it
+    (ADR-0057): other worktrees' notes are not this checkout's, and in an overlay a
+    note of a file the worktree left unchanged is the base's.
     """
     duplicate_ids: list[DuplicateIdConflict] = []
     link_targets: list[tuple[str, str, str]] = []
@@ -423,15 +428,20 @@ async def build_dream_report(
         link_targets.extend(links)
         memory_index_issues.extend(_check_memory_index(vault))
 
-    dangling_links = await _find_dangling_links(graph, link_targets)
-    orphan_notes = await _find_orphan_notes(graph)
-    broken_anchors = await _find_broken_anchors(graph)
-    inbox_count, inbox_paths = await _find_inbox_notes(graph)
-    similar_pairs = await _find_similar_pairs(graph, similarity_merge, similarity_review)
-    promotion_candidates = [p for p in similar_pairs if p.project_a != p.project_b]
+    dangling_links = await _find_dangling_links(graph, link_targets, view=view)
+    orphan_notes = await _find_orphan_notes(graph, view=view)
+    broken_anchors = await _find_broken_anchors(graph, view=view)
+    inbox_count, inbox_paths = await _find_inbox_notes(graph, view=view)
+    similar_pairs = await _find_similar_pairs(graph, similarity_merge, similarity_review, view=view)
+    # An overlay's notes and its base's are one checkout's vault (ADR-0057): a pair across
+    # them is a duplicate inside it, not a cross-project promotion.
+    vault_of = {own: base for base, owns in view.twins.items() for own in owns}
+    promotion_candidates = [
+        p for p in similar_pairs if vault_of.get(p.project_a, p.project_a) != vault_of.get(p.project_b, p.project_b)
+    ]
     # Fragmentation counts only the merge band: a gray-zone pair is a question, and
     # collapsing questions into concepts would report a resolution nobody made.
-    all_notes = await graph.get_notes_for_dedup()
+    all_notes = await graph.get_notes_for_dedup(view=view)
     fragmentation = _fragmentation(len(all_notes), [p for p in similar_pairs if p.band == "merge"])
 
     return DreamReport(

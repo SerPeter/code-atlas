@@ -711,6 +711,28 @@ def base_type_of(rvar: str, view: View) -> str:
     return f"CASE WHEN type({rvar}) STARTS WITH 'OVL_' THEN substring(type({rvar}), 4) ELSE type({rvar}) END"
 
 
+def _drop_hidden(rows: list[dict[str, Any]], view: View) -> list[dict[str, Any]]:
+    """A base view's filter, in Python: rows of the worktree projects the view hides go
+    (plan C10). Nothing to drop in a plain view, so its rows come back as they are."""
+    if not view.hidden:
+        return rows
+    return [r for r in rows if r.get("project_name") not in view.hidden]
+
+
+def _base_twin_uids(view: View, uid: str) -> list[str]:
+    """The base uids an overlay's own *uid* reads through to: ``W:note:x`` -> ``[B:note:x]``
+    (``View.twin_uids`` the other way round). Matched on the stored pairing, longest own
+    project first, never by parsing a project name out of the uid."""
+    bases_of: dict[str, list[str]] = {}
+    for base, owns in view.twins.items():
+        for own in owns:
+            bases_of.setdefault(own, []).append(base)
+    for own in sorted(bases_of, key=len, reverse=True):
+        if uid.startswith(f"{own}:"):
+            return [base + uid[len(own) :] for base in bases_of[own]]
+    return []
+
+
 def _row_visible(record: dict[str, Any], view: View) -> bool:
     """``View.visible`` for a search row, after chunk resolution."""
     node = record.get("node") or record.get("n")
@@ -7736,44 +7758,91 @@ class GraphClient:
         )
 
     # -- Dream-mode lint queries (dream.py) ------------------------------------
+    #
+    # Global reads: every project's notes, not a scope. A plain view sends exactly today's
+    # text; any other base view sends it with the row's project and drops the hidden
+    # worktrees' rows in Python (plan C10); an overlay view filters in the query, through the
+    # view's predicates, behind a WITH so no predicate sits on the anchor's index seek.
 
-    async def get_existing_uids(self, uids: list[str]) -> set[str]:
-        """Which of *uids* exist in the graph — dream-mode dangling-link check."""
+    async def get_existing_uids(self, uids: list[str], *, view: View) -> set[str]:
+        """Which of *uids* exist in the view — dream-mode dangling-link check.
+
+        In an overlay view a uid of the overlay's own (``W:note:x``) also exists when the
+        overlay never re-indexed that note and its base twin (``B:note:x``) is in the view,
+        i.e. outside the shadow set: an unchanged file is read from the base."""
         if not uids:
             return set()
+        anchor = f"UNWIND $uids AS uid MATCH (n:{NodeLabel.ENTITY} {{uid: uid}}) "
+        if view.is_plain:
+            records = await self.execute(f"{anchor}RETURN uid", {"uids": uids})
+            return {r["uid"] for r in records}
+        if not view.is_overlay:
+            records = await self.execute(f"{anchor}RETURN uid, n.project_name AS project_name", {"uids": uids})
+            return {r["uid"] for r in records if r["project_name"] not in view.hidden}
+        base_of = {uid: _base_twin_uids(view, uid) for uid in uids}
+        asked = sorted({*uids, *(b for twins in base_of.values() for b in twins)})
         records = await self.execute(
-            f"UNWIND $uids AS uid MATCH (n:{NodeLabel.ENTITY} {{uid: uid}}) RETURN uid", {"uids": uids}
+            f"{_VIEW_PRELUDE} {anchor}WITH uid, n, m, h WHERE {_node_ok('n')} RETURN uid",
+            {"uids": asked, **view.params()},
         )
-        return {r["uid"] for r in records}
+        found = {r["uid"] for r in records}
+        return {uid for uid in uids if uid in found or not found.isdisjoint(base_of[uid])}
 
-    async def get_orphan_notes(self) -> list[dict[str, Any]]:
-        """Notes with no LINKS_TO edges in or out — dream-mode orphan check."""
+    async def get_orphan_notes(self, *, view: View) -> list[dict[str, Any]]:
+        """Notes with no LINKS_TO edges in or out — dream-mode orphan check. In an overlay
+        view a link counts when the view has both its edge (``OVL_LINKS_TO`` of this view
+        included) and its other end."""
+        links = view_types([RelType.LINKS_TO], view)
+        columns = "n.uid AS uid, n.name AS name, n.project_name AS project_name, n.file_path AS file_path"
+        if not view.is_overlay:
+            rows = await self.execute(f"MATCH (n:{NodeLabel.NOTE}) WHERE NOT (n)-[:{links}]-() RETURN {columns}")
+            return _drop_hidden(rows, view)
         return await self.execute(
-            f"MATCH (n:{NodeLabel.NOTE}) WHERE NOT (n)-[:{RelType.LINKS_TO}]-() "
-            "RETURN n.uid AS uid, n.name AS name, n.project_name AS project_name, n.file_path AS file_path"
+            f"{_VIEW_PRELUDE} MATCH (n:{NodeLabel.NOTE}) WITH n, m, h, v WHERE {_node_ok('n')} "
+            f"OPTIONAL MATCH (n)-[r:{links}]-(o) WHERE {_edge_ok('r')} AND {_node_ok('o')} "
+            f"WITH n, count(o) AS linked WHERE linked = 0 RETURN {columns}",
+            view.params(),
         )
 
-    async def get_broken_anchor_notes(self) -> list[dict[str, Any]]:
+    async def get_broken_anchor_notes(self, *, view: View) -> list[dict[str, Any]]:
         """Notes with broken/unresolved explicit ``anchors:`` — dream-mode lint check."""
-        return await self.execute(
-            f"MATCH (n:{NodeLabel.NOTE}) "
-            "WHERE n.has_broken_anchors = true "
+        broken = (
+            "n.has_broken_anchors = true "
             "OR (n.unresolved_anchors IS NOT NULL AND size(n.unresolved_anchors) > 0) "
             "RETURN n.uid AS uid, n.name AS name, n.project_name AS project_name, n.file_path AS file_path, "
             "n.unresolved_anchors AS unresolved_anchors"
         )
+        if not view.is_overlay:
+            return _drop_hidden(await self.execute(f"MATCH (n:{NodeLabel.NOTE}) WHERE {broken}"), view)
+        condition, returns = broken.split(" RETURN ")
+        return await self.execute(
+            f"{_VIEW_PRELUDE} MATCH (n:{NodeLabel.NOTE}) WITH n, m, h WHERE {_node_ok('n')} "
+            f"AND ({condition}) RETURN {returns}",
+            view.params(),
+        )
 
-    async def get_inbox_note_paths(self) -> list[str]:
+    async def get_inbox_note_paths(self, *, view: View) -> list[str]:
         """Draft/inbox-path Note file paths, sorted — dream-mode inbox digest."""
+        inbox = f"MATCH (n:{NodeLabel.NOTE}) WHERE n.kind = $draft OR n.file_path CONTAINS '/inbox/' "
+        params = {"draft": NoteKind.DRAFT.value}
+        if view.is_plain:
+            records = await self.execute(f"{inbox}RETURN n.file_path AS file_path ORDER BY file_path", params)
+            return [r["file_path"] for r in records]
+        if not view.is_overlay:
+            records = await self.execute(
+                f"{inbox}RETURN n.file_path AS file_path, n.project_name AS project_name ORDER BY file_path", params
+            )
+            return [r["file_path"] for r in _drop_hidden(records, view)]
         records = await self.execute(
-            f"MATCH (n:{NodeLabel.NOTE}) WHERE n.kind = $draft OR n.file_path CONTAINS '/inbox/' "
+            f"{_VIEW_PRELUDE} MATCH (n:{NodeLabel.NOTE}) WITH n, m, h WHERE {_node_ok('n')} "
+            "AND (n.kind = $draft OR n.file_path CONTAINS '/inbox/') "
             "RETURN n.file_path AS file_path ORDER BY file_path",
-            {"draft": NoteKind.DRAFT.value},
+            {**params, **view.params()},
         )
         return [r["file_path"] for r in records]
 
-    async def get_notes_for_dedup(self) -> list[dict[str, Any]]:
-        """Every Note, with its name and its vector if it has one — dream-mode dedup scan.
+    async def get_notes_for_dedup(self, *, view: View) -> list[dict[str, Any]]:
+        """Every Note in the view, with its name and its vector if it has one — dream-mode dedup scan.
 
         Deliberately **not** filtered to notes that have an embedding. A note without a
         vector was invisible to the old similarity scan entirely, and the embed pipeline
@@ -7781,11 +7850,16 @@ class GraphClient:
         case where two notes share a title and one was never embedded, which is the
         parallel-worktree duplicate, could not be detected at all. Title blocking needs
         every note; the similarity pass skips the ones whose ``embedding`` is null.
+
+        In an overlay view a base note whose file the overlay replaced is not returned: it
+        is the overlay's own copy under the base's uid, not a second note.
         """
+        columns = "n.uid AS uid, n.project_name AS project_name, n.name AS name, n.embedding AS embedding"
+        if not view.is_overlay:
+            return _drop_hidden(await self.execute(f"MATCH (n:{NodeLabel.NOTE}) RETURN {columns}"), view)
         return await self.execute(
-            f"MATCH (n:{NodeLabel.NOTE}) "
-            "RETURN n.uid AS uid, n.project_name AS project_name, n.name AS name, "
-            "n.embedding AS embedding"
+            f"{_VIEW_PRELUDE} MATCH (n:{NodeLabel.NOTE}) WITH n, m, h WHERE {_node_ok('n')} RETURN {columns}",
+            view.params(),
         )
 
     async def write_git_file_signals(self, project_name: str, label: str, items: list[dict[str, Any]]) -> int:

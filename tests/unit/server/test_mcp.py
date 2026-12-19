@@ -16,6 +16,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.graph.client import GraphClient, QueryTimeoutError
+from code_atlas.graph.protocol import View
 from code_atlas.schema import (
     _CODE_LABELS,
     _DOC_LABELS,
@@ -32,14 +33,17 @@ from code_atlas.schema import (
     Visibility,
 )
 from code_atlas.search.embeddings import EmbedClient, EmbeddingError
+from code_atlas.search.guidance import find_write_operation, validate_cypher_static
 from code_atlas.search.ratelimit import unpaced
 from code_atlas.server.mcp import (
+    _OVERLAY_SCHEMA,
     AppContext,
     IndexNotReadyError,
     _clamp_depth,
     _compact_node,
     _ensure_root,
     _file_uri_to_path,
+    _mark_hidden,
     _maybe_update_root,
     _parse_rel_types,
     _rank_results,
@@ -752,6 +756,58 @@ class TestValidateCypher:
 # ---------------------------------------------------------------------------
 
 
+class TestCypherOverlayView:
+    """cypher_query stays physical (plan C12) and marks what the session's view hides."""
+
+    VIEW = View(
+        view="p@br",
+        projects=("p@br", "p"),
+        bases=("p",),
+        shadow={"p|mod.py": True},
+        hidden={"p@other": True},
+    )
+
+    def test_hidden_nodes_and_foreign_overlay_edges_are_marked(self):
+        rows: list[dict[str, Any]] = [
+            {
+                "n": {"_labels": ["Callable"], "project_name": "p", "file_path": "mod.py"},
+                "w": {"_labels": ["Callable"], "project_name": "p@other", "file_path": "x.py"},
+                "env": {"_labels": ["EnvVar"], "project_name": "p", "file_path": "mod.py"},
+                "ok": [{"_labels": ["Callable"], "project_name": "p", "file_path": "util.py"}],
+                "mine": {"_type": "OVL_CALLS", "view": "p@br"},
+                "theirs": {"_type": "OVL_CALLS", "view": "p@other"},
+                "base": {"_type": "CALLS"},
+                "count": 3,
+            }
+        ]
+        _mark_hidden(rows, self.VIEW)
+        (row,) = rows
+        assert row["n"]["_atlas_hidden"] == "shadowed"
+        assert row["w"]["_atlas_hidden"] == "out_of_view"
+        assert row["theirs"]["_atlas_hidden"] == "out_of_view"
+        for key in ("env", "mine", "base"):
+            assert "_atlas_hidden" not in row[key], key
+        assert "_atlas_hidden" not in row["ok"][0]
+        assert row["count"] == 3
+
+    def test_the_schema_info_idiom_is_a_query_both_tools_accept(self):
+        for text in (_OVERLAY_SCHEMA["example"], _OVERLAY_SCHEMA["where_idiom"] + " RETURN a LIMIT 1"):
+            assert find_write_operation(text) is None, text
+            assert [i for i in validate_cypher_static(text) if i.level == "error"] == [], text
+
+    async def test_the_view_parameters_are_bound_and_a_plain_answer_is_unchanged(self, settings):
+        graph = AsyncMock(spec=GraphClient)
+        graph.execute = AsyncMock(return_value=[{"x": 1}])
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        app = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+
+        result = await _invoke_tool(app, "cypher_query", query="MATCH (n) RETURN 1 AS x")
+        assert graph.execute.await_args is not None
+        (_query, params), _ = graph.execute.await_args
+        assert set(params) == {"atlas_projects", "atlas_bases", "atlas_shadow_map", "atlas_hidden_map", "atlas_view"}
+        assert set(result) == {"results", "count", "truncated", "query_ms"}
+
+
 class TestCypherQueryWriteKeywordGuard:
     async def test_allows_string_literal_matching_write_keyword(self, settings):
         """A literal value equal to a write keyword (e.g. 'set') must not trigger rejection."""
@@ -960,6 +1016,36 @@ class TestWithStaleness:
         annotated = await _with_staleness(app, result, scope="other_project")
         # Should skip check entirely — no "stale" key added
         assert "stale" not in annotated
+
+    async def test_an_overlay_behind_its_base_says_so_whatever_the_scope(self, settings):
+        """Lifecycle gap 7: an explicit project skips the checkout's own check, but an overlay
+        that has not caught up with its base is still reported -- before the early return."""
+        from code_atlas.indexing.orchestrator import StalenessChecker
+
+        checker = StalenessChecker(settings.project_root, project_name="myproject")
+        inputs = {"base_project": "b", "base_epoch_seen": 3, "base_generation_seen": "g", "base_generation": "g"}
+        graph = AsyncMock()
+        app = AppContext(
+            bus=AsyncMock(),
+            graph=graph,
+            settings=settings,
+            embed=EmbedClient(settings.embeddings, limiter=unpaced()),
+            staleness=checker,
+            limiter=unpaced(),
+        )
+        overlay = View(view="b@br", bases=("b",))
+
+        graph.get_view_inputs = AsyncMock(return_value={**inputs, "base_content_epoch": 5})
+        annotated = await _with_staleness(app, {"results": []}, scope="other_project", view=overlay)
+        assert annotated["base_stale"] == [{"checkout": "b@br", "base": "b", "seen": 3, "current": 5}]
+        assert "stale" not in annotated
+
+        graph.get_view_inputs = AsyncMock(return_value={**inputs, "base_content_epoch": 3})
+        assert "base_stale" not in await _with_staleness(app, {"results": []}, scope="other_project", view=overlay)
+        # A base view reads nothing extra.
+        graph.get_view_inputs.reset_mock()
+        await _with_staleness(app, {"results": []}, scope="other_project", view=View.base(["b"], hidden=["b@br"]))
+        graph.get_view_inputs.assert_not_awaited()
 
     async def test_indeterminate_state_returns_none(self, settings):
         """Never-indexed project returns stale=None (indeterminate)."""
@@ -1524,6 +1610,7 @@ class TestQueryTimeout:
             ("get_context", {"uid": "p:a"}),
             ("trace_path", {"from_uid": "p:a", "to_uid": "p:b"}),
             ("blast_radius", {"uid": "p:a"}),
+            ("cypher_query", {"query": "MATCH (n) RETURN n"}),
         ],
     )
     async def test_a_timeout_resolving_an_overlay_view_is_an_envelope(self, timeout_app, monkeypatch, tool, kwargs):
