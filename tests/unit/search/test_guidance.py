@@ -31,6 +31,20 @@ class TestValidateCypherStatic:
             errors = [i for i in issues if i.level == "error"]
             assert any("write operations" in i.message.lower() for i in errors), f"Missing write error for {keyword}"
 
+    def test_an_overlay_type_of_a_valid_type_is_valid(self):
+        """D5: OVL_<type> is no RelType member, but a query naming one is correct (ADR-0057)."""
+        for query, bad in (
+            ("MATCH (a)-[:OVL_CALLS]->(b) RETURN b LIMIT 1", None),
+            ("MATCH (a)-[:OVL_NOPE]->(b) RETURN b LIMIT 1", "OVL_NOPE"),
+            ("MATCH (a)-[:OVL_OVL_CALLS]->(b) RETURN b LIMIT 1", "OVL_OVL_CALLS"),
+        ):
+            errors = [i.message for i in validate_cypher_static(query) if i.level == "error"]
+            if bad is None:
+                assert errors == []
+            else:
+                assert len(errors) == 1, errors
+                assert errors[0].startswith(f"Unknown relationship type '{bad}'")
+
     def test_unbalanced_parens(self):
         issues = validate_cypher_static("MATCH (n:Callable RETURN n")
         errors = [i for i in issues if i.level == "error"]

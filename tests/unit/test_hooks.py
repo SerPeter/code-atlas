@@ -624,6 +624,34 @@ async def test_sqlite_context_and_lookup(tmp_path: Path) -> None:
     assert (row["callers"], row["refs"]) == (2, 3)
 
 
+def test_the_overlay_inbound_types_are_the_view_helpers():
+    """hooks.py spells the overlay alternation out rather than importing schema (import cost);
+    this keeps the two from drifting apart (ADR-0057)."""
+    from code_atlas.graph.protocol import REFERENCE_LABELS, View
+    from code_atlas.schema import view_types
+
+    assert "|".join(hooks._INBOUND_OVERLAY) == view_types(hooks._INBOUND, View(view="w"))
+    assert set(hooks._REFERENCE_LABELS) == set(REFERENCE_LABELS)
+
+
+@pytest.mark.parametrize(
+    ("linked", "graph_project", "worktree_form"),
+    [
+        (False, "p", False),  # a main checkout: today's query, byte for byte
+        (True, "p@br", True),  # a linked worktree's own project: reads its Project node in the same query
+        (True, "p", False),  # an unindexed worktree answered from main: main's query
+    ],
+)
+def test_the_lookup_answers_for_the_sessions_checkout(linked, graph_project, worktree_form):
+    ctx = {"backend": "memgraph", "project": "p@br" if linked else "p", "graph_project": graph_project}
+    ctx["linked_worktree"] = linked
+    query = hooks._lookup_query(ctx)
+    assert ("OPTIONAL MATCH (w:Project {uid: $project})" in query) is worktree_form
+    assert ("OVL_CALLS" in query) is worktree_form
+    # One statement either way: the hook runs on every matched tool call.
+    assert query.count("RETURN") == 1
+
+
 # ---------------------------------------------------------------------------
 # Installation
 # ---------------------------------------------------------------------------

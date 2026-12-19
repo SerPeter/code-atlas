@@ -997,13 +997,25 @@ class TestGetExistingUids:
         await client.ensure_schema()
         await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
 
-        existing = await client.get_existing_uids(["proj:mod.f", "proj:mod.missing"])
+        existing = await client.get_existing_uids(["proj:mod.f", "proj:mod.missing"], view=View())
 
         assert existing == {"proj:mod.f"}
 
     async def test_empty_input_returns_empty_set(self, client: SqliteGraphClient) -> None:
         await client.ensure_schema()
-        assert await client.get_existing_uids([]) == set()
+        assert await client.get_existing_uids([], view=View()) == set()
+
+    async def test_a_base_view_drops_hidden_projects_and_an_overlay_is_refused(self, client: SqliteGraphClient) -> None:
+        """Plan C10: the dream-mode reads take a view, and this backend answers base views only."""
+        await client.ensure_schema()
+        await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f")], [])
+        await client.upsert_file_entities("proj@wt", "mod.py", [_entity("f", "mod.f", project="proj@wt")], [])
+        wanted = ["proj:mod.f", "proj@wt:mod.f"]
+
+        assert await client.get_existing_uids(wanted, view=View()) == set(wanted)
+        assert await client.get_existing_uids(wanted, view=View.base(["proj"], hidden=["proj@wt"])) == {"proj:mod.f"}
+        with pytest.raises(ValueError, match="plain view"):
+            await client.get_orphan_notes(view=View(view="proj@wt"))
 
 
 class TestGetOrphanNotes:
@@ -1017,7 +1029,7 @@ class TestGetOrphanNotes:
         await client.upsert_file_entities("proj", "b.md", [linked_b], [])
         await _insert_edge(client, "proj:note:a", "proj:note:b", "LINKS_TO")
 
-        orphans = await client.get_orphan_notes()
+        orphans = await client.get_orphan_notes(view=View())
 
         assert {n["uid"] for n in orphans} == {"proj:note:orphan"}
 
@@ -1033,7 +1045,7 @@ class TestGetBrokenAnchorNotes:
             [PropertyEnrichment(qualified_name="proj:note:n", properties={"unresolved_anchors": ["missing-target"]})]
         )
 
-        broken = await client.get_broken_anchor_notes()
+        broken = await client.get_broken_anchor_notes(view=View())
 
         assert len(broken) == 1
         assert broken[0]["uid"] == "proj:note:n"
@@ -1050,7 +1062,7 @@ class TestGetInboxNotePaths:
         await client.upsert_file_entities("proj", "wiki/inbox/i.md", [inbox], [])
         await client.upsert_file_entities("proj", "wiki/notes/s.md", [settled], [])
 
-        paths = await client.get_inbox_note_paths()
+        paths = await client.get_inbox_note_paths(view=View())
 
         assert set(paths) == {"d.md", "wiki/inbox/i.md"}
 
@@ -1072,7 +1084,7 @@ class TestGetNotesForDedup:
             await client.upsert_file_entities("proj", "b.md", [without_emb], [])
             await client.write_embeddings([("proj:note:a", [1.0, 2.0, 3.0])])
 
-            rows = {r["uid"]: r for r in await client.get_notes_for_dedup()}
+            rows = {r["uid"]: r for r in await client.get_notes_for_dedup(view=View())}
 
             assert set(rows) == {"proj:note:a", "proj:note:b"}
             assert rows["proj:note:a"]["embedding"] == [1.0, 2.0, 3.0]
