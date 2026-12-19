@@ -128,7 +128,7 @@ if TYPE_CHECKING:
     from pathlib import Path
     from types import CoroutineType
 
-    from code_atlas.graph.protocol import View
+    from code_atlas.graph.protocol import OverlayContext, View
     from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
     from code_atlas.parsing.detectors import PropertyEnrichment
 
@@ -1741,6 +1741,21 @@ class SqliteGraphClient:
         """No-op: ``content_epoch`` exists for worktrees overlaying a base, which this backend never has."""
         del projects
 
+    def set_overlay(self, project: str, ctx: OverlayContext | None) -> None:
+        """Accepts only None: eligibility never answers ``overlay`` on this backend (ADR-0057 §7)."""
+        if ctx is not None:
+            msg = f"the embedded SQLite backend stores no overlays (asked to write '{project}' as one)"
+            raise ValueError(msg)
+
+    async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]:
+        """Always empty: nothing overlays a project on this backend, so nothing reads a base's keys."""
+        del base, paths
+        return {}
+
+    async def delete_overlay_package(self, project: str, file_path: str) -> None:
+        """No-op: this backend holds no overlay, so no package twin."""
+        del project, file_path
+
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
         conn = await self._get_conn()
         if project_name:
@@ -1949,7 +1964,10 @@ class SqliteGraphClient:
         await conn.commit()
 
     @_exclusive_write
-    async def merge_package_batch(self, project_name: str, packages: list[tuple[str, str, str]]) -> None:
+    async def merge_package_batch(
+        self, project_name: str, packages: list[tuple[str, str, str]], *, shadowed: Collection[str] = ()
+    ) -> None:
+        del shadowed  # only an overlay reads it, and this backend holds none (ADR-0057 §7)
         if not packages:
             return
         conn = await self._get_conn()

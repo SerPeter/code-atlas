@@ -79,6 +79,7 @@ functions = [
     "GraphClient._migrate_v20_drop_external_nodes",
     "GraphClient._set_schema_version",
     "GraphClient._discard_unindexable_vectors",
+    "GraphClient.delete_overlay_package",
 ]
 
 # --- Physical / global reads (plan C17) --------------------------------------------------
