@@ -271,7 +271,8 @@ def view_aware() -> dict[tuple[str, str], set[str]]:
     return {(rel, fn): names for rel in SCANNED for fn, names in _view_aware_functions(_parse(rel)).items()}
 
 
-RATCHET = {(e["file"], fn) for e in ALLOWLIST["not_yet_view_aware"] for fn in e["functions"]}
+# Absent once every read is converted (TOML has no empty array of tables).
+RATCHET = {(e["file"], fn) for e in ALLOWLIST.get("not_yet_view_aware", []) for fn in e["functions"]}
 FILTERED_IN_PYTHON = {e["method"] for e in ALLOWLIST["filtered_in_python"]}
 
 
@@ -365,7 +366,7 @@ class TestAllowlist:
         entries = [
             *ALLOWLIST["untyped"],
             *ALLOWLIST["physical"],
-            *ALLOWLIST["not_yet_view_aware"],
+            *ALLOWLIST.get("not_yet_view_aware", []),
             *ALLOWLIST["filtered_in_python"],
         ]
         entries.append(ALLOWLIST["detach_delete"])

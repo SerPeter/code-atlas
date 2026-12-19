@@ -15,7 +15,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
-from code_atlas.schema import _GRANT_ONLY_KINDS, STDLIB_MODULE_NAMES, primary_label_expr
+from code_atlas.graph.client import AnalysisScope, base_type_of, reads_one_project
+from code_atlas.schema import (
+    _GRANT_ONLY_KINDS,
+    STDLIB_MODULE_NAMES,
+    RelType,
+    primary_label_expr,
+    view_type_list,
+    view_types,
+)
 from code_atlas.search.engine import matches_test_pattern
 
 if TYPE_CHECKING:
@@ -1349,7 +1357,7 @@ async def _fetch_community_inputs(
     project: str,
     path: str,
     *,
-    view: View,  # noqa: ARG001
+    view: View,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Module inventory + module-pair CALLS weights, both read-only.
 
@@ -1365,8 +1373,39 @@ async def _fetch_community_inputs(
     back is one row per ordered file pair. ``coalesce(r.weight, 1.0)`` matches
     ``_CALL_WEIGHT_BASE`` — edges written before the weighting amendment to
     ADR-0014 count as one fully-resolved production call.
+
+    In an overlay view the inventory is the view's modules -- one per file path, the
+    worktree's where it changed the file -- so the pairs aggregate across the two projects.
     """
+    calls = view_types([RelType.CALLS], view)
     params: dict[str, Any] = {"project": project, "path": path}
+    call_scope = " AND a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path" if path else ""
+    # The three CASE sums split each pair's calls by the ADR-0028 evidence states:
+    # ambiguous (a guess), no-confidence (never looked up), and the resolved rest.
+    # Aggregated here so the map can label a module edge without a second query.
+    call_columns = (
+        "RETURN a.file_path AS from_path, b.file_path AS to_path, "
+        "sum(coalesce(r.weight, 1.0)) AS weight, "
+        "count(r) AS calls, "
+        "sum(CASE WHEN r.confidence = 'ambiguous' THEN 1 ELSE 0 END) AS ambiguous_calls, "
+        "sum(CASE WHEN r.confidence IS NULL AND r.strategy IS NULL THEN 1 ELSE 0 END) AS unlooked_calls"
+    )
+    if not reads_one_project(project, view):
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        mo_scope = " AND mo.file_path STARTS WITH $path" if path else ""
+        modules = await graph.execute(
+            f"{s.pre}MATCH (mo:Module {{project_name: cp}}) WHERE mo.file_path IS NOT NULL{mo_scope}{s.node('mo')} "
+            "RETURN mo.uid AS uid, mo.name AS name, mo.qualified_name AS qn, mo.file_path AS file_path",
+            scoped,
+        )
+        call_edges = await graph.execute(
+            f"{s.pre}MATCH (a {{project_name: cp}})-[r:{calls}]->(b) "
+            "WHERE b.project_name IN cps AND a.file_path IS NOT NULL AND b.file_path IS NOT NULL "
+            f"AND a.file_path <> b.file_path{call_scope}{s.node('a', 'b')}{s.edge('r')} {call_columns}",
+            scoped,
+        )
+        return modules, call_edges
     module_scope = " AND m.file_path STARTS WITH $path" if path else ""
     modules = await graph.execute(
         "MATCH (m:Module {project_name: $project}) "
@@ -1374,19 +1413,10 @@ async def _fetch_community_inputs(
         "RETURN m.uid AS uid, m.name AS name, m.qualified_name AS qn, m.file_path AS file_path",
         params,
     )
-    call_scope = " AND a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path" if path else ""
-    # The three CASE sums split each pair's calls by the ADR-0028 evidence states:
-    # ambiguous (a guess), no-confidence (never looked up), and the resolved rest.
-    # Aggregated here so the map can label a module edge without a second query.
     call_edges = await graph.execute(
-        "MATCH (a {project_name: $project})-[r:CALLS]->(b {project_name: $project}) "
+        f"MATCH (a {{project_name: $project}})-[r:{calls}]->(b {{project_name: $project}}) "
         "WHERE a.file_path IS NOT NULL AND b.file_path IS NOT NULL "
-        f"AND a.file_path <> b.file_path{call_scope} "
-        "RETURN a.file_path AS from_path, b.file_path AS to_path, "
-        "sum(coalesce(r.weight, 1.0)) AS weight, "
-        "count(r) AS calls, "
-        "sum(CASE WHEN r.confidence = 'ambiguous' THEN 1 ELSE 0 END) AS ambiguous_calls, "
-        "sum(CASE WHEN r.confidence IS NULL AND r.strategy IS NULL THEN 1 ELSE 0 END) AS unlooked_calls",
+        f"AND a.file_path <> b.file_path{call_scope} {call_columns}",
         params,
     )
     return modules, call_edges
@@ -1396,7 +1426,7 @@ async def fetch_entity_graph(
     graph: GraphBackend,
     project: str,
     *,
-    view: View,  # noqa: ARG001
+    view: View,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Every entity in *project* and every dependency edge between them.
 
@@ -1408,24 +1438,42 @@ async def fetch_entity_graph(
     Raw Cypher for the same reason the community inputs are: no portable backend
     method serves either shape, and the map is already Memgraph-gated.
     """
-    params: dict[str, Any] = {"project": project}
-    entities = await graph.execute(
-        "MATCH (n {project_name: $project}) "
-        "WHERE n.qualified_name IS NOT NULL AND NOT n:Project "
-        f"RETURN n.uid AS uid, n.qualified_name AS qn, n.name AS name, {primary_label_expr('n')} AS label, "
-        "n.kind AS kind, n.file_path AS file_path, n.line_start AS line_start, n.line_end AS line_end",
-        params,
-    )
     # CONTAINS rides along for the externals: a library's package CONTAINS its
     # symbols, which is the structure that keeps a stub library recognisable as one
     # shape instead of a scatter of loose names. The map draws it as scaffolding.
-    rel_types = ", ".join(f"'{t}'" for t in (*_DEFAULT_BLAST_EDGE_TYPES, "CONTAINS"))
+    edge_types = (*_DEFAULT_BLAST_EDGE_TYPES, RelType.CONTAINS)
+    params: dict[str, Any] = {"project": project}
+    entity_columns = (
+        f"RETURN n.uid AS uid, n.qualified_name AS qn, n.name AS name, {primary_label_expr('n')} AS label, "
+        "n.kind AS kind, n.file_path AS file_path, n.line_start AS line_start, n.line_end AS line_end"
+    )
+    edge_columns = "r.weight AS weight, r.confidence AS confidence, r.strategy AS strategy"
+    if not reads_one_project(project, view):
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        typed = view_types(edge_types, view)
+        entities = await graph.execute(
+            f"{s.pre}MATCH (n {{project_name: cp}}) "
+            f"WHERE n.qualified_name IS NOT NULL AND NOT n:Project{s.node('n')} {entity_columns}",
+            scoped,
+        )
+        edges = await graph.execute(
+            f"{s.pre}MATCH (a {{project_name: cp}})-[r:{typed}]->(b) WHERE b.project_name IN cps "
+            f"AND a.qualified_name IS NOT NULL AND b.qualified_name IS NOT NULL{s.node('a', 'b')}{s.edge('r')} "
+            f"RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, {base_type_of('r', view)} AS rel_type, "
+            f"{edge_columns}",
+            scoped,
+        )
+        return entities, edges
+    entities = await graph.execute(
+        f"MATCH (n {{project_name: $project}}) WHERE n.qualified_name IS NOT NULL AND NOT n:Project {entity_columns}",
+        params,
+    )
     edges = await graph.execute(
         "MATCH (a {project_name: $project})-[r]->(b {project_name: $project}) "
-        f"WHERE type(r) IN [{rel_types}] "
+        f"WHERE type(r) IN {view_type_list(edge_types, view)} "
         "AND a.qualified_name IS NOT NULL AND b.qualified_name IS NOT NULL "
-        "RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, type(r) AS rel_type, "
-        "r.weight AS weight, r.confidence AS confidence, r.strategy AS strategy",
+        f"RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, type(r) AS rel_type, {edge_columns}",
         params,
     )
     return entities, edges
@@ -1435,7 +1483,7 @@ async def fetch_external_imports(
     graph: GraphBackend,
     project: str,
     *,
-    view: View,  # noqa: ARG001
+    view: View,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """External packages and every edge reaching out to them, for the module map.
 
@@ -1444,16 +1492,32 @@ async def fetch_external_imports(
     never showed one. Links come back keyed by the *source file*, so a Callable's
     import or a TypeDef's INHERITS is attributed to the module that owns it.
     """
+    outward = view_types([RelType.IMPORTS, RelType.INHERITS, RelType.USES_TYPE, RelType.REFERENCES], view)
     params: dict[str, Any] = {"project": project}
+    package_columns = "RETURN x.uid AS uid, x.qualified_name AS qn, x.name AS name"
+    link_columns = "RETURN s.file_path AS from_path, x.qualified_name AS to_qn, count(r) AS links"
+    if not reads_one_project(project, view):
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        packages = await graph.execute(
+            f"{s.pre}MATCH (x:ExternalPackage {{project_name: cp}}) WHERE true{s.node('x')} {package_columns}",
+            scoped,
+        )
+        links = await graph.execute(
+            # `pre_any`, not `pre`: the far end is a label disjunction (AnalysisScope.pre_any).
+            f"{s.pre_any}MATCH (s)-[r:{outward}]->(x) WHERE s.project_name IN cps "
+            "AND (x:ExternalPackage OR x:ExternalSymbol) AND s.file_path IS NOT NULL"
+            f"{s.node('s', 'x')}{s.edge('r')} {link_columns}",
+            scoped,
+        )
+        return packages, links
     packages = await graph.execute(
-        "MATCH (x:ExternalPackage {project_name: $project}) "
-        "RETURN x.uid AS uid, x.qualified_name AS qn, x.name AS name",
+        f"MATCH (x:ExternalPackage {{project_name: $project}}) {package_columns}",
         params,
     )
     links = await graph.execute(
-        "MATCH (s {project_name: $project})-[r:IMPORTS|INHERITS|USES_TYPE|REFERENCES]->(x) "
-        "WHERE (x:ExternalPackage OR x:ExternalSymbol) AND s.file_path IS NOT NULL "
-        "RETURN s.file_path AS from_path, x.qualified_name AS to_qn, count(r) AS links",
+        f"MATCH (s {{project_name: $project}})-[r:{outward}]->(x) "
+        f"WHERE (x:ExternalPackage OR x:ExternalSymbol) AND s.file_path IS NOT NULL {link_columns}",
         params,
     )
     return packages, links
@@ -1463,7 +1527,7 @@ async def fetch_doc_modules(
     graph: GraphBackend,
     project: str,
     *,
-    view: View,  # noqa: ARG001
+    view: View,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Documentation files and where they point, for the module map.
 
@@ -1472,24 +1536,39 @@ async def fetch_doc_modules(
     same toggle as the CI YAML. Links aggregate per file pair: a DOCUMENTS edge lands
     on an entity, and the entity's ``file_path`` names the module that owns it.
     """
+    doc_links = view_types([RelType.DOCUMENTS, RelType.LINKS_TO], view)
     params: dict[str, Any] = {"project": project}
+    doc_columns = "RETURN d.uid AS uid, d.qualified_name AS qn, d.name AS name, d.file_path AS file_path"
+    link_where = "WHERE (d:DocFile OR d:DocSection OR d:Note) AND d.file_path IS NOT NULL AND e.file_path IS NOT NULL"
+    link_columns = "RETURN d.file_path AS from_path, e.file_path AS to_path, count(r) AS links"
+    if not reads_one_project(project, view):
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        docs = await graph.execute(
+            # `pre_any`, not `pre`: both anchors are a label disjunction (AnalysisScope.pre_any).
+            f"{s.pre_any}MATCH (d) WHERE d.project_name IN cps "
+            f"AND (d:DocFile OR d:Note) AND d.file_path IS NOT NULL{s.node('d')} {doc_columns}",
+            scoped,
+        )
+        links = await graph.execute(
+            f"{s.pre_any}MATCH (d)-[r:{doc_links}]->(e) {link_where} "
+            f"AND d.project_name IN cps AND e.project_name IN cps{s.node('d', 'e')}{s.edge('r')} {link_columns}",
+            scoped,
+        )
+        return docs, links
     docs = await graph.execute(
-        "MATCH (d {project_name: $project}) "
-        "WHERE (d:DocFile OR d:Note) AND d.file_path IS NOT NULL "
-        "RETURN d.uid AS uid, d.qualified_name AS qn, d.name AS name, d.file_path AS file_path",
+        f"MATCH (d {{project_name: $project}}) WHERE (d:DocFile OR d:Note) AND d.file_path IS NOT NULL {doc_columns}",
         params,
     )
     links = await graph.execute(
-        "MATCH (d {project_name: $project})-[r:DOCUMENTS|LINKS_TO]->(e {project_name: $project}) "
-        "WHERE (d:DocFile OR d:DocSection OR d:Note) "
-        "AND d.file_path IS NOT NULL AND e.file_path IS NOT NULL "
-        "RETURN d.file_path AS from_path, e.file_path AS to_path, count(r) AS links",
+        f"MATCH (d {{project_name: $project}})-[r:{doc_links}]->(e {{project_name: $project}}) "
+        f"{link_where} {link_columns}",
         params,
     )
     return docs, links
 
 
-async def fetch_first_hop_external(graph: GraphBackend, project: str, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG001
+async def fetch_first_hop_external(graph: GraphBackend, project: str, *, view: View) -> list[dict[str, Any]]:
     """Modules in *other* indexed projects that this project's modules import.
 
     First hop only. The map's default scope is one project plus its immediate
@@ -1499,20 +1578,37 @@ async def fetch_first_hop_external(graph: GraphBackend, project: str, *, view: V
     Mirrors ``get_module_import_edges``'s direct and indirect shapes — an IMPORTS edge
     lands on a Module or on the individual symbol a Module DEFINES — so a cross-project
     dependency is not missed just because it named a function rather than a package.
+
+    "Other" means outside the view's code projects: a worktree's base is its own code, not
+    a project it depends on (plan R1).
     """
+    imports = view_types([RelType.IMPORTS], view)
+    defines = view_types([RelType.DEFINES], view)
     params: dict[str, Any] = {"project": project}
+    columns = "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, m2.project_name AS to_project"
+    if not reads_one_project(project, view):
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        other = "NOT m2.project_name IN cps AND m2.project_name IS NOT NULL"
+        direct = await graph.execute(
+            f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(m2:Module) "
+            f"WHERE {other}{s.node('m1', 'm2')}{s.edge('r')} {columns}",
+            scoped,
+        )
+        indirect = await graph.execute(
+            f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(e)<-[d:{defines}]-(m2:Module) "
+            f"WHERE NOT e:Module AND {other}{s.node('m1', 'e', 'm2')}{s.edge('r', 'd')} {columns}",
+            scoped,
+        )
+        return [*direct, *indirect]
     direct = await graph.execute(
-        "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->(m2:Module) "
-        "WHERE m2.project_name <> $project AND m2.project_name IS NOT NULL "
-        "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, "
-        "m2.project_name AS to_project",
+        f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->(m2:Module) "
+        f"WHERE m2.project_name <> $project AND m2.project_name IS NOT NULL {columns}",
         params,
     )
     indirect = await graph.execute(
-        "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->(e)<-[:DEFINES]-(m2:Module) "
-        "WHERE NOT e:Module AND m2.project_name <> $project AND m2.project_name IS NOT NULL "
-        "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, "
-        "m2.project_name AS to_project",
+        f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->(e)<-[:{defines}]-(m2:Module) "
+        f"WHERE NOT e:Module AND m2.project_name <> $project AND m2.project_name IS NOT NULL {columns}",
         params,
     )
     return [*direct, *indirect]
@@ -1925,6 +2021,7 @@ async def _analyze_git_signals(
                 "commit_count": r["commit_count"],
                 "author_count": r["author_count"],
                 "days_since_last_commit": r["days_since_last_commit"],
+                **_history_source(r),
             }
             for r in hotspots_raw
         ],
@@ -1935,6 +2032,7 @@ async def _analyze_git_signals(
                 "file_path": r["file_path"],
                 "commit_count": r["commit_count"],
                 "author_count": r["author_count"],
+                **_history_source(r),
             }
             for r in bus_factor_raw
         ],
@@ -1945,11 +2043,19 @@ async def _analyze_git_signals(
                 "b": r["b_qn"],
                 "b_file_path": r["b_path"],
                 "count": r["count"],
+                **_history_source(r),
             }
             for r in co_change_raw
         ],
         "query_ms": round(elapsed, 1),
     }
+
+
+def _history_source(row: dict[str, Any]) -> dict[str, str]:
+    """``{"history_source": "base"}`` on a row an overlay view answered from its base's mined
+    history -- main's, not the branch's (plan D13); nothing elsewhere."""
+    source = row.get("history_source")
+    return {"history_source": source} if source else {}
 
 
 # ---------------------------------------------------------------------------

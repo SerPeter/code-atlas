@@ -493,8 +493,14 @@ async def _record_architecture_snapshot(
     to fail the run. The snapshot carries the module count and any language whose grammar
     was missing, because a propagation cost that rose when C++ extraction improved is not
     a codebase that decayed — without the coverage the two are indistinguishable.
+
+    An overlay worktree records none: its numbers would be its base's plus a diff, read
+    physically, and a history in the overlay's own view is deferred (plan G11).
     """
     try:
+        inputs = await graph.get_view_inputs(project_name)
+        if inputs and inputs.get("mode") == "overlay":
+            return
         from code_atlas.graph.protocol import View  # noqa: PLC0415
         from code_atlas.server.analysis import fetch_architecture_pairs  # noqa: PLC0415
         from code_atlas.server.architecture import analyse  # noqa: PLC0415

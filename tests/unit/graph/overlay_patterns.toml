@@ -48,7 +48,7 @@ reason = "Single-file twin of _recreate_batch_relationships; same contract and s
 file = "server/analysis.py"
 function = "fetch_entity_graph"
 pattern = "(a {project_name: $project})-[r]->(b {project_name: $project})"
-reason = "Constrained by a literal type(r) IN [...] list and both endpoints in one project; every OVL_ edge crosses W/B, so none can match (U7). The web UI is view-aware (plan D14), so when this leaves the ratchet the list becomes view_type_list() and the endpoints the view predicate (G10)."
+reason = "The single-project plain-view text only (plan D2): constrained by type(r) IN view_type_list(...), which names no OVL_ type in a plain view, and both endpoints in one project (U7). Every other view takes the typed AnalysisScope form beside it (PR4, G10)."
 
 # --- DETACH DELETE, as a class -----------------------------------------------------------
 # Not a pattern, so it cannot name a type. `functions` is every place that issues one,
@@ -113,52 +113,5 @@ reason = "A chunk row carries neither its parent's project nor its file, so visi
 # --- Ratchet: view-parameterised but not yet view-aware ----------------------------------
 # Every function with a `view` parameter whose query does not yet come from the view. The
 # view rules (typed patterns via view_types, T14 query form) skip these. Converting a read
-# means deleting its line; PR5 leaves the list empty.
-
-[[not_yet_view_aware]]
-file = "graph/client.py"
-reason = "PR1a threaded the parameter only; the query is unchanged."
-functions = [
-    "GraphClient.get_centrality_data",
-    "GraphClient.get_complexity_hotspots",
-    "GraphClient.get_dead_code_candidates",
-    "GraphClient.get_dependency_external_counts",
-    "GraphClient.get_diagram_inheritance",
-    "GraphClient.get_diagram_module_detail",
-    "GraphClient.get_diagram_packages",
-    "GraphClient.get_git_signals_data",
-    "GraphClient.get_module_import_edges",
-    "GraphClient.get_module_summary",
-    "GraphClient.get_patterns_data",
-    "GraphClient.get_quality_data",
-    "GraphClient.get_structure_overview",
-]
-
-[[not_yet_view_aware]]
-file = "server/analysis.py"
-reason = "PR1a threaded the parameter only; the query is unchanged."
-functions = [
-    "_analyze_centrality",
-    "_analyze_communities",
-    "_analyze_complexity",
-    "_analyze_dead_code",
-    "_analyze_dependencies",
-    "_analyze_git_signals",
-    "_analyze_module_summary",
-    "_analyze_patterns",
-    "_analyze_quality",
-    "_analyze_structure",
-    "_diagram_imports",
-    "_diagram_inheritance",
-    "_diagram_module_detail",
-    "_diagram_packages",
-    "_fetch_community_inputs",
-    "analyze_repo",
-    "build_module_graph",
-    "fetch_architecture_pairs",
-    "fetch_doc_modules",
-    "fetch_entity_graph",
-    "fetch_external_imports",
-    "fetch_first_hop_external",
-    "generate_diagram",
-]
+# means deleting its line. PR4 converted the analyses, the last reads on it, so there is no
+# `[[not_yet_view_aware]]` table any more; a read that needs one adds it back here.

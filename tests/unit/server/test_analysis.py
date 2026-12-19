@@ -2248,3 +2248,28 @@ async def test_module_summary_sqlite_backend_reports_not_found(tmp_path):
         result = await analyze_repo(client, "module_summary", "proj", path="nope/", view=View.base(["proj"]))
 
         assert result["code"] == "NOT_FOUND"
+
+
+def test_edge_annotation_keeps_overlay_bookkeeping_quiet():
+    """An overlay edge's ``view``/``retarget`` say which worktree wrote it, nothing about the edge."""
+    from code_atlas.server.analysis import _edge_annotation
+
+    assert _edge_annotation({"view": "proj@br", "retarget": True}) == ""
+    assert _edge_annotation({"view": "proj@br", "confidence": "ambiguous"}) == "[confidence=ambiguous]"
+
+
+async def test_an_overlay_project_records_no_architecture_snapshot():
+    """Plan G11: an overlay's numbers would be its base's plus a diff, read physically."""
+    from unittest.mock import patch
+
+    from code_atlas.indexing.orchestrator import _record_architecture_snapshot
+
+    graph = MagicMock()
+    graph.get_view_inputs = AsyncMock(return_value={"mode": "overlay", "base_project": "proj"})
+    with patch("code_atlas.server.analysis.fetch_architecture_pairs", AsyncMock()) as fetch:
+        await _record_architecture_snapshot(graph, "proj@br", "abc123", {})
+    fetch.assert_not_awaited()
+    graph.get_view_inputs.return_value = {"mode": "full"}
+    with patch("code_atlas.server.analysis.fetch_architecture_pairs", AsyncMock()) as fetch:
+        await _record_architecture_snapshot(graph, "proj", "abc123", {})
+    fetch.assert_awaited_once()
