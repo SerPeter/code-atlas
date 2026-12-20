@@ -1055,7 +1055,9 @@ _CheckoutArg = Annotated[
         description=(
             "Which checkout to answer for. Empty = this session's current checkout (in a worktree: "
             "its own changes, falling back to main for files it left alone). 'all' = every checkout "
-            "of this repository combined, alone (not beside other names). Or a list (JSON array or "
+            "of this repository combined, alone (not beside other names). Copies are not merged: every "
+            "entity of a file a worktree changed appears once per version, and a full worktree's whole copy "
+            "appears beside main's, so lists and counts include each. Or a list (JSON array or "
             "comma-separated) of checkout names, branch names or 'main', for their union. The "
             "answer's `checkout` names what it answered for."
         ),

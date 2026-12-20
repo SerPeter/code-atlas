@@ -376,7 +376,9 @@ def search(
         None,
         "--checkout",
         help="Checkout(s) to answer for: a project name, branch or 'main', repeatable or comma-separated; "
-        "'all' for every checkout. Default: the checkout you are in.",
+        "'all' for every checkout. Copies are not merged: every entity of a file a worktree changed appears "
+        "once per version, and a full worktree's whole copy appears beside main's, so lists and counts include each. "
+        "Default: the checkout you are in.",
     ),
     limit: int = typer.Option(10, "--limit", "-n", help="Max results to return."),
     include_tests: bool = typer.Option(False, "--include-tests", help="Include test entities in results."),
