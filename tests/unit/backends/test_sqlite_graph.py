@@ -1816,3 +1816,50 @@ class TestV18VersionsMigrateOntoTheDependencyEdge:
             "a DEPENDS_ON edge outlived the node it pointed at"
         )
         assert await client.get_schema_version() == SCHEMA_VERSION
+
+
+class TestSharedDatabaseAcrossCheckouts:
+    """Several checkouts sharing one ``sqlite_data_dir`` (ADR-0057): a base view that hides the
+    other checkouts is answered, not refused, and only an overlay view is."""
+
+    _VIEW = View.base(["proj"], hidden=["proj@wt"])
+
+    async def _seed(self, client: SqliteGraphClient) -> None:
+        await client.ensure_schema()
+        await client.upsert_file_entities("proj", "mod.py", [_entity("f", "mod.f", project="proj")], [])
+        await client.upsert_file_entities("proj@wt", "mod.py", [_entity("f", "mod.f", project="proj@wt")], [])
+
+    async def test_project_scoped_reads_answer_for_the_asking_project(self, client: SqliteGraphClient) -> None:
+        await self._seed(client)
+
+        candidates = await client.get_dead_code_candidates("proj", "", view=self._VIEW)
+        found = await client.graph_search("f", projects=["proj"], view=self._VIEW)
+
+        assert [c["name"] for c in candidates] == ["f"], "one copy: the asking project's, not the worktree's"
+        assert {r["node"]["uid"] for r in found} == {"proj:mod.f"}
+
+    async def test_get_node_lookups_exclude_hidden_checkouts(self, client: SqliteGraphClient) -> None:
+        await self._seed(client)
+
+        exact = await client.get_node_exact_matches("f", "", 10, view=self._VIEW)
+        by_uid = await client.get_node_exact_matches("proj@wt:mod.f", "", 10, view=self._VIEW)
+        partial = await client.get_node_partial_matches("mod.f", "", 10, view=self._VIEW)
+
+        assert {r["n"]["uid"] for r in exact} == {"proj:mod.f"}
+        assert by_uid == []
+        assert {r["n"]["uid"] for r in partial} == {"proj:mod.f"}
+
+    async def test_a_read_by_uid_still_reaches_a_hidden_checkout(self, client: SqliteGraphClient) -> None:
+        """The documented gap: hidden is not applied to a read addressed by uid."""
+        await self._seed(client)
+
+        node = await client.get_entity_by_uid("proj@wt:mod.f", view=self._VIEW)
+
+        assert node is not None
+
+    async def test_an_overlay_view_is_refused(self, client: SqliteGraphClient) -> None:
+        await self._seed(client)
+        overlay = View.overlay(own=["proj@wt"], twins={"proj": "proj@wt"}, shadow_paths={"proj": ["mod.py"]})
+
+        with pytest.raises(ValueError, match="holds no overlay and answers only a base view"):
+            await client.get_dead_code_candidates("proj@wt", "", view=overlay)

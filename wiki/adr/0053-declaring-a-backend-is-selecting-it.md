@@ -84,6 +84,8 @@ eleven readers in `src/` are unchanged. `"auto"` still has to probe an address f
 
 `sqlite_data_dir` stays on `[backend]` rather than moving under each `[backend.*.sqlite]`: the graph, the queue and the
 rate limiter all write into one directory, and a per-axis path would let them drift apart for no reason anybody wants.
+Several checkouts of one repository may share an absolute `sqlite_data_dir`: SQLite then answers each checkout for its
+own projects and stores no overlay, but a read addressed by uid can still reach another checkout's node (ADR-0057).
 
 ## Consequences
 
