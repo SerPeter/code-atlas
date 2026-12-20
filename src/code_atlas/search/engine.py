@@ -659,7 +659,9 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
     def own_of(top: str) -> list[str]:
         if not include_subs:
             return [project]
-        return found.members(top) if top in nodes else [top]
+        # Not gated on top's own Project node: a monorepo root with no root-only files has
+        # none, and its sub-projects are still its members by name.
+        return found.members(top)
 
     own = [n for top in selected for n in own_of(top)]
     owned_members = {n for top in selected for n in found.members(top)} | set(own)

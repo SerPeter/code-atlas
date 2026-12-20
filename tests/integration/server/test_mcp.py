@@ -563,6 +563,30 @@ class TestDefaultScopeMonorepo:
         resolved = list((await _resolve_view(app_ctx)).projects)
         assert set(resolved) == {root_name, sub_name}
 
+    async def test_default_scope_includes_sub_projects_when_the_root_has_no_project_node(self, app_ctx, graph_client):
+        """A monorepo root with no root-only files gets no Project node of its own -- only its
+        sub-projects do. The default scope must still reach them, by name."""
+        from code_atlas.server.mcp import _resolve_view
+        from code_atlas.settings import derive_project_name
+
+        await graph_client.ensure_schema()
+        root_name = derive_project_name(app_ctx.settings.project_root)
+        sub_name = f"{root_name}/sub"
+        await graph_client.merge_project_node(sub_name, file_count=1, entity_count=1)
+        await graph_client.execute_write(
+            f"CREATE (n:{NodeLabel.CALLABLE}:{NodeLabel.ENTITY} {{"
+            "uid: $uid, project_name: $project_name, name: 'sub_only_fn', "
+            "qualified_name: 'sub_only_fn', file_path: 'sub/sub.py', kind: 'function', "
+            "line_start: 1, line_end: 2})",
+            {"uid": f"{sub_name}:sub_only_fn", "project_name": sub_name},
+        )
+
+        resolved = set((await _resolve_view(app_ctx)).projects)
+        result = await _invoke_tool(app_ctx, "hybrid_search", query="sub_only_fn", search_types="graph")
+
+        assert resolved == {root_name, sub_name}
+        assert "sub_only_fn" in {r["name"] for r in result["results"]}
+
 
 # ---------------------------------------------------------------------------
 # Integration: validate_cypher with EXPLAIN
