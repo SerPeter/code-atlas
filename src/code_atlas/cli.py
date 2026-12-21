@@ -16,7 +16,7 @@ from rich.console import Console
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from code_atlas.graph.protocol import GraphBackend
+    from code_atlas.graph.protocol import GraphBackend, View
     from code_atlas.indexing.orchestrator import IndexResult
     from code_atlas.settings import AtlasSettings
 
@@ -372,6 +372,14 @@ def search(
     query: str = typer.Argument(..., help="Search query (natural language, keyword, or identifier)."),
     type_: str = typer.Option("hybrid", "--type", "-t", help="Search type: hybrid, graph, vector, bm25."),
     scope: str | None = typer.Option(None, help="Scope search to a project name."),
+    checkout: list[str] | None = typer.Option(
+        None,
+        "--checkout",
+        help="Checkout(s) to answer for: a project name, branch or 'main', repeatable or comma-separated; "
+        "'all' for every checkout. Copies are not merged: every entity of a file a worktree changed appears "
+        "once per version, and a full worktree's whole copy appears beside main's, so lists and counts include each. "
+        "Default: the checkout you are in.",
+    ),
     limit: int = typer.Option(10, "--limit", "-n", help="Max results to return."),
     include_tests: bool = typer.Option(False, "--include-tests", help="Include test entities in results."),
     include_stubs: bool = typer.Option(False, "--include-stubs", help="Include .pyi type stubs in results."),
@@ -384,6 +392,7 @@ def search(
             type_,
             scope,
             limit,
+            checkout=checkout,
             exclude_tests=False if include_tests else None,
             exclude_stubs=False if include_stubs else None,
             exclude_generated=False if include_generated else None,
@@ -1278,19 +1287,56 @@ async def _watch_after_index(settings: Any, graph: Any, bus: Any, limiter: Any, 
         await daemon.stop()
 
 
+async def _search_view(
+    graph: GraphBackend, settings: AtlasSettings, scope: str | None, checkout: list[str] | None
+) -> tuple[View, str | None]:
+    """The view ``atlas search`` reads in: the projects ``--scope`` names exactly as given, else
+    the checkout you are in -- as an MCP session answers for it (ADR-0057, plan C26) -- or the
+    ones ``--checkout`` names. Beside it, a warning when the checkout you are in is not
+    indexed: its view then holds nothing, and an empty answer must not read as "no match"."""
+    from code_atlas.graph.protocol import View
+    from code_atlas.search.engine import UnknownCheckoutError, parse_checkout, resolve_view
+    from code_atlas.settings import derive_project_name
+
+    if scope and checkout:
+        logger.error("Pass --scope or --checkout, not both: --checkout selects checkouts of this repository")
+        raise typer.Exit(code=1)
+    if scope:
+        return View.base([p.strip() for p in scope.split(",") if p.strip()]), None
+    project = derive_project_name(settings.project_root)
+    try:
+        names = parse_checkout(",".join(checkout or []))
+        view = await resolve_view(
+            graph,
+            project,
+            vaults=[v.project_name for v in settings.knowledge.extra_vaults],
+            checkout=names,
+        )
+    except (UnknownCheckoutError, ValueError) as exc:
+        logger.error("{}", exc)
+        raise typer.Exit(code=1) from exc
+    # Every --checkout name resolves within the repository of the checkout you are in, so an
+    # unindexed one leaves "all" and "main" as empty as the default: only --scope reaches out.
+    warning = None
+    if not await graph.get_project_status(project):
+        warning = f"{project} is not indexed; use --scope <project> (atlas status lists them)"
+        logger.warning("{}", warning)  # stderr: a --json reader gets it in the payload
+    return view, warning
+
+
 async def _run_search(
     query: str,
     type_: str,
     scope: str | None,
     limit: int,
     *,
+    checkout: list[str] | None = None,
     exclude_tests: bool | None = None,
     exclude_stubs: bool | None = None,
     exclude_generated: bool | None = None,
 ) -> None:
     """Async implementation of the ``atlas search`` command."""
     from code_atlas.backends import connected
-    from code_atlas.graph.protocol import View
     from code_atlas.indexing.orchestrator import StalenessChecker
     from code_atlas.search.embeddings import EmbedClient
     from code_atlas.search.engine import SearchType, hybrid_search
@@ -1327,6 +1373,7 @@ async def _run_search(
         if type_ not in type_map:
             logger.error("Unknown search type '{}' — use hybrid, graph, vector, or bm25", type_)
             raise typer.Exit(code=1)
+        view, not_indexed = await _search_view(graph, settings, scope, checkout)
 
         # Check embeddings disabled — error on explicit vector search
         if not settings.embeddings.enabled and search_types and SearchType.VECTOR in search_types:
@@ -1368,10 +1415,8 @@ async def _run_search(
             query=query,
             search_types=search_types,
             limit=limit,
-            # The projects the scope names, none when it names none: an empty scope still
-            # searches the whole database here.
-            view=View.base([p.strip() for p in (scope or "").split(",") if p.strip()]),
-            scope=scope or "",
+            view=view,
+            scope=scope or ",".join(view.projects),
             exclude_tests=exclude_tests,
             exclude_stubs=exclude_stubs,
             exclude_generated=exclude_generated,
@@ -1386,8 +1431,10 @@ async def _run_search(
                 {
                     "query": query,
                     "type": type_,
+                    "checkout": list(view.checkouts),
                     "results": [asdict(r) for r in results],
                     "stale": info.stale if info else None,
+                    **({"warning": not_indexed} if not_indexed else {}),
                 }
             )
             return

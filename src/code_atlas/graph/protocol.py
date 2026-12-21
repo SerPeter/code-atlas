@@ -46,10 +46,11 @@ class View:
     Every query-tool read takes one, as a required keyword, so the type checker finds every
     caller. A *base* view (``view is None``) is how every reader sees the graph today; an
     *overlay* view answers for worktree ``view`` from its own nodes plus its ``bases``' nodes
-    outside the ``shadow`` set. Unlike the ``GraphBackend`` protocol below, this class exists
-    at runtime: callers build it.
+    outside the ``shadow`` set. A *union* view (plan C26) answers for several checkouts at once:
+    ``views`` then names every overlay whose ``OVL_`` edges it admits, ``view`` the first of them.
+    Unlike the ``GraphBackend`` protocol below, this class exists at runtime: callers build it.
 
-    The two mappings are read-only copies, so a View is immutable but **not hashable**:
+    The mappings are read-only copies, so a View is immutable but **not hashable**:
     ``__hash__`` is ``None``, so ``hash()`` refuses it up front. Nothing keys a dict by one.
     """
 
@@ -67,13 +68,21 @@ class View:
     """``"<base project>|<file_path>"`` -> True for every base file the overlay replaces."""
     hidden: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
     """Project name -> True for every worktree project this view must not see."""
-    twins: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
-    """Base project -> the own project overlaying it (``B`` -> ``W``, ``B/sub`` -> ``W/sub``)."""
+    twins: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: MappingProxyType({}))
+    """Base project -> the own projects overlaying it (``B`` -> ``(W,)``, ``B/sub`` -> ``(W/sub,)``);
+    more than one only in a union view."""
+    views: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
+    """Overlay view name -> True for every overlay whose ``OVL_`` edges this view admits.
+    Defaults to ``{view: True}``; empty for a base view, which admits none."""
+    checkouts: tuple[str, ...] = ()
+    """The checkouts this view answers for, named in every query tool's answer (plan C26)."""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow", _frozen_map(self.shadow))
         object.__setattr__(self, "hidden", _frozen_map(self.hidden))
         object.__setattr__(self, "twins", _frozen_map(self.twins))
+        views = self.views or ({self.view: True} if self.view is not None else {})
+        object.__setattr__(self, "views", _frozen_map(views))
 
     @property
     def is_overlay(self) -> bool:
@@ -85,13 +94,17 @@ class View:
         return self.view is None and not self.shadow and not self.hidden
 
     def params(self) -> dict[str, Any]:
-        """The view as Cypher parameters, under the one set of names every query uses."""
+        """The view as Cypher parameters, under the one set of names every query uses.
+
+        ``atlas_view`` is the ``views`` map, not a name: one edge predicate,
+        ``v[r.view] IS NOT NULL``, then serves a single overlay and a union of several alike,
+        and an empty map (a base view) admits no ``OVL_`` edge."""
         return {
             "atlas_projects": list(self.projects),
             "atlas_bases": list(self.bases),
             "atlas_shadow_map": dict(self.shadow),
             "atlas_hidden_map": dict(self.hidden),
-            "atlas_view": self.view,
+            "atlas_view": dict(self.views),
         }
 
     def visible(self, project: str, file_path: str | None, labels: Iterable[str] = ()) -> bool:
@@ -103,27 +116,32 @@ class View:
             return True
         return f"{project}|{file_path}" not in self.shadow
 
-    def twin_uid(self, uid: str) -> str | None:
-        """The uid *uid* has in the overlay when it belongs to a base project: ``B:mod.fn`` ->
-        ``W:mod.fn``, ``B/sub:mod.fn`` -> ``W/sub:mod.fn``. Whether that node exists is the
-        caller's question. Matched on the stored pairing, longest base first, never by parsing
-        a project name out of the uid."""
+    def twin_uids(self, uid: str) -> list[str]:
+        """The uids *uid* has in the overlays when it belongs to a base project: ``B:mod.fn`` ->
+        ``[W:mod.fn]``, ``B/sub:mod.fn`` -> ``[W/sub:mod.fn]``; every listed overlay's, in order,
+        in a union view (plan C26). Whether those nodes exist is the caller's question. Matched
+        on the stored pairing, longest base first, never by parsing a project name out of the uid."""
         for base in sorted(self.twins, key=len, reverse=True):
             if uid.startswith(f"{base}:"):
-                return self.twins[base] + uid[len(base) :]
-        return None
+                return [own + uid[len(base) :] for own in self.twins[base]]
+        return []
 
     @classmethod
     def base(
-        cls, projects: Sequence[str], code_projects: Sequence[str] | None = None, hidden: Iterable[str] = ()
+        cls,
+        projects: Sequence[str],
+        code_projects: Sequence[str] | None = None,
+        hidden: Iterable[str] = (),
+        checkouts: Sequence[str] = (),
     ) -> View:
         """A base view over *projects*; *code_projects* defaults to the same list. *hidden* names
-        the overlay projects that are not this view's (plan D2): ``get_node``, which is not
+        the worktree projects that are not this view's (plan C26): ``get_node``, which is not
         project-scoped, must not answer from them."""
         return cls(
             projects=tuple(projects),
             code_projects=tuple(projects if code_projects is None else code_projects),
             hidden=dict.fromkeys(hidden, True),
+            checkouts=tuple(checkouts),
         )
 
     @classmethod
@@ -135,6 +153,7 @@ class View:
         shadow_paths: Mapping[str, Sequence[str]],
         extra: Sequence[str] = (),
         hidden: Iterable[str] = (),
+        checkouts: Sequence[str] = (),
     ) -> View:
         """Worktree ``own[0]``'s view (``own`` also lists its monorepo subs), reading through the
         base projects in *twins* (base -> the own project overlaying it) outside each base's
@@ -148,7 +167,38 @@ class View:
             bases=bases,
             shadow={f"{base}|{path}": True for base, paths in shadow_paths.items() for path in paths},
             hidden=dict.fromkeys(hidden, True),
-            twins=twins,
+            twins={base: (w,) for base, w in twins.items()},
+            checkouts=tuple(checkouts) or (own[0],),
+        )
+
+    @classmethod
+    def union(
+        cls,
+        *,
+        own: Sequence[str],
+        overlays: Sequence[str],
+        twins: Mapping[str, Sequence[str]],
+        shadow: Iterable[str],
+        bases: Sequence[str],
+        extra: Sequence[str] = (),
+        hidden: Iterable[str] = (),
+        checkouts: Sequence[str] = (),
+    ) -> View:
+        """Several checkouts at once (plan C26): *own* lists each one's projects, *overlays* the
+        overlay views among them -- whose ``OVL_`` edges are all admitted -- and *shadow* the
+        ``"<base>|<path>"`` keys that none of them leaves unchanged. With no overlay listed this
+        is a base view over *own* and *bases*."""
+        projects = tuple(dict.fromkeys([*own, *bases, *extra]))
+        return cls(
+            view=overlays[0] if overlays else None,
+            projects=projects,
+            code_projects=tuple(dict.fromkeys([*own, *bases])),
+            bases=tuple(bases),
+            shadow=dict.fromkeys(shadow, True),
+            hidden=dict.fromkeys(hidden, True),
+            twins={base: tuple(ws) for base, ws in twins.items()},
+            views=dict.fromkeys(overlays, True),
+            checkouts=tuple(checkouts),
         )
 
 

@@ -275,11 +275,13 @@ async def _translate_uid(graph: GraphBackend, uid: str, *, view: View) -> tuple[
     """*uid* as *view* answers for it. A base uid the overlay shadows answers as its twin, as
     ``get_node`` does (R5): ``(twin, uid)``. Anything else is returned unchanged, ``(uid, None)``,
     and the caller's own existence check decides."""
-    twin = view.twin_uid(uid) if view.is_overlay else None
-    if twin is None or await graph.node_exists(uid, view=view):
+    twins = view.twin_uids(uid) if view.is_overlay else []
+    if not twins or await graph.node_exists(uid, view=view):
         return uid, None
-    if await graph.node_exists(twin, view=view):
-        return twin, uid
+    # A union view (plan C26) may list several overlays: the first that has the twin answers.
+    for twin in twins:
+        if await graph.node_exists(twin, view=view):
+            return twin, uid
     return uid, None
 
 

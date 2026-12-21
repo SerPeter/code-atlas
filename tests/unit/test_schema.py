@@ -380,10 +380,13 @@ class TestView:
             "atlas_bases": ["repo"],
             "atlas_shadow_map": {"repo|a.py": True},
             "atlas_hidden_map": {"repo@other": True},
-            "atlas_view": "repo@br",
+            # The views map, so one edge predicate serves one overlay and a union alike (C26).
+            "atlas_view": {"repo@br": True},
         }
         # The driver gets plain containers, never the read-only proxies.
         assert type(view.params()["atlas_shadow_map"]) is dict
+        assert type(view.params()["atlas_view"]) is dict
+        assert View.base(["repo"], hidden=["repo@br"]).params()["atlas_view"] == {}
 
     def test_visible_mirrors_the_cypher_map_lookups(self):
         view = View(view="repo@br", shadow={"repo|a.py": True}, hidden={"repo@other": True})
@@ -438,17 +441,32 @@ class TestView:
         assert dict(view.shadow) == {"repo|a.py": True, "repo/sub|b.py": True}
         assert dict(view.hidden) == {"repo@other": True}
 
-    def test_twin_uid_takes_the_longest_base_and_leaves_others_alone(self):
+    def test_twin_uids_take_the_longest_base_and_leaves_others_alone(self):
         view = View.overlay(
             own=["repo@br", "repo@br/sub"],
             twins={"repo": "repo@br", "repo/sub": "repo@br/sub"},
             shadow_paths={},
         )
-        assert view.twin_uid("repo:pkg.fn") == "repo@br:pkg.fn"
-        assert view.twin_uid("repo/sub:pkg.fn") == "repo@br/sub:pkg.fn"
-        assert view.twin_uid("repository:pkg.fn") is None
-        assert view.twin_uid("repo@br:pkg.fn") is None
-        assert View.base(["repo"]).twin_uid("repo:pkg.fn") is None
+        assert view.twin_uids("repo:pkg.fn") == ["repo@br:pkg.fn"]
+        assert view.twin_uids("repo/sub:pkg.fn") == ["repo@br/sub:pkg.fn"]
+        assert view.twin_uids("repository:pkg.fn") == []
+        assert view.twin_uids("repo@br:pkg.fn") == []
+        assert View.base(["repo"]).twin_uids("repo:pkg.fn") == []
+
+    def test_a_union_view_lists_every_twin_and_admits_every_overlay(self):
+        view = View.union(
+            own=["repo@a", "repo@b"],
+            overlays=["repo@a", "repo@b"],
+            twins={"repo": ["repo@a", "repo@b"]},
+            shadow=["repo|a.py"],
+            bases=["repo"],
+            checkouts=["repo@a", "repo@b"],
+        )
+        assert view.view == "repo@a"
+        assert view.twin_uids("repo:pkg.fn") == ["repo@a:pkg.fn", "repo@b:pkg.fn"]
+        assert view.params()["atlas_view"] == {"repo@a": True, "repo@b": True}
+        assert view.projects == ("repo@a", "repo@b", "repo")
+        assert view.checkouts == ("repo@a", "repo@b")
 
     def test_a_base_view_with_hidden_overlays_is_not_plain(self):
         view = View.base(["repo"], hidden=["repo@br"])

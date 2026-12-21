@@ -61,10 +61,12 @@ from code_atlas.search.engine import (
     CompactNode,
     SearchMode,
     SearchType,
+    UnknownCheckoutError,
     expand_context,
     expand_scope,
     filter_raw_records,
     matches_test_pattern,
+    parse_checkout,
     resolve_view,
 )
 from code_atlas.search.engine import hybrid_search as _hybrid_search
@@ -1044,6 +1046,76 @@ async def _resolve_view(app: AppContext, project: str = "") -> View:
     return await resolve_view(app.graph, await _served_project(app), vaults=vaults, cache=app.view_cache)
 
 
+# The `checkout` override every query tool takes (plan C26). A union rather than a plain list
+# so a caller may pass either an array or the string forms.
+_CheckoutArg = Annotated[
+    str | list[str],
+    Field(
+        "",
+        description=(
+            "Which checkout to answer for. Empty = this session's current checkout (in a worktree: "
+            "its own changes, falling back to main for files it left alone). 'all' = every checkout "
+            "of this repository combined, alone (not beside other names). Copies are not merged: every "
+            "entity of a file a worktree changed appears once per version, and a full worktree's whole copy "
+            "appears beside main's, so lists and counts include each. Or a list (JSON array or "
+            "comma-separated) of checkout names, branch names or 'main', for their union. The "
+            "answer's `checkout` names what it answered for."
+        ),
+    ),
+]
+
+
+async def _checkout_view(
+    app: AppContext, checkout: str | list[str], project: str = ""
+) -> tuple[View | None, dict[str, Any] | None]:
+    """The view a query tool reads in, honouring its ``checkout`` override: ``(view, None)``, or
+    ``(None, error)``. *project* is the tool's own project/scope argument: with no override it
+    resolves as before; beside one it may only name projects the selected checkouts answer
+    for, because otherwise the two disagree about what was asked."""
+    try:
+        names = parse_checkout(checkout)
+    except ValueError as exc:
+        return None, _error(str(exc), code="INVALID_ARGUMENT")
+    if names is None:
+        return None, None
+    vaults = [v.project_name for v in app.settings.knowledge.extra_vaults]
+    try:
+        view = await resolve_view(
+            app.graph, await _served_project(app), vaults=vaults, checkout=names, cache=app.view_cache
+        )
+    except UnknownCheckoutError as exc:
+        return None, _error(str(exc), code="UNKNOWN_CHECKOUT")
+    if outside := [p for p in (s.strip() for s in project.split(",")) if p and p not in view.projects]:
+        return None, _error(
+            f"checkout {names!r} and project/scope {outside!r} name different code. Pass only one of them: "
+            "checkout selects checkouts of this repository, project/scope selects projects.",
+            code="INVALID_ARGUMENT",
+        )
+    return view, None
+
+
+async def _query_view(app: AppContext, checkout: str | list[str], project: str = "") -> View | dict[str, Any]:
+    """``_checkout_view``, falling back to ``_resolve_view``: the view, or an error envelope."""
+    override, error = await _checkout_view(app, checkout, project)
+    return error or override or await _resolve_view(app, project)
+
+
+def _label_error(label: str) -> dict[str, Any] | None:
+    """The error for an unknown *label*, or None."""
+    if label and label not in NodeLabel:
+        valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
+        return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
+    return None
+
+
+def _with_checkout(result: dict[str, Any], view: View) -> dict[str, Any]:
+    """Name the checkout(s) an answer was given for, so a caller can tell when the automatic
+    choice was the wrong one (plan C26). Error envelopes are left alone."""
+    if "error" not in result:
+        result["checkout"] = list(view.checkouts or view.projects[:1])
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Server factory
 # ---------------------------------------------------------------------------
@@ -1283,6 +1355,37 @@ def _keep_node_row(row: dict[str, Any], patterns: list[str]) -> bool:
     return not matches_test_pattern(node.get("file_path") or "", node.get("name") or "", patterns)
 
 
+async def _with_twins(
+    graph: GraphClient, name: str, label: str, peek: int, exact: list[dict[str, Any]], *, view: View
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Stage A's rows with *name*'s overlay twins, and what was translated.
+
+    A base uid this worktree shadows answers as its twin (R5); ``translated_from`` is then
+    *name*, or ``""`` when the uid was shadowed and no twin exists (deleted in the worktree:
+    the rows come back empty). The physical check -- a plain ``View()`` on purpose -- tells
+    "shadowed" from "no such uid", which then falls through to partial matching. A union of
+    several overlays (plan C26) answers with every listed overlay's twin, beside main's own
+    row where the union still shows it. ``None`` means nothing was translated.
+    """
+    twins = view.twin_uids(name) if view.is_overlay else []
+    base_found = any(r["n"]["uid"] == name for r in exact)
+    # Outside a union an unshadowed base row has no twin: an overlay only has nodes for the
+    # files it replaced. A union may show main's row *and* a listed overlay's version of it.
+    if not twins or (base_found and len(view.checkouts) < 2):
+        return exact, None
+    if not base_found and not await graph.node_exists(name, view=View()):
+        return exact, None
+    twin_rows = [
+        r
+        for twin in twins
+        for r in await graph.get_node_exact_matches(twin, label, peek, view=view)
+        if r["n"]["uid"] == twin
+    ]
+    # With no twin row, a same-named match is not a translation.
+    translated = None if base_found else (name if twin_rows else "")
+    return twin_rows + exact, translated
+
+
 def _register_node_tools(mcp: MCPServer) -> None:
     """Register the get_node tool (separated for statement-count limits)."""
 
@@ -1297,6 +1400,8 @@ def _register_node_tools(mcp: MCPServer) -> None:
             "line_start, line_end, signature, docstring}], count, truncated, query_ms}. "
             "Pass detail='full' to include source code, full docstrings, and caller/callee info. "
             "Use offset to page beyond the first `limit` results."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def get_node(  # noqa: PLR0912 -- one branch per cascade stage, plus the twin
@@ -1330,12 +1435,16 @@ def _register_node_tools(mcp: MCPServer) -> None:
                 ),
             ),
         ] = None,
+        checkout: _CheckoutArg = "",
         ctx: Context = None,  # ty: ignore[invalid-parameter-default]
     ) -> dict[str, Any]:
         try:
             app = await _ensure_root(ctx)
         except IndexNotReadyError as exc:
             return _error(str(exc), code="INDEX_REQUIRED")
+        view = await _query_view(app, checkout)
+        if isinstance(view, dict):
+            return view
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         patterns = list(test_patterns)
@@ -1350,31 +1459,15 @@ def _register_node_tools(mcp: MCPServer) -> None:
         # One extra row to detect truncation past this page, padded when filtering is on
         # so discarded rows backfill from real candidates instead of under-delivering.
         peek = _padded_limit(page_end, test_patterns) + 1
-        view = await _resolve_view(app)
-        translated_from: str | None = None
-
         try:
             # Stage A: Exact matches (uid + exact name) — 1 RTT
             exact = await app.graph.get_node_exact_matches(name, label, peek, view=view)
-            twin = view.twin_uid(name) if view.is_overlay else None
-            # A base uid this worktree shadows answers as its twin (R5). The physical check
-            # tells "shadowed" from "no such uid", which then falls through to partial matching.
-            if (
-                twin is not None
-                and not any(r["n"]["uid"] == name for r in exact)
-                and await app.graph.node_exists(name, view=View())
-            ):
-                exact = [
-                    r
-                    for r in await app.graph.get_node_exact_matches(twin, label, peek, view=view)
-                    if r["n"]["uid"] == twin
-                ] + exact
-                if not exact:
-                    return _error(
-                        f"{name} was deleted or renamed in this worktree ({view.view})", code="DELETED_IN_WORKTREE"
-                    )
-                # The twin rows come first; with none, a same-named match is not a translation.
-                translated_from = name if exact[0]["n"]["uid"] == twin else None
+            exact, translated_from = await _with_twins(app.graph, name, label, peek, exact, view=view)
+            if not exact and translated_from is not None:
+                return _error(
+                    f"{name} was deleted or renamed in this worktree ({', '.join(view.views)})",
+                    code="DELETED_IN_WORKTREE",
+                )
             seen: dict[str, dict[str, Any]] = {}
             ordered_uids: list[str] = []
             for r in exact:
@@ -1417,9 +1510,9 @@ def _register_node_tools(mcp: MCPServer) -> None:
         ranked = _rank_results([_compact_node(r, detail=detail) for r in found])
         await _enrich_with_calls(app.graph, ranked, detail=detail, view=view)
         result = _result(ranked, limit=page_end, query_ms=elapsed, total=total)
-        if translated_from is not None:
+        if translated_from:
             result["translated_from"] = translated_from
-        return await _with_staleness(app, result)
+        return await _with_staleness(app, _with_checkout(result, view))
 
 
 # The degraded-backend note, computed once at startup and merged into every tool's
@@ -1680,6 +1773,8 @@ def _register_query_tools(mcp: MCPServer) -> None:
             "and Note entries; a Note linked via an explicit anchors: frontmatter entry carries "
             "stale (bool — content changed since the anchor was recorded) and anchor_hash. "
             "Returns: {node, parent, siblings, callers, callees, docs, package_context, query_ms}."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def get_context(
@@ -1690,6 +1785,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
             int, Field(1, description="CALLS traversal hops (1 = direct callers/callees only).", ge=1, le=3)
         ] = 1,
         include_docs: Annotated[bool, Field(True, description="Include linked documentation sections.")] = True,
+        checkout: _CheckoutArg = "",
         ctx: Context = None,  # ty: ignore[invalid-parameter-default]
     ) -> dict[str, Any]:
         try:
@@ -1699,10 +1795,13 @@ def _register_query_tools(mcp: MCPServer) -> None:
         t0 = time.monotonic()
 
         try:
+            view = await _query_view(app, checkout)
+            if isinstance(view, dict):
+                return view
             expanded = await expand_context(
                 app.graph,
                 uid,
-                view=await _resolve_view(app),
+                view=view,
                 include_hierarchy=include_hierarchy,
                 include_calls=include_calls,
                 call_depth=call_depth,
@@ -1728,7 +1827,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
             "package_context": expanded.package_context,
             "query_ms": round(elapsed, 1),
         }
-        return await _with_staleness(app, result)
+        return await _with_staleness(app, _with_checkout(result, view))
 
 
 def _register_search_tools(mcp: MCPServer) -> None:
@@ -1744,6 +1843,8 @@ def _register_search_tools(mcp: MCPServer) -> None:
             "line_start, line_end, signature, docstring, score}], count, truncated, query_ms}. "
             "Pass detail='full' to include source code, full docstrings, and caller/callee info. "
             "Use offset to page beyond the first `limit` results."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def text_search(
@@ -1757,6 +1858,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
         project: Annotated[
             str, Field("", description="Filter by project name. Empty = auto-detect from workspace.")
         ] = "",
+        checkout: _CheckoutArg = "",
         detail: Annotated[
             str,
             Field(
@@ -1770,12 +1872,13 @@ def _register_search_tools(mcp: MCPServer) -> None:
             app = await _ensure_root(ctx)
         except IndexNotReadyError as exc:
             return _error(str(exc), code="INDEX_REQUIRED")
-        if label and label not in NodeLabel:
-            valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
-            return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
+        if label_error := _label_error(label):
+            return label_error
         clamped = _clamp_limit(limit)
         page_end = offset + clamped
-        view = await _resolve_view(app, project)
+        view = await _query_view(app, checkout, project)
+        if isinstance(view, dict):
+            return view
         resolved_scope = ",".join(view.projects)
 
         t0 = time.monotonic()
@@ -1795,7 +1898,9 @@ def _register_search_tools(mcp: MCPServer) -> None:
         compacted = [_compact_node(r, detail=detail) for r in all_results]
         await _enrich_with_calls(app.graph, compacted, detail=detail, view=view)
         return await _with_staleness(
-            app, _result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), scope=resolved_scope
+            app,
+            _with_checkout(_result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), view),
+            scope=resolved_scope,
         )
 
     @mcp.tool(
@@ -1810,6 +1915,8 @@ def _register_search_tools(mcp: MCPServer) -> None:
             "This channel only sees entities that carry a vector: [embeddings] exclude/exclude_kinds "
             "can withhold one deliberately (unstructured config data does by default), and those "
             "entities are still findable by hybrid_search, text_search and the graph."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def vector_search(  # noqa: PLR0911
@@ -1826,6 +1933,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
         threshold: Annotated[
             float, Field(0.0, description="Minimum cosine similarity to include a result.", ge=0.0, le=1.0)
         ] = 0.0,
+        checkout: _CheckoutArg = "",
         detail: Annotated[
             str,
             Field(
@@ -1839,9 +1947,8 @@ def _register_search_tools(mcp: MCPServer) -> None:
             app = await _ensure_root(ctx)
         except IndexNotReadyError as exc:
             return _error(str(exc), code="INDEX_REQUIRED")
-        if label and label not in NodeLabel:
-            valid = ", ".join(sorted(lbl.value for lbl in NodeLabel))
-            return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
+        if label_error := _label_error(label):
+            return label_error
         # The full call timeout, not hybrid's short wait: this tool has nothing but vectors.
         if app.settings.embeddings.enabled and not await _embeddings_settled(app, app.settings.embeddings.timeout_s):
             return _error(
@@ -1863,7 +1970,9 @@ def _register_search_tools(mcp: MCPServer) -> None:
             )
         clamped = _clamp_limit(limit)
         page_end = offset + clamped
-        view = await _resolve_view(app, project)
+        view = await _query_view(app, checkout, project)
+        if isinstance(view, dict):
+            return view
         resolved_scope = ",".join(view.projects)
 
         # Embed the query
@@ -1896,7 +2005,9 @@ def _register_search_tools(mcp: MCPServer) -> None:
         compacted = [_compact_node(r, detail=detail) for r in all_results]
         await _enrich_with_calls(app.graph, compacted, detail=detail, view=view)
         return await _with_staleness(
-            app, _result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), scope=resolved_scope
+            app,
+            _with_checkout(_result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), view),
+            scope=resolved_scope,
         )
 
 
@@ -1967,7 +2078,7 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> View | None:
             projects=tuple(dict.fromkeys([*expanded, *served.bases])),
             hidden={p: True for p in served.hidden if p not in expanded},
         )
-    return View.base(expanded)
+    return View.base(expanded, checkouts=served.checkouts)
 
 
 def _register_hybrid_tool(mcp: MCPServer) -> None:
@@ -1989,9 +2100,11 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
             "`rrf_score` yields a different order than the one returned. "
             "Pass detail='full' to include source code, full docstrings, and caller/callee info. "
             "Use offset to page beyond the first `limit` results."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
-    async def hybrid_search(  # noqa: PLR0911
+    async def hybrid_search(  # noqa: PLR0911, PLR0912 -- one early return per argument check
         query: Annotated[str, Field(description="Search query — identifier names, natural language, or mixed.")],
         limit: Annotated[int, Field(20, description="Max results to return.", ge=1, le=100)] = 20,
         offset: Annotated[int, Field(0, description="Skip this many results (for paging beyond limit).", ge=0)] = 0,
@@ -2040,6 +2153,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
                 description="'summary' (default) or 'full' (add source, full docstrings, call stats).",
             ),
         ] = "summary",
+        checkout: _CheckoutArg = "",
         ctx: Context = None,  # ty: ignore[invalid-parameter-default]
     ) -> dict[str, Any]:
         try:
@@ -2063,7 +2177,10 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
             valid = ", ".join(m.value for m in SearchMode)
             return _error(f"Invalid mode: {mode!r}. Valid modes: {valid}", code="INVALID_MODE")
 
-        view = await _resolve_hybrid_scope(app, scope)
+        override, checkout_error = await _checkout_view(app, checkout, scope)
+        if checkout_error:
+            return checkout_error
+        view = override or await _resolve_hybrid_scope(app, scope)
         if view is None:
             # scope explicitly matched zero indexed projects — return no
             # results rather than silently searching every project.
@@ -2143,7 +2260,9 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
 
         await _enrich_with_calls(app.graph, serialized, detail=detail, view=view)
         return await _with_staleness(
-            app, _result(serialized, limit=page_end, query_ms=elapsed, has_more=has_more), scope=scope
+            app,
+            _with_checkout(_result(serialized, limit=page_end, query_ms=elapsed, has_more=has_more), view),
+            scope=scope,
         )
 
 
@@ -2923,6 +3042,8 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             "Returns: {found, from_uid, to_uid, hop_count, hops: [{from, to, edge_type, "
             "confidence, strategy}], query_ms}, or {found: false, message} if no path "
             "exists within max_depth."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def trace_path(
@@ -2933,6 +3054,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             str,
             Field("", description="Comma-separated relationship types to traverse. Empty = CALLS,IMPORTS,USES_TYPE."),
         ] = "",
+        checkout: _CheckoutArg = "",
         ctx: Context = None,  # ty: ignore[invalid-parameter-default]
     ) -> dict[str, Any]:
         try:
@@ -2944,8 +3066,11 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return type_error
         depth = _clamp_depth(max_depth)
         try:
-            view = await _resolve_view(app)
-            return await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=view)
+            view = await _query_view(app, checkout)
+            if isinstance(view, dict):
+                return view
+            result = await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=view)
+            return _with_checkout(result, view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2965,6 +3090,8 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             "Returns: {uid, direction, max_depth, affected_count, affected: [{uid, name, "
             "qualified_name, label, file_path, min_depth, direction, via, ambiguous_only}], "
             "truncated, query_ms}."
+            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+            "The answer's `checkout` names what it answered for."
         ),
     )
     async def blast_radius(
@@ -2992,6 +3119,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
                 ),
             ),
         ] = None,
+        checkout: _CheckoutArg = "",
         ctx: Context = None,  # ty: ignore[invalid-parameter-default]
     ) -> dict[str, Any]:
         try:
@@ -3005,15 +3133,19 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
         clamped_limit = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            return await _blast_radius(
+            view = await _query_view(app, checkout)
+            if isinstance(view, dict):
+                return view
+            result = await _blast_radius(
                 app.graph,
                 uid,
-                view=await _resolve_view(app),
+                view=view,
                 direction=direction,
                 max_depth=depth,
                 edge_types=types,
                 limit=clamped_limit,
                 test_patterns=test_patterns,
             )
+            return _with_checkout(result, view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
