@@ -1213,6 +1213,15 @@ class ASTConsumer(TierConsumer):
         flush_started = asyncio.get_event_loop().time()
         pending_before = self._pending_rel_count()
 
+        # The overlays' shadow sets, once per flush and after every upsert they describe
+        # (ADR-0057): a path enters the set only once the overlay's own nodes for it exist.
+        # BEFORE resolution: an overlay's resolvers take the base's rows outside the stored
+        # set (plan PR8a), so a path this flush parsed must already hide the base's copy, or
+        # its entities would be candidates twice -- the overlay's and the base's.
+        for project_name, changes in self._pending_shadow.items():
+            await self._write_shadow(project_name, changes)
+        self._pending_shadow.clear()
+
         if self._pending_anchor_rels:
             # Anchors may target code in any project (uid/project-prefixed/
             # absolute path forms) — resolved once, cross-project, rather
@@ -1402,12 +1411,6 @@ class ASTConsumer(TierConsumer):
                 # that is already committed by the time either runs. What is NOT benign
                 # is either of them landing before this flush -- see _pending_rels_hashes.
                 await self.graph.set_batch_rels_hashes(project_name, pending_rels_hashes)
-
-        # The overlays' shadow sets, once per flush and after every upsert they describe
-        # (ADR-0057): a path enters the set only once the overlay's own nodes for it exist.
-        for project_name, changes in self._pending_shadow.items():
-            await self._write_shadow(project_name, changes)
-        self._pending_shadow.clear()
 
         # After every project's hashes, so a reader that sees the epoch move also sees the
         # raw_hashes that moved with it (ADR-0057: a worktree re-diffs against its base when
