@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -103,3 +103,22 @@ def commit(root: Path, message: str, files: Mapping[str, str | bytes | None] | N
         write_files(root, files)
     git(root, "add", "-A")
     git(root, "commit", "-m", message)
+
+
+async def assert_isolated(graph_client: Any, *projects: str) -> None:
+    """T3, physical half, for each overlay project in *projects* (a monorepo passes its root
+    and sub-projects): no plain-typed edge joins one of them to another project (its base, a
+    sibling's base or ``_global``), and every ``OVL_`` edge touching one carries that
+    project's own view. A plain edge between two of *projects* -- an overlay sub-project's
+    import of a sibling overlay -- is not a crossing."""
+    rows = await graph_client.execute(
+        "MATCH (a)-[r]->(c) WHERE (a.project_name IN $ws OR c.project_name IN $ws OR r.view IN $ws "
+        "OR a.name IN $ws OR c.name IN $ws) "
+        "WITH a, r, c, coalesce(a.project_name, a.name) AS pa, coalesce(c.project_name, c.name) AS pc "
+        "WHERE (NOT type(r) STARTS WITH 'OVL_' AND pa <> pc AND NOT (pa IN $ws AND pc IN $ws)) "
+        "OR (type(r) STARTS WITH 'OVL_' AND NOT r.view IN [pa, pc]) "
+        "OR (type(r) STARTS WITH 'OVL_' AND NOT r.view IN $ws) "
+        "RETURN coalesce(a.uid, a.name) AS a, type(r) AS t, coalesce(c.uid, c.name) AS c, r.view AS view",
+        {"ws": list(projects)},
+    )
+    assert rows == [], rows
