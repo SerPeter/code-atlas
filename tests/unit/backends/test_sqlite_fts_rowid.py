@@ -24,6 +24,7 @@ import pytest
 
 from code_atlas.backends.instrumentation import capture_statements
 from code_atlas.backends.sqlite_graph import SqliteGraphClient, _fts_document, _fts_document_from_entity
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedEntity
 from code_atlas.schema import NodeLabel, Visibility
 
@@ -122,7 +123,7 @@ class TestSearchStillWorks:
         """Non-vacuity for everything above: a rowid-keyed row that BM25 cannot find is
         a fast way of storing nothing."""
         await client.upsert_file_entities("proj", "mod.py", [_callable(1, doc="parses the frobnicator manifest")], [])
-        hits = await client.text_search("frobnicator", limit=5, project="proj")
+        hits = await client.text_search("frobnicator", limit=5, project="proj", view=View.base(["proj"]))
         assert any(h["node"]["uid"] == "proj:mod.fn_1" for h in hits), f"the document was not searchable: {hits}"
 
     async def test_a_rewrite_replaces_rather_than_duplicates(self, client):
@@ -134,10 +135,10 @@ class TestSearchStillWorks:
         await client.upsert_file_entities("proj", "mod.py", [_callable(1, doc="alpha marker", content_hash="h-a")], [])
         await client.upsert_file_entities("proj", "mod.py", [_callable(1, doc="beta marker", content_hash="h-b")], [])
 
-        assert not await client.text_search("alpha", limit=5, project="proj"), (
+        assert not await client.text_search("alpha", limit=5, project="proj", view=View.base(["proj"])), (
             "the old FTS document survived the rewrite — searches still match deleted text"
         )
-        assert await client.text_search("beta", limit=5, project="proj")
+        assert await client.text_search("beta", limit=5, project="proj", view=View.base(["proj"]))
 
 
 class TestTheDocumentIsBuiltOnce:
@@ -191,7 +192,7 @@ class TestTheMigration:
             await cur.close()
 
             assert rowids == [node_rowid], f"FTS rowid {rowids} does not match the node's {node_rowid}"
-            assert await c.text_search("gamma", limit=5, project="proj"), (
+            assert await c.text_search("gamma", limit=5, project="proj", view=View.base(["proj"])), (
                 "the rebuild dropped the document instead of re-keying it"
             )
 

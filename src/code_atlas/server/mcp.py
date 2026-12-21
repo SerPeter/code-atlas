@@ -36,6 +36,7 @@ from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
 from code_atlas.graph.client import GraphClient, QueryTimeoutError, VectorDimensionError
+from code_atlas.graph.protocol import View
 from code_atlas.hooks import embeddings_known_ok, main_checkout, read_session_cwd, remember_embeddings_ok
 from code_atlas.indexing.daemon import DaemonManager
 from code_atlas.indexing.orchestrator import StalenessChecker, StalenessInfo, assert_embedding_dimension_matches
@@ -64,6 +65,7 @@ from code_atlas.search.engine import (
     expand_scope,
     filter_raw_records,
     matches_test_pattern,
+    resolve_view,
 )
 from code_atlas.search.engine import hybrid_search as _hybrid_search
 from code_atlas.search.guidance import (
@@ -892,7 +894,7 @@ def _rank_results(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(results, key=_sort_key)
 
 
-async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], *, detail: str) -> None:
+async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], *, detail: str, view: View) -> None:
     """Inject caller/callee stats into *results* dicts in-place.
 
     In ``"full"`` mode, adds ``caller_count``, ``callee_count``, ``callers``
@@ -904,7 +906,7 @@ async def _enrich_with_calls(graph: GraphClient, results: list[dict[str, Any]], 
     uids = [r["uid"] for r in results if "uid" in r]
     if not uids:
         return
-    stats = await graph.batch_call_stats(uids)
+    stats = await graph.batch_call_stats(uids, view=view)
     for r in results:
         uid = r.get("uid", "")
         st = stats.get(uid)
@@ -1029,37 +1031,15 @@ async def _hybrid_embedder(app: AppContext) -> _QueryEmbedder | None:
     return None
 
 
-async def _default_scope_projects(app: AppContext) -> list[str]:
-    """Default project scope: the current project, any monorepo sub-projects, and extra vaults.
-
-    Sub-project entities are stored with ``project_name = '{root}/{sub}'``
-    (orchestrator.py, watcher.py). Without this expansion, a search with no
-    explicit scope/project resolves to the bare root name and silently
-    excludes all sub-project code. ``knowledge.extra_vaults`` projects are
-    always appended too, matching ``_resolve_hybrid_scope``'s explicit-scope
-    branch.
+async def _resolve_view(app: AppContext, project: str = "") -> View:
+    """The view a query reads in: an explicit *project* alone, else the served project's
+    default scope -- itself, its monorepo sub-projects and ``knowledge.extra_vaults``
+    (matching ``_resolve_hybrid_scope``'s explicit-scope branch).
     """
-    root_name = await _served_project(app)
-    extra_vault_names = [v.project_name for v in app.settings.knowledge.extra_vaults]
-    try:
-        project_rows = await app.graph.get_project_status()
-    except Exception as exc:
-        logger.debug("Could not resolve monorepo sub-projects for default scope: {}", exc)
-        result = [root_name]
-        return result + [n for n in extra_vault_names if n not in result]
-
-    all_names: list[str] = []
-    for row in project_rows:
-        node = row.get("n")
-        if node:
-            props = dict(node.items()) if hasattr(node, "items") else node
-            name = props.get("name", "")
-            if name:
-                all_names.append(name)
-
-    siblings = [n for n in all_names if n == root_name or n.startswith(f"{root_name}/")]
-    result = siblings or [root_name]
-    return result + [n for n in extra_vault_names if n not in result]
+    if project:
+        return await resolve_view(app.graph, project, include_subs=False)
+    vaults = [v.project_name for v in app.settings.knowledge.extra_vaults]
+    return await resolve_view(app.graph, await _served_project(app), vaults=vaults)
 
 
 # ---------------------------------------------------------------------------
@@ -1371,7 +1351,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
 
         try:
             # Stage A: Exact matches (uid + exact name) — 1 RTT
-            exact = await app.graph.get_node_exact_matches(name, label, peek)
+            exact = await app.graph.get_node_exact_matches(name, label, peek, view=View())
             seen: dict[str, dict[str, Any]] = {}
             ordered_uids: list[str] = []
             for r in exact:
@@ -1392,7 +1372,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
             # found nothing — otherwise a single exact hit silently hides
             # same-named siblings (e.g. "_catchup" hiding "_catchup_vault").
             if len(seen) < page_end:
-                partial = await app.graph.get_node_partial_matches(name, label, peek)
+                partial = await app.graph.get_node_partial_matches(name, label, peek, view=View())
                 # Deduplicate by uid (keeping highest _match_score), skipping anything Stage A already has
                 partial_best: dict[str, dict[str, Any]] = {}
                 for r in partial:
@@ -1412,7 +1392,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
 
         elapsed = (time.monotonic() - t0) * 1000
         ranked = _rank_results([_compact_node(r, detail=detail) for r in found])
-        await _enrich_with_calls(app.graph, ranked, detail=detail)
+        await _enrich_with_calls(app.graph, ranked, detail=detail, view=View())
         return await _with_staleness(app, _result(ranked, limit=page_end, query_ms=elapsed, total=total))
 
 
@@ -1696,6 +1676,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
             expanded = await expand_context(
                 app.graph,
                 uid,
+                view=View(),
                 include_hierarchy=include_hierarchy,
                 include_calls=include_calls,
                 call_depth=call_depth,
@@ -1768,13 +1749,13 @@ def _register_search_tools(mcp: MCPServer) -> None:
             return {"error": f"Invalid label: {label!r}. Valid labels: {valid}"}
         clamped = _clamp_limit(limit)
         page_end = offset + clamped
-        resolved_projects = [project] if project else await _default_scope_projects(app)
-        resolved_scope = ",".join(resolved_projects)
+        view = await _resolve_view(app, project)
+        resolved_scope = ",".join(view.projects)
 
         t0 = time.monotonic()
         try:
             all_results = await app.graph.text_search(
-                query, label=label, limit=page_end * 3 + 1, projects=resolved_projects
+                query, label=label, limit=page_end * 3 + 1, projects=list(view.projects), view=view
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -1786,7 +1767,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
         has_more = len(all_results) > page_end
         all_results = all_results[offset:page_end]
         compacted = [_compact_node(r, detail=detail) for r in all_results]
-        await _enrich_with_calls(app.graph, compacted, detail=detail)
+        await _enrich_with_calls(app.graph, compacted, detail=detail, view=view)
         return await _with_staleness(
             app, _result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), scope=resolved_scope
         )
@@ -1856,8 +1837,8 @@ def _register_search_tools(mcp: MCPServer) -> None:
             )
         clamped = _clamp_limit(limit)
         page_end = offset + clamped
-        resolved_projects = [project] if project else await _default_scope_projects(app)
-        resolved_scope = ",".join(resolved_projects)
+        view = await _resolve_view(app, project)
+        resolved_scope = ",".join(view.projects)
 
         # Embed the query
         try:
@@ -1868,7 +1849,12 @@ def _register_search_tools(mcp: MCPServer) -> None:
         t0 = time.monotonic()
         try:
             all_results = await app.graph.vector_search(
-                vector, label=label, limit=page_end * 3 + 1, projects=resolved_projects, threshold=threshold
+                vector,
+                label=label,
+                limit=page_end * 3 + 1,
+                projects=list(view.projects),
+                threshold=threshold,
+                view=view,
             )
         except (QueryTimeoutError, VectorDimensionError) as exc:
             return _error(
@@ -1882,7 +1868,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
         has_more = len(all_results) > page_end
         all_results = all_results[offset:page_end]
         compacted = [_compact_node(r, detail=detail) for r in all_results]
-        await _enrich_with_calls(app.graph, compacted, detail=detail)
+        await _enrich_with_calls(app.graph, compacted, detail=detail, view=view)
         return await _with_staleness(
             app, _result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), scope=resolved_scope
         )
@@ -1912,8 +1898,8 @@ def _parse_weights(weights: str) -> tuple[dict[str, float] | None, dict[str, Any
     return parsed, None
 
 
-async def _resolve_hybrid_scope(app: AppContext, scope: str) -> str | None:
-    """Resolve hybrid_search's project scope.
+async def _resolve_hybrid_scope(app: AppContext, scope: str) -> View | None:
+    """Resolve hybrid_search's project scope into the view it searches in.
 
     Default (empty scope) expands to include monorepo sub-projects (stored as
     '{root}/{sub}'); explicit glob/comma scope expands against indexed project names.
@@ -1924,9 +1910,9 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> str | None:
     hybrid_search treats as "no filter at all".
     """
     if not scope:
-        return ",".join(await _default_scope_projects(app))
+        return await _resolve_view(app)
     if "*" not in scope and "," not in scope:
-        return scope
+        return await _resolve_view(app, scope)
 
     project_rows = await app.graph.get_project_status()
     all_project_names = []
@@ -1945,8 +1931,7 @@ async def _resolve_hybrid_scope(app: AppContext, scope: str) -> str | None:
     expanded = expand_scope(scope, all_project_names, always_include)
     if not expanded:
         return None
-    # Pass expanded projects directly — use empty scope and set projects on search calls
-    return ",".join(expanded)
+    return View.base(expanded)
 
 
 def _register_hybrid_tool(mcp: MCPServer) -> None:
@@ -2042,8 +2027,8 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
             valid = ", ".join(m.value for m in SearchMode)
             return _error(f"Invalid mode: {mode!r}. Valid modes: {valid}", code="INVALID_MODE")
 
-        resolved_scope = await _resolve_hybrid_scope(app, scope)
-        if resolved_scope is None:
+        view = await _resolve_hybrid_scope(app, scope)
+        if view is None:
             # scope explicitly matched zero indexed projects — return no
             # results rather than silently searching every project.
             return await _with_staleness(app, _result([], limit=page_end, query_ms=0.0, total=0), scope=scope)
@@ -2057,7 +2042,8 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
                 query=query,
                 search_types=types,
                 limit=page_end + 1,
-                scope=resolved_scope,
+                view=view,
+                scope=",".join(view.projects),
                 weights=weight_dict,
                 exclude_tests=exclude_tests,
                 exclude_stubs=exclude_stubs,
@@ -2119,7 +2105,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
                 )
             serialized.append(entry)
 
-        await _enrich_with_calls(app.graph, serialized, detail=detail)
+        await _enrich_with_calls(app.graph, serialized, detail=detail, view=view)
         return await _with_staleness(
             app, _result(serialized, limit=page_end, query_ms=elapsed, has_more=has_more), scope=scope
         )
@@ -2579,7 +2565,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, analysis, project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                analysis,
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2624,7 +2616,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _generate_diagram(
-                app.graph, type, project_name, path=path, max_nodes=max_nodes, test_patterns=test_patterns
+                app.graph,
+                type,
+                project_name,
+                path=path,
+                max_nodes=max_nodes,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2667,7 +2665,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, "dead_code", project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                "dead_code",
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2701,7 +2705,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, "complexity", project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                "complexity",
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2749,7 +2759,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, "communities", project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                "communities",
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2786,7 +2802,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, "git_signals", project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                "git_signals",
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2836,7 +2858,13 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
             return await _analyze_repo(
-                app.graph, "module_summary", project_name, path=path, limit=clamped, test_patterns=test_patterns
+                app.graph,
+                "module_summary",
+                project_name,
+                path=path,
+                limit=clamped,
+                test_patterns=test_patterns,
+                view=View.base([project_name]),
             )
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
@@ -2880,7 +2908,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return type_error
         depth = _clamp_depth(max_depth)
         try:
-            return await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types)
+            return await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=View())
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2943,6 +2971,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             return await _blast_radius(
                 app.graph,
                 uid,
+                view=View(),
                 direction=direction,
                 max_depth=depth,
                 edge_types=types,

@@ -24,6 +24,7 @@ import pytest
 
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.bench import capture, stub_provider
+from code_atlas.graph.protocol import View
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -115,9 +116,9 @@ class TestEachArmIsAttributed:
             graph = backends.graph
             dimension = 16
             for arm, call in (
-                ("graph", lambda: graph.graph_search(_QUERY, limit=10)),
-                ("bm25", lambda: graph.text_search(_QUERY, limit=10)),
-                ("vector", lambda: graph.vector_search([0.1] * dimension, limit=10)),
+                ("graph", lambda: graph.graph_search(_QUERY, limit=10, view=View())),
+                ("bm25", lambda: graph.text_search(_QUERY, limit=10, view=View())),
+                ("vector", lambda: graph.vector_search([0.1] * dimension, limit=10, view=View())),
             ):
                 cap.clear()
                 before = sum(cap.round_trips().values())
@@ -193,7 +194,7 @@ class TestABrokenIndexIsNotAFastOne:
 
         async with use_backends(settings, with_bus=False) as backends:
             graph = backends.graph
-            healthy = await graph.text_search(_QUERY, limit=10)
+            healthy = await graph.text_search(_QUERY, limit=10, view=View())
             assert healthy, "the corpus does not match the probe query, so the sabotage proves nothing"
 
             # Narrowed rather than ignored: this sabotage is SQLite-specific, and if the
@@ -204,7 +205,7 @@ class TestABrokenIndexIsNotAFastOne:
                 await conn.execute(f"DROP TABLE IF EXISTS {table}")
             await conn.commit()
 
-            broken = await graph.text_search(_QUERY, limit=10)
+            broken = await graph.text_search(_QUERY, limit=10, view=View())
 
         assert broken == [], (
             "dropping every FTS table should make text search return nothing — if it still "

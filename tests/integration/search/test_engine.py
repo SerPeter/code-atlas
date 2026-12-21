@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from code_atlas.graph.protocol import View
 from code_atlas.search.engine import SearchType, hybrid_search
 
 pytestmark = pytest.mark.integration
@@ -59,6 +60,7 @@ class TestHybridSearchIntegration:
             query="get_user",
             search_types=[SearchType.GRAPH],
             limit=10,
+            view=View(),
         )
         assert len(results) >= 2
         uids = [r.uid for r in results]
@@ -75,6 +77,7 @@ class TestHybridSearchIntegration:
             search_types=[SearchType.GRAPH],
             limit=10,
             scope="proj",
+            view=View.base(["proj"]),
         )
         uids = [r.uid for r in results]
         assert "proj:mod.get_user" in uids
@@ -89,6 +92,7 @@ class TestHybridSearchIntegration:
             query="UserService",
             search_types=[SearchType.GRAPH],
             limit=10,
+            view=View(),
         )
         assert len(results) >= 1
         svc = next(r for r in results if r.uid == "proj:mod.UserService")
@@ -107,6 +111,7 @@ class TestHybridSearchIntegration:
             settings=settings.search,
             query="get_user",
             limit=10,
+            view=View(),
         )
         # Should have results from multiple channels
         assert len(results) >= 1
@@ -125,6 +130,7 @@ class TestHybridSearchIntegration:
             settings=settings.search,
             query="get_user",
             limit=10,
+            view=View(),
         )
         # Should still get results from graph and/or bm25
         assert len(results) >= 1
@@ -154,6 +160,7 @@ class TestHybridSearchIntegration:
             query="test_get_user",
             search_types=[SearchType.GRAPH],
             limit=10,
+            view=View(),
         )
         uids = [r.uid for r in results]
         assert "proj:tests.test_mod.test_get_user" not in uids
@@ -167,6 +174,7 @@ class TestHybridSearchIntegration:
             search_types=[SearchType.GRAPH],
             limit=10,
             exclude_tests=False,
+            view=View(),
         )
         uids_with_tests = [r.uid for r in results_with_tests]
         assert "proj:tests.test_mod.test_get_user" in uids_with_tests

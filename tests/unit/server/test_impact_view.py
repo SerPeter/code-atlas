@@ -46,7 +46,7 @@ def _patch_blast(monkeypatch, affected: list[dict[str, Any]], *, total: int | No
     """Patch the analysis and record the kwargs it was called with."""
     seen: dict[str, Any] = {}
 
-    async def _fake(graph, uid, *, direction, max_depth, edge_types, limit, test_patterns):
+    async def _fake(graph, uid, *, direction, max_depth, edge_types, limit, test_patterns, view):
         seen.update(uid=uid, direction=direction, max_depth=max_depth, limit=limit, edge_types=edge_types)
         return {
             "uid": uid,
@@ -194,7 +194,7 @@ class TestResolvedOnly:
 class TestTracePath:
     @staticmethod
     def _patch(monkeypatch, result: dict[str, Any]) -> None:
-        async def _fake(graph, from_uid, to_uid, max_depth=6):
+        async def _fake(graph, from_uid, to_uid, max_depth=6, *, view):
             return result
 
         monkeypatch.setattr("code_atlas.server.analysis.trace_path", _fake)
@@ -299,7 +299,7 @@ class TestModuleImpact:
             evidence={("mid", "root"): "resolved", ("far", "mid"): "structural", ("shaky", "root"): "guessed"},
         )
 
-        async def _fake(graph, project, path, *, test_patterns=()):
+        async def _fake(graph, project, path, *, test_patterns=(), view):
             return module_graph
 
         monkeypatch.setattr("code_atlas.server.analysis.build_module_graph", _fake)
@@ -403,5 +403,5 @@ class _PageGraph(_Graph):
     async def get_project_status(self, project_name=None):
         return [{"n": {"name": "demo", "entity_count": 10}}]
 
-    async def get_structure_overview(self, project, path, limit):
+    async def get_structure_overview(self, project, path, limit, *, view):
         return {"counts": [{"label": "Module", "kind": "module", "cnt": 4}], "largest_modules": [], "packages": []}

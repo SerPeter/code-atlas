@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 from loguru import logger
 
+from code_atlas.graph.protocol import View
 from code_atlas.server.analysis import _DEFAULT_BLAST_EDGE_TYPES
 from code_atlas.server.web.kinds import KINDS, classify
 from code_atlas.server.web.layout import clustered_layout, force_layout
@@ -157,7 +158,9 @@ class ProjectViewService:
         if current is None:
             raise ProjectNotIndexedError(self._project)
 
-        structure = await self._graph.get_structure_overview(self._project, "", _STRUCTURE_LIMIT)
+        structure = await self._graph.get_structure_overview(
+            self._project, "", _STRUCTURE_LIMIT, view=View.base([self._project])
+        )
         label_counts: dict[str, int] = {}
         for row in structure.get("counts", []):
             label = str(row.get("label", ""))
@@ -249,7 +252,9 @@ class ChromeService:
 
     async def _module_count(self) -> int:
         try:
-            structure = await self._graph.get_structure_overview(self._projects[0], "", _STRUCTURE_LIMIT)
+            structure = await self._graph.get_structure_overview(
+                self._projects[0], "", _STRUCTURE_LIMIT, view=View.base([self._projects[0]])
+            )
         except Exception:
             return 0
         return sum(int(row.get("cnt") or 0) for row in structure.get("counts", []) if str(row.get("label")) == "Module")
@@ -384,6 +389,7 @@ class SearchViewService:
             self._embed,
             self._settings,
             query,
+            view=View.base([self._project]),
             limit=limit + 1,
             scope=self._project,
         )
@@ -483,7 +489,7 @@ class SearchViewService:
         """One entity, its neighbourhood, and the evidence behind each edge."""
         from code_atlas.search.engine import expand_context  # noqa: PLC0415
 
-        context = await expand_context(self._graph, uid)
+        context = await expand_context(self._graph, uid, view=View())
         if context is None:
             raise EntityNotFoundError(uid)
 
@@ -582,7 +588,9 @@ class SearchViewService:
         if not file_path:
             return {}
         try:
-            summary = await self._graph.get_module_summary(self._project, file_path, _ENTITY_LIMIT, _EDGE_LIMIT)
+            summary = await self._graph.get_module_summary(
+                self._project, file_path, _ENTITY_LIMIT, _EDGE_LIMIT, view=View.base([self._project])
+            )
         except KeyError, ValueError:
             # A path the summary cannot resolve costs evidence, never the view.
             return {}
@@ -696,7 +704,7 @@ class ArchitectureViewService:
         from code_atlas.server.analysis import fetch_architecture_pairs  # noqa: PLC0415
         from code_atlas.server.architecture import analyse  # noqa: PLC0415
 
-        source = await fetch_architecture_pairs(self._graph, self._project)
+        source = await fetch_architecture_pairs(self._graph, self._project, view=View.base([self._project]))
         edges = sorted(source.pairs)
         nodes = sorted({n for edge in edges for n in edge})
 
@@ -743,7 +751,11 @@ class ArchitectureViewService:
 
         try:
             source = await fetch_architecture_pairs(
-                self._graph, self._project, include_tests=include_tests, include_guessed=include_guessed
+                self._graph,
+                self._project,
+                include_tests=include_tests,
+                include_guessed=include_guessed,
+                view=View.base([self._project]),
             )
         except Exception as exc:
             logger.debug("Architecture view unavailable for {}: {}", self._project, exc)
@@ -1101,7 +1113,9 @@ class MapViewService:
 
         for project in selected:
             try:
-                module_graph = await build_module_graph(self._graph, project, "", test_patterns=self._test_patterns)
+                module_graph = await build_module_graph(
+                    self._graph, project, "", test_patterns=self._test_patterns, view=View.base([project])
+                )
             except Exception as exc:  # the map is the landing page; it may not take it down
                 logger.debug("Map unavailable for {}: {}", project, exc)
                 return _empty_map(
@@ -1131,7 +1145,7 @@ class MapViewService:
             # link is a structural fact; it aggregates onto the module that owns the
             # documented entity.
             try:
-                doc_rows, doc_links = await fetch_doc_modules(self._graph, project)
+                doc_rows, doc_links = await fetch_doc_modules(self._graph, project, view=View.base([project]))
             except Exception as exc:  # docs are additive; their failure is not the map's
                 logger.debug("Doc modules unavailable for {}: {}", project, exc)
                 doc_rows, doc_links = [], []
@@ -1179,7 +1193,7 @@ class MapViewService:
             # aggregates onto its root package, so the map draws one dashed node
             # per library rather than a scatter of loose names.
             try:
-                ext_rows, ext_links = await fetch_external_imports(self._graph, project)
+                ext_rows, ext_links = await fetch_external_imports(self._graph, project, view=View.base([project]))
             except Exception as exc:  # externals are additive; their failure is not the map's
                 logger.debug("External imports unavailable for {}: {}", project, exc)
                 ext_rows, ext_links = [], []
@@ -1227,7 +1241,7 @@ class MapViewService:
         if multi:
             selected_set = set(selected)
             for project in selected:
-                for row in await fetch_first_hop_external(self._graph, project):
+                for row in await fetch_first_hop_external(self._graph, project, view=View.base([project])):
                     to_project = str(row.get("to_project") or "")
                     if to_project not in selected_set:
                         continue
@@ -1419,7 +1433,7 @@ class MapViewService:
         from code_atlas.server.analysis import fetch_entity_graph  # noqa: PLC0415
 
         try:
-            rows, raw_edges = await fetch_entity_graph(self._graph, self._project)
+            rows, raw_edges = await fetch_entity_graph(self._graph, self._project, view=View.base([self._project]))
         except Exception as exc:  # the map may not take the page down
             logger.debug("Entity graph unavailable for {}: {}", self._project, exc)
             return _empty_map(
@@ -1728,7 +1742,9 @@ class MapViewService:
         partition: list[list[str]] = []
         module_paths: dict[str, str] = {}
         try:
-            module_graph = await build_module_graph(self._graph, self._project, "", test_patterns=self._test_patterns)
+            module_graph = await build_module_graph(
+                self._graph, self._project, "", test_patterns=self._test_patterns, view=View.base([self._project])
+            )
             partition = [list(group) for group in module_graph.partition]
             for idx, group in enumerate(partition):
                 for qn in group:
@@ -1778,7 +1794,7 @@ class MapViewService:
         """Every module the entity level can be pointed at — the rail arranges them
         into a file tree, so the list must be complete, not merely the largest."""
         try:
-            overview = await self._graph.get_structure_overview(self._project, "", 500)
+            overview = await self._graph.get_structure_overview(self._project, "", 500, view=View.base([self._project]))
         except Exception:  # the picker is a convenience; its failure is not the view's
             return ()
         return tuple(
@@ -1800,7 +1816,9 @@ class MapViewService:
 
     async def _module_total(self) -> int:
         try:
-            overview = await self._graph.get_structure_overview(self._project, "", _STRUCTURE_LIMIT)
+            overview = await self._graph.get_structure_overview(
+                self._project, "", _STRUCTURE_LIMIT, view=View.base([self._project])
+            )
         except Exception:
             return 0
         return sum(int(r.get("cnt") or 0) for r in overview.get("counts", []) if str(r.get("label")) == "Module")
@@ -2088,7 +2106,9 @@ class ImpactViewService:
                 "backend cannot aggregate. Run against Memgraph."
             )
         try:
-            module_graph = await build_module_graph(self._graph, self._project, "", test_patterns=self._test_patterns)
+            module_graph = await build_module_graph(
+                self._graph, self._project, "", test_patterns=self._test_patterns, view=View.base([self._project])
+            )
         except Exception as exc:
             logger.debug("Impact unavailable for {}: {}", self._project, exc)
             return _impact_unavailable("The module graph could not be built for this project.")
@@ -2211,6 +2231,7 @@ class ImpactViewService:
         result = await blast_radius(
             self._graph,
             uid,
+            view=View(),
             direction=direction,
             max_depth=max_depth,
             edge_types=_DEFAULT_BLAST_EDGE_TYPES,
@@ -2243,7 +2264,7 @@ class ImpactViewService:
         """The shortest path between two entities, hop by hop (JSON contract)."""
         from code_atlas.server.analysis import trace_path  # noqa: PLC0415
 
-        result = await trace_path(self._graph, from_uid, to_uid, max_depth=max_depth)
+        result = await trace_path(self._graph, from_uid, to_uid, max_depth=max_depth, view=View())
         if result.get("error"):
             return TracePathView(from_uid=from_uid, to_uid=to_uid, found=False, error=str(result["error"]))
         if not result.get("found"):

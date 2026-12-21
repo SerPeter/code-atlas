@@ -45,6 +45,7 @@ from code_atlas.graph.client import (
     _test_callable_uids,
     _validate_relationship_routing,
 )
+from code_atlas.graph.protocol import View
 from code_atlas.parsing.ast import ParsedRelationship
 from code_atlas.parsing.languages.config import _MODULE_KINDS as _CONFIG_MODULE_KINDS
 from code_atlas.parsing.languages.containerfile import _STAGE_KIND
@@ -744,7 +745,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.side_effect = [[], []]
 
-        await client.get_dependency_external_counts("code-atlas", "src/foo")
+        await client.get_dependency_external_counts("code-atlas", "src/foo", view=View.base(["code-atlas"]))
 
         ext_pkg_query = client.execute.call_args_list[0][0][0]
         ext_sym_query = client.execute.call_args_list[1][0][0]
@@ -756,7 +757,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.side_effect = [[], [], [], []]
 
-        await client.get_structure_overview("code-atlas", "src/foo", 20)
+        await client.get_structure_overview("code-atlas", "src/foo", 20, view=View.base(["code-atlas"]))
 
         ext_query = client.execute.call_args_list[3][0][0]
         assert "$path" in ext_query
@@ -765,7 +766,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.return_value = []
 
-        await client.get_dead_code_candidates("code-atlas", "")
+        await client.get_dead_code_candidates("code-atlas", "", view=View.base(["code-atlas"]))
 
         query = client.execute.call_args[0][0]
         # "Unused" is not "no CALLS edge": a class is used by being annotated, subclassed
@@ -784,7 +785,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.return_value = []
 
-        await client.get_dead_code_candidates("code-atlas", "")
+        await client.get_dead_code_candidates("code-atlas", "", view=View.base(["code-atlas"]))
 
         query, params = client.execute.call_args[0]
         assert "n.kind IN $code_kinds" in query
@@ -794,7 +795,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.return_value = []
 
-        await client.get_complexity_hotspots("code-atlas", "", 20)
+        await client.get_complexity_hotspots("code-atlas", "", 20, view=View.base(["code-atlas"]))
 
         query = client.execute.call_args[0][0]
         assert "line_end - n.line_start" in query
@@ -804,7 +805,7 @@ class TestAnalysisQueryConstruction:
         client = _client_with_fake_execute(tmp_path)
         client.execute.side_effect = [[], [], []]
 
-        await client.get_git_signals_data("code-atlas", "src/foo", 20, 1)
+        await client.get_git_signals_data("code-atlas", "src/foo", 20, 1, view=View.base(["code-atlas"]))
 
         hotspot_query, hotspot_params = client.execute.call_args_list[0][0]
         assert "git_commit_count" in hotspot_query
@@ -829,7 +830,7 @@ class TestAnalysisQueryConstruction:
             [],
         ]
 
-        await client.get_diagram_module_detail("code-atlas", "pkg/mod", 5)
+        await client.get_diagram_module_detail("code-atlas", "pkg/mod", 5, view=View.base(["code-atlas"]))
 
         methods_query = client.execute.call_args_list[2][0][0]
         inherits_query = client.execute.call_args_list[3][0][0]
@@ -968,7 +969,7 @@ class TestWeightAwareTraversalQueries:
         client = _client_with_fake_execute(tmp_path)
         client.execute.side_effect = [[{"from_exists": True, "to_exists": True}], []]
 
-        await client.trace_path_between("p:a", "p:b", 4, ("CALLS", "IMPORTS"))
+        await client.trace_path_between("p:a", "p:b", 4, ("CALLS", "IMPORTS"), view=View())
 
         query = client.execute.call_args_list[1][0][0]
         # Hop count first, from a BFS bounded by max_depth ...
@@ -982,7 +983,7 @@ class TestWeightAwareTraversalQueries:
         client = _client_with_fake_execute(tmp_path)
         client.execute.side_effect = [[{"from_exists": True, "to_exists": True}], []]
 
-        result = await client.trace_path_between("p:a", "p:b", 4, ("CALLS",))
+        result = await client.trace_path_between("p:a", "p:b", 4, ("CALLS",), view=View())
 
         assert result["found"] is False
         assert result["path_weight"] is None
@@ -1013,7 +1014,7 @@ class TestWeightAwareTraversalQueries:
             ]
         ]
 
-        results = await client.compute_blast_radius("p:a", "in", ("CALLS",), 3)
+        results = await client.compute_blast_radius("p:a", "in", ("CALLS",), 3, view=View())
 
         (query,) = (c[0][0] for c in client.execute.call_args_list)
         assert "*WSHORTEST 3 (r, n | CASE WHEN assert(coalesce(r.weight, 1.0) > 0" in query
@@ -1058,7 +1059,7 @@ class TestWeightAwareTraversalQueries:
             ]
         ]
 
-        results = await client.compute_blast_radius("p:a", "in", ("CALLS",), 3)
+        results = await client.compute_blast_radius("p:a", "in", ("CALLS",), 3, view=View())
 
         assert results[0]["ambiguous_only"] is False
         assert results[0]["test_only"] is False
@@ -1581,6 +1582,9 @@ class TestTheGraphSearchOrdering:
         assert _GRAPH_SEARCH_ORDER.index("coalesce(n.name,'')") < _GRAPH_SEARCH_ORDER.index("n.uid")
 
 
+_BASE = View.base(["code-atlas"])
+
+
 class TestVectorDimensionGuard:
     """Memgraph 3.15 segfaults on a query vector shorter than its index (VectorDimensionError)."""
 
@@ -1594,7 +1598,7 @@ class TestVectorDimensionGuard:
     async def test_a_short_vector_is_never_sent(self, tmp_path):
         client = self._client(tmp_path, [{"index_name": "vec_callable", "dimension": 1536}])
         with pytest.raises(VectorDimensionError, match="768 dimensions but vec_callable holds 1536"):
-            await client.vector_search([0.1] * 768, label="Callable")
+            await client.vector_search([0.1] * 768, label="Callable", view=_BASE)
         client.execute.assert_not_awaited()
 
     async def test_the_index_decides_not_the_configured_dimension(self, tmp_path):
@@ -1602,12 +1606,12 @@ class TestVectorDimensionGuard:
         client = self._client(tmp_path, [{"index_name": "vec_callable", "dimension": 1536}])
         assert client.dimension == 768
         with pytest.raises(VectorDimensionError):
-            await client.vector_search([0.1] * 768, label="Callable")
+            await client.vector_search([0.1] * 768, label="Callable", view=_BASE)
 
     async def test_the_recorded_dimension_is_the_fallback_when_indices_cannot_be_listed(self, tmp_path):
         client = self._client(tmp_path, [], recorded=1536)
         with pytest.raises(VectorDimensionError, match="this graph holds 1536"):
-            await client.vector_search([0.1] * 8)
+            await client.vector_search([0.1] * 8, view=_BASE)
         client.execute.assert_not_awaited()
 
     async def test_a_vector_of_the_right_size_is_sent(self, tmp_path):
@@ -1616,5 +1620,5 @@ class TestVectorDimensionGuard:
             [{"index_name": "vec_callable", "dimension": 4}, {"index_name": "vec_embedchunk", "dimension": 4}],
         )
         client.execute.return_value = []
-        assert await client.vector_search([0.1] * 4, label="Callable") == []
+        assert await client.vector_search([0.1] * 4, label="Callable", view=_BASE) == []
         assert client.execute.await_count == 2

@@ -30,6 +30,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from code_atlas.bench import capture, stub_provider
+from code_atlas.graph.protocol import View
 from code_atlas.search.ratelimit import unpaced
 
 if TYPE_CHECKING:
@@ -119,9 +120,9 @@ class TestEachArmOnMemgraph:
         dimension = indexed.dimension
 
         for arm, call in (
-            ("graph", lambda: indexed.graph_search(_QUERY, limit=10)),
-            ("bm25", lambda: indexed.text_search(_QUERY, limit=10)),
-            ("vector", lambda: indexed.vector_search([0.1] * dimension, limit=10)),
+            ("graph", lambda: indexed.graph_search(_QUERY, limit=10, view=View())),
+            ("bm25", lambda: indexed.text_search(_QUERY, limit=10, view=View())),
+            ("vector", lambda: indexed.vector_search([0.1] * dimension, limit=10, view=View())),
         ):
             cap.clear()
             before = sum(cap.round_trips().values())
@@ -151,7 +152,7 @@ class TestEachArmOnMemgraph:
         cap = capture()
         cap.clear()
         before = sum(cap.round_trips().values())
-        await indexed.text_search(_QUERY, limit=10)
+        await indexed.text_search(_QUERY, limit=10, view=View())
         unlabelled = sum(cap.round_trips().values()) - before
 
         print(f"\nunlabelled BM25 search cost {unlabelled} round-trips")
@@ -171,12 +172,12 @@ class TestEachArmOnMemgraph:
 
         cap.clear()
         before = sum(cap.round_trips().values())
-        await indexed.text_search(_QUERY, limit=10)
+        await indexed.text_search(_QUERY, limit=10, view=View())
         unlabelled = sum(cap.round_trips().values()) - before
 
         cap.clear()
         before = sum(cap.round_trips().values())
-        await indexed.text_search(_QUERY, label="Callable", limit=10)
+        await indexed.text_search(_QUERY, label="Callable", limit=10, view=View())
         labelled = sum(cap.round_trips().values()) - before
 
         print(f"\nBM25 round-trips: unlabelled={unlabelled} labelled={labelled}")

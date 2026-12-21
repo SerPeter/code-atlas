@@ -19,6 +19,7 @@ from code_atlas.graph.client import (
     EmbeddingsPresentError,
     QueryTimeoutError,
 )
+from code_atlas.graph.protocol import View
 from code_atlas.indexing.orchestrator import _check_model_lock
 from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship, parse_file
 from code_atlas.schema import (
@@ -1098,7 +1099,7 @@ async def test_write_and_search_embeddings(graph_client: GraphClient):
     # whatever the index returns, and Memgraph 3.12 keeps handing back deleted nodes — so
     # this test aborted with "Trying to get a property from a deleted object" whenever a
     # churn-heavy suite ran before it, testing the one path no caller uses.
-    records = await graph_client.vector_search(vector, label="Callable", limit=5)
+    records = await graph_client.vector_search(vector, label="Callable", limit=5, view=View())
     assert len(records) >= 1
     assert records[0]["node"]["uid"] == "vec:proj.my_func"
     assert records[0]["similarity"] > 0.9
@@ -1141,7 +1142,9 @@ async def test_vector_search_survives_an_index_full_of_deleted_nodes(graph_clien
         )
         await graph_client.write_embeddings([(uid, live_vector)])
 
-    records = await graph_client.vector_search(vector, label="Callable", limit=2, project="live")
+    records = await graph_client.vector_search(
+        vector, label="Callable", limit=2, project="live", view=View.base(["live"])
+    )
     assert len(records) == 2, f"live rows crowded out by tombstones: got {[r['node']['uid'] for r in records]}"
 
 
@@ -1174,11 +1177,13 @@ async def test_vector_search_scope_filter(graph_client: GraphClient):
     # Through the public API: it owns the scope filter, and the raw procedure returns
     # entries for nodes deleted by earlier tests which crowd the live rows out of a
     # fixed page. Assert on uids rather than a bare count so a foreign row cannot pass.
-    records = await graph_client.vector_search(vector_a, label="Callable", limit=10)
+    records = await graph_client.vector_search(vector_a, label="Callable", limit=10, view=View())
     uids = {r["node"]["uid"] for r in records}
     assert {"alpha:func_a", "beta:func_b"} <= uids
 
-    scoped = await graph_client.vector_search(vector_a, label="Callable", limit=10, project="alpha")
+    scoped = await graph_client.vector_search(
+        vector_a, label="Callable", limit=10, project="alpha", view=View.base(["alpha"])
+    )
     assert [r["node"]["uid"] for r in scoped] == ["alpha:func_a"]
 
 
@@ -1203,10 +1208,14 @@ async def test_vector_search_threshold(graph_client: GraphClient):
         await graph_client.write_embeddings([(uid, vec)])
 
     # Through the public API, which owns the threshold filter.
-    records = await graph_client.vector_search(vector_a, label="Callable", limit=10, project="thresh")
+    records = await graph_client.vector_search(
+        vector_a, label="Callable", limit=10, project="thresh", view=View.base(["thresh"])
+    )
     assert {r["node"]["uid"] for r in records} == {"thresh:near", "thresh:far"}
 
-    high_sim = await graph_client.vector_search(vector_a, label="Callable", limit=10, project="thresh", threshold=0.9)
+    high_sim = await graph_client.vector_search(
+        vector_a, label="Callable", limit=10, project="thresh", threshold=0.9, view=View.base(["thresh"])
+    )
     assert [r["node"]["uid"] for r in high_sim] == ["thresh:near"]
 
 
@@ -1227,7 +1236,7 @@ async def test_text_search_method(graph_client: GraphClient):
         "})"
     )
 
-    results = await graph_client.text_search("search_func")
+    results = await graph_client.text_search("search_func", view=View())
     assert isinstance(results, list)
 
 
@@ -1249,7 +1258,7 @@ async def test_text_search_with_project_filter(graph_client: GraphClient):
             },
         )
 
-    results = await graph_client.text_search("common_func", project="alpha")
+    results = await graph_client.text_search("common_func", project="alpha", view=View.base(["alpha"]))
     assert isinstance(results, list)
     # All returned results (if any) should belong to alpha
     for r in results:
@@ -1274,11 +1283,11 @@ async def test_text_search_escapes_syntax_special_chars(graph_client: GraphClien
     )
 
     for query in ["embed_batch(texts)", "dict[str, Any]", 'unbalanced "quote', "std::vector"]:
-        results = await graph_client.text_search(query, project="bm25esc")
+        results = await graph_client.text_search(query, project="bm25esc", view=View.base(["bm25esc"]))
         assert isinstance(results, list), f"query {query!r} should not raise"
 
     for query in ["embed_batch(texts)", "dict[str, Any]"]:
-        results = await graph_client.text_search(query, project="bm25esc")
+        results = await graph_client.text_search(query, project="bm25esc", view=View.base(["bm25esc"]))
         names = [node.get("name") for r in results if (node := (r.get("node") or r.get("n"))) is not None]
         assert "embed_batch" in names, f"query {query!r} returned no match: {results}"
 
@@ -1301,7 +1310,7 @@ async def test_text_search_finds_route_shaped_queries(graph_client: GraphClient)
     )
 
     for query in ["/users/", "GET /users/", "/users/:id", "users /api/"]:
-        results = await graph_client.text_search(query, project="bm25route")
+        results = await graph_client.text_search(query, project="bm25route", view=View.base(["bm25route"]))
         names = [node.get("name") for r in results if (node := (r.get("node") or r.get("n"))) is not None]
         assert "list_users" in names, f"query {query!r} returned no match: {results}"
 
@@ -3109,7 +3118,9 @@ async def test_the_dependency_report_reads_the_version_off_the_edge(graph_client
     await _seed_importer(graph_client, "test_app", "requests", "loguru")
     await graph_client.update_external_package_versions("test_app", {"pypi/requests": "2.31.0"})
 
-    rows = (await graph_client.get_structure_overview("test_app", "", 20))["external_deps"]
+    rows = (await graph_client.get_structure_overview("test_app", "", 20, view=View.base(["test_app"])))[
+        "external_deps"
+    ]
 
     by_name = {r["package"]: dict(r) for r in rows}
     assert by_name["requests"] == {"package": "requests", "ecosystem": "pypi", "version": "2.31.0", "imported_by": 1}
@@ -3142,7 +3153,9 @@ async def test_another_projects_pin_does_not_leak_into_this_ones_report(graph_cl
         f"CREATE (p)-[:{RelType.DEPENDS_ON} {{version: '2.28.0'}}]->(ep)"
     )
 
-    rows = (await graph_client.get_structure_overview("test_app", "", 20))["external_deps"]
+    rows = (await graph_client.get_structure_overview("test_app", "", 20, view=View.base(["test_app"])))[
+        "external_deps"
+    ]
 
     assert [dict(r) for r in rows] == [
         {"package": "requests", "ecosystem": "pypi", "version": "2.31.0", "imported_by": 1}
@@ -4418,7 +4431,7 @@ async def test_trace_path_prefers_the_higher_weight_route_among_equal_length_pat
     await _weighted_call_graph(graph_client, project)
 
     result = await graph_client.trace_path_between(
-        f"{project}:src.mod.a", f"{project}:src.mod.d", 4, (RelType.CALLS.value,)
+        f"{project}:src.mod.a", f"{project}:src.mod.d", 4, (RelType.CALLS.value,), view=View()
     )
 
     assert result["found"] is True
@@ -4438,7 +4451,9 @@ async def test_blast_radius_scores_paths_and_flags_test_only_callers(graph_clien
 
     entries = {
         e["uid"]: e
-        for e in await graph_client.compute_blast_radius(f"{project}:src.mod.d", "in", (RelType.CALLS.value,), 3)
+        for e in await graph_client.compute_blast_radius(
+            f"{project}:src.mod.d", "in", (RelType.CALLS.value,), 3, view=View()
+        )
     }
 
     prod = entries[f"{project}:src.mod.b"]
@@ -4495,7 +4510,7 @@ async def test_weighted_leiden_projects_numeric_calls_weights(graph_client: Grap
         assert not isinstance(weight, bool)
         assert weight > 0
 
-    result = await _analyze_communities(graph_client, project, "", 10)
+    result = await _analyze_communities(graph_client, project, "", 10, view=View.base([project]))
 
     assert "error" not in result, result.get("error")
     assert result["analysis"] == "communities"
@@ -5688,7 +5703,7 @@ async def test_the_cited_document_reaches_the_citing_entity_through_get_linked_d
     await graph_client.upsert_file_entities(project, "src/mod.py", [citing], [])
     await graph_client.resolve_citations(project, {citing.qualified_name: citing.citations})
 
-    docs = await graph_client.get_linked_docs(citing.qualified_name, "", 10)
+    docs = await graph_client.get_linked_docs(citing.qualified_name, "", 10, view=View())
 
     assert [(d["node"]["uid"], d["link_type"]) for d in docs] == [(adr.qualified_name, "citation")]
 
@@ -5705,7 +5720,7 @@ async def test_the_citation_reaches_the_module_summary_the_right_way_round(graph
     await graph_client.upsert_file_entities(project, "src/mod.py", [citing], [])
     await graph_client.resolve_citations(project, {citing.qualified_name: citing.citations})
 
-    summary = await graph_client.get_module_summary(project, "src/", 100, 100)
+    summary = await graph_client.get_module_summary(project, "src/", 100, 100, view=View.base([project]))
 
     # qualified_name is the uid without its project prefix.
     assert [(d["doc_qn"], d["to_qn"], d["link_type"]) for d in summary["docs"]] == [
@@ -6037,7 +6052,7 @@ async def test_env_var_is_findable_by_a_project_scoped_text_search(graph_client:
     await graph_client.upsert_file_entities(project, "src/conf.py", [reader], [])
     await graph_client.resolve_config_refs(project, [_env_ref(reader.qualified_name, "DATABASE_URL")])
 
-    hits = await graph_client.text_search("DATABASE_URL", project=project)
+    hits = await graph_client.text_search("DATABASE_URL", project=project, view=View.base([project]))
 
     assert "env/DATABASE_URL" in {h["node"].get("uid") for h in hits}
 
@@ -7604,7 +7619,7 @@ async def test_a_chunk_hit_is_returned_as_its_parent(graph_client: GraphClient):
     """A chunk is a second vector for a node, not a result of its own."""
     on_chunk = await _seed_chunked_callable(graph_client)
 
-    results = await graph_client.vector_search(on_chunk, limit=10)
+    results = await graph_client.vector_search(on_chunk, limit=10, view=View())
 
     uids = [r["node"]["uid"] for r in results]
     assert "test:big.fn" in uids
@@ -7615,7 +7630,7 @@ async def test_a_node_matched_twice_is_returned_once_at_its_best_score(graph_cli
     """Summing or averaging would make rank depend on how the splitter happened to cut."""
     on_chunk = await _seed_chunked_callable(graph_client)
 
-    results = await graph_client.vector_search(on_chunk, limit=10)
+    results = await graph_client.vector_search(on_chunk, limit=10, view=View())
 
     matched = [r for r in results if r["node"]["uid"] == "test:big.fn"]
     assert len(matched) == 1
@@ -7780,8 +7795,8 @@ async def test_analysis_queries_never_see_an_embed_chunk(graph_client: GraphClie
     """
     await _seed_chunked_callable(graph_client)
 
-    structure = await graph_client.get_structure_overview("test", "", 50)
-    centrality = await graph_client.get_centrality_data("test", "", 50)
+    structure = await graph_client.get_structure_overview("test", "", 50, view=View.base(["test"]))
+    centrality = await graph_client.get_centrality_data("test", "", 50, view=View.base(["test"]))
 
     assert NodeLabel.EMBED_CHUNK.value not in {r["label"] for r in structure["counts"]}
     assert NodeLabel.EMBED_CHUNK.value not in {r["label"] for r in centrality["leaves"]}
@@ -7803,7 +7818,7 @@ async def test_a_label_scoped_search_still_finds_a_chunk(graph_client: GraphClie
     label="Callable" find only the head of every long function."""
     on_chunk = await _seed_chunked_callable(graph_client)
 
-    results = await graph_client.vector_search(on_chunk, label="Callable", limit=10)
+    results = await graph_client.vector_search(on_chunk, label="Callable", limit=10, view=View())
 
     assert [r["node"]["uid"] for r in results] == ["test:big.fn"]
     assert results[0]["similarity"] > 0.9
@@ -7813,7 +7828,7 @@ async def test_a_label_scope_still_excludes_other_labels(graph_client: GraphClie
     """Guards the guard: resolving chunks must not smuggle the parent past the scope."""
     on_chunk = await _seed_chunked_callable(graph_client)
 
-    assert await graph_client.vector_search(on_chunk, label="Note", limit=10) == []
+    assert await graph_client.vector_search(on_chunk, label="Note", limit=10, view=View()) == []
 
 
 async def test_a_chunk_vector_can_be_copied_by_dedup(graph_client: GraphClient):
@@ -7890,7 +7905,7 @@ async def test_a_chunk_hit_reports_which_part_matched(graph_client: GraphClient)
         model="test-model",
     )
 
-    results = await graph_client.vector_search(on_chunk, limit=5)
+    results = await graph_client.vector_search(on_chunk, limit=5, view=View())
 
     hit = next(r for r in results if r["node"]["uid"] == "test:big.fn")
     assert hit["matched_chunk"]["chunk_index"] == 2
@@ -7909,7 +7924,7 @@ async def test_a_node_that_matched_itself_reports_no_chunk(graph_client: GraphCl
         {"v": vec},
     )
 
-    results = await graph_client.vector_search(vec, limit=5)
+    results = await graph_client.vector_search(vec, limit=5, view=View())
 
     hit = next(r for r in results if r["node"]["uid"] == "test:plain")
     assert not hit.get("matched_chunk")
@@ -8264,19 +8279,19 @@ async def test_uid_only_lookups_never_scan_the_whole_graph(graph_client: GraphCl
     await graph_client.write_embed_hashes([(a, "h")])
     await graph_client.write_embed_lines([(a, ["l"])])
     await graph_client.write_embeddings_and_hashes([(a, [0.0], "h")])
-    await graph_client.batch_call_stats([a])
-    await graph_client.node_exists(a)
-    await graph_client.trace_path_between(a, b, 3, (RelType.CALLS.value,))
-    await graph_client.trace_path_between(a, a, 3, (RelType.CALLS.value,))
-    await graph_client.compute_blast_radius(a, "out", (RelType.CALLS.value,), 2)
-    await graph_client.get_diagram_module_detail("test", "pkg/mod.py", 10)
-    await graph_client.get_entity_by_uid(a)
-    await graph_client.get_defining_parent(a)
-    await graph_client.get_sibling_entities(a, 5)
-    await graph_client.get_package_docstring(a)
-    await graph_client.get_callers(a, "", 2, 10)
-    await graph_client.get_callees(a, "", 2, 10)
-    await graph_client.get_linked_docs(a, "", 10)
+    await graph_client.batch_call_stats([a], view=View())
+    await graph_client.node_exists(a, view=View())
+    await graph_client.trace_path_between(a, b, 3, (RelType.CALLS.value,), view=View())
+    await graph_client.trace_path_between(a, a, 3, (RelType.CALLS.value,), view=View())
+    await graph_client.compute_blast_radius(a, "out", (RelType.CALLS.value,), 2, view=View())
+    await graph_client.get_diagram_module_detail("test", "pkg/mod.py", 10, view=View.base(["test"]))
+    await graph_client.get_entity_by_uid(a, view=View())
+    await graph_client.get_defining_parent(a, view=View())
+    await graph_client.get_sibling_entities(a, 5, view=View())
+    await graph_client.get_package_docstring(a, view=View())
+    await graph_client.get_callers(a, "", 2, 10, view=View())
+    await graph_client.get_callees(a, "", 2, 10, view=View())
+    await graph_client.get_linked_docs(a, "", 10, view=View())
     await graph_client._batch_delete_entities({"": [a]})
     # No observed label for either endpoint: a batch's own citations always arrive this way.
     await graph_client._write_labelled_edges(
@@ -8319,7 +8334,7 @@ async def test_get_node_finds_a_uid_through_the_marker_index(graph_client: Graph
 
     graph_client._execute_inner = record_read  # ty: ignore[invalid-assignment]
     try:
-        await graph_client.get_node_exact_matches("test:x", "", 5)
+        await graph_client.get_node_exact_matches("test:x", "", 5, view=View())
     finally:
         del graph_client._execute_inner
     uid_branch = recorded[0].split("UNION ALL")[0]
@@ -8390,7 +8405,7 @@ async def test_dead_code_candidates_plan_one_project_scan_per_label(
         return await real_read(query, params)
 
     monkeypatch.setattr(graph_client, "_execute_inner", record_read)
-    rows = await graph_client.get_dead_code_candidates("test", "")
+    rows = await graph_client.get_dead_code_candidates("test", "", view=View.base(["test"]))
     monkeypatch.undo()
 
     assert [r["qn"] for r in rows] == ["m.Gone", "m.dead"], "ordered by file, then line, across both labels"

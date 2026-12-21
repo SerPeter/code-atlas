@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, cast
 import pytest
 from litestar.testing import TestClient
 
+from code_atlas.graph.protocol import View
 from code_atlas.server.web.app import create_app
 from code_atlas.server.web.services import (
     ArchitectureViewService,
@@ -77,11 +78,13 @@ class FakeGraph:
         # indexed" — while every test here passed.
         return [{"n": p} for p in self._projects]
 
-    async def get_structure_overview(self, project: str, path: str, limit: int) -> dict[str, list[dict[str, Any]]]:
+    async def get_structure_overview(
+        self, project: str, path: str, limit: int, *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
         return {"counts": self._counts, "largest_modules": [], "packages": []}
 
     async def get_module_summary(
-        self, project: str, path: str, limit: int, edge_limit: int
+        self, project: str, path: str, limit: int, edge_limit: int, *, view: View
     ) -> dict[str, list[dict[str, Any]]]:
         # Shapes match the real backends: every edge row carries a decoded `props`
         # dict, which is where ADR-0028's evidence lives.
@@ -136,7 +139,7 @@ class FakeGraph:
         )
         return self
 
-    async def get_module_import_edges(self, project: str, path: str) -> dict[str, list[dict[str, Any]]]:
+    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
         return {
             "direct": [{"from_mod": a, "to_mod": b} for a, b in self._imports] + self.extra_import_rows,
             "indirect": [],
@@ -155,7 +158,7 @@ def _route_architecture_pairs(monkeypatch):
 
     real = analysis.fetch_architecture_pairs
 
-    async def fake(graph, project, *, include_tests=False, include_guessed=False, test_patterns=()):
+    async def fake(graph, project, *, include_tests=False, include_guessed=False, test_patterns=(), view):
         if isinstance(graph, FakeGraph):
             # The real pipeline first — tests that patch build_module_graph get it
             # honoured. A bare FakeGraph cannot serve the module-graph reads and
@@ -167,9 +170,10 @@ def _route_architecture_pairs(monkeypatch):
                     include_tests=include_tests,
                     include_guessed=include_guessed,
                     test_patterns=test_patterns,
+                    view=view,
                 )
             except Exception:
-                raw = await graph.get_module_import_edges(project, "")
+                raw = await graph.get_module_import_edges(project, "", view=view)
                 pairs = {
                     (str(r.get("from_mod")), str(r.get("to_mod"))): "structural"
                     for r in raw.get("direct", [])
@@ -183,7 +187,12 @@ def _route_architecture_pairs(monkeypatch):
                     excluded_guessed_pairs=0,
                 )
         return await real(
-            graph, project, include_tests=include_tests, include_guessed=include_guessed, test_patterns=test_patterns
+            graph,
+            project,
+            include_tests=include_tests,
+            include_guessed=include_guessed,
+            test_patterns=test_patterns,
+            view=view,
         )
 
     monkeypatch.setattr(analysis, "fetch_architecture_pairs", fake)
@@ -637,7 +646,7 @@ class TestArchitecturePopulation:
             },
         )
 
-        async def _fake(graph, project, path, *, test_patterns=()):
+        async def _fake(graph, project, path, *, test_patterns=(), view):
             return mg
 
         monkeypatch.setattr("code_atlas.server.analysis.build_module_graph", _fake)
@@ -646,7 +655,7 @@ class TestArchitecturePopulation:
         from code_atlas.server.analysis import fetch_architecture_pairs
 
         self._patch_graph(monkeypatch)
-        source = await fetch_architecture_pairs(cast("GraphBackend", object()), "demo")
+        source = await fetch_architecture_pairs(cast("GraphBackend", object()), "demo", view=View.base(["demo"]))
 
         assert set(source.pairs) == {("app.web", "app.core")}
         assert source.excluded_test_modules == 1
@@ -657,10 +666,14 @@ class TestArchitecturePopulation:
         from code_atlas.server.analysis import fetch_architecture_pairs
 
         self._patch_graph(monkeypatch)
-        with_tests = await fetch_architecture_pairs(cast("GraphBackend", object()), "demo", include_tests=True)
+        with_tests = await fetch_architecture_pairs(
+            cast("GraphBackend", object()), "demo", include_tests=True, view=View.base(["demo"])
+        )
         assert ("tests.test_core", "app.core") in with_tests.pairs
 
-        with_guessed = await fetch_architecture_pairs(cast("GraphBackend", object()), "demo", include_guessed=True)
+        with_guessed = await fetch_architecture_pairs(
+            cast("GraphBackend", object()), "demo", include_guessed=True, view=View.base(["demo"])
+        )
         assert ("app.core", "app.util") in with_guessed.pairs
         assert with_guessed.excluded_guessed_pairs == 0
 
@@ -765,7 +778,7 @@ class TestArchitectureEndpoint:
             evidence=dict.fromkeys(imports, "structural"),
         )
 
-        async def _fake(graph, project, path, *, test_patterns=()):
+        async def _fake(graph, project, path, *, test_patterns=(), view):
             return module_graph
 
         monkeypatch.setattr("code_atlas.server.analysis.build_module_graph", _fake)
