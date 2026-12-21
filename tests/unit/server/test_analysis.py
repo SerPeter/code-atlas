@@ -976,6 +976,12 @@ def _path_of(qn: str) -> str:
     return qn.replace(".", "/") + ".py"
 
 
+def _import_row(from_mod: str, to_mod: str) -> dict[str, str]:
+    """An import record as ``get_module_import_edges`` returns it: the module graph joins it to
+    its modules by path, since a qualified name can name two modules."""
+    return {"from_mod": from_mod, "to_mod": to_mod, "from_path": _path_of(from_mod), "to_path": _path_of(to_mod)}
+
+
 def _clique(qns: list[str], weight: float) -> list[dict[str, Any]]:
     """CALLS rows joining every pair in *qns* (one direction) at *weight*."""
     return [_call_row(_path_of(a), _path_of(b), weight) for i, a in enumerate(qns) for b in qns[i + 1 :]]
@@ -1075,7 +1081,7 @@ async def test_communities_fold_reciprocal_and_import_edges_into_one_module_pair
         _call_row(_path_of("pkg.a"), _path_of("pkg.b"), 3.0),
         _call_row(_path_of("pkg.b"), _path_of("pkg.a"), 2.0),
     ]
-    graph = _community_graph(modules, calls, direct=[{"from_mod": "pkg.a", "to_mod": "pkg.b"}])
+    graph = _community_graph(modules, calls, direct=[_import_row("pkg.a", "pkg.b")])
 
     result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
@@ -1092,7 +1098,7 @@ async def test_communities_include_module_to_module_imports_without_any_calls():
     of a hub through every shared symbol.
     """
     modules = [_mod_row("pkg.a"), _mod_row("pkg.b")]
-    graph = _community_graph(modules, indirect=[{"from_mod": "pkg.a", "to_mod": "pkg.b"}])
+    graph = _community_graph(modules, indirect=[_import_row("pkg.a", "pkg.b")])
 
     result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
 
@@ -1107,7 +1113,7 @@ async def test_communities_ignore_import_edges_pointing_out_of_scope():
     not conjure a phantom node into the clustered graph."""
     graph = _community_graph(
         [_mod_row("pkg.a"), _mod_row("pkg.b")],
-        direct=[{"from_mod": "pkg.a", "to_mod": "other.z"}, {"from_mod": "pkg.a", "to_mod": "pkg.b"}],
+        direct=[_import_row("pkg.a", "other.z"), _import_row("pkg.a", "pkg.b")],
     )
 
     result = await analyze_repo(graph, "communities", "proj", view=View.base(["proj"]))
@@ -2248,3 +2254,28 @@ async def test_module_summary_sqlite_backend_reports_not_found(tmp_path):
         result = await analyze_repo(client, "module_summary", "proj", path="nope/", view=View.base(["proj"]))
 
         assert result["code"] == "NOT_FOUND"
+
+
+def test_edge_annotation_keeps_overlay_bookkeeping_quiet():
+    """An overlay edge's ``view``/``retarget`` say which worktree wrote it, nothing about the edge."""
+    from code_atlas.server.analysis import _edge_annotation
+
+    assert _edge_annotation({"view": "proj@br", "retarget": True}) == ""
+    assert _edge_annotation({"view": "proj@br", "confidence": "ambiguous"}) == "[confidence=ambiguous]"
+
+
+async def test_an_overlay_project_records_no_architecture_snapshot():
+    """Plan G11: an overlay's numbers would be its base's plus a diff, read physically."""
+    from unittest.mock import patch
+
+    from code_atlas.indexing.orchestrator import _record_architecture_snapshot
+
+    graph = MagicMock()
+    graph.get_view_inputs = AsyncMock(return_value={"mode": "overlay", "base_project": "proj"})
+    with patch("code_atlas.server.analysis.fetch_architecture_pairs", AsyncMock()) as fetch:
+        await _record_architecture_snapshot(graph, "proj@br", "abc123", {})
+    fetch.assert_not_awaited()
+    graph.get_view_inputs.return_value = {"mode": "full"}
+    with patch("code_atlas.server.analysis.fetch_architecture_pairs", AsyncMock()) as fetch:
+        await _record_architecture_snapshot(graph, "proj", "abc123", {})
+    fetch.assert_awaited_once()

@@ -638,6 +638,115 @@ def _view_params(view: View) -> dict[str, Any]:
     return {} if view.is_plain else view.params()
 
 
+def reads_one_project(project: str, view: View) -> bool:
+    """An analysis read sends today's text: a plain view over *project* alone (plan D2)."""
+    return view.is_plain and set(view.code_projects) <= {project}
+
+
+@dataclass(frozen=True)
+class AnalysisScope:
+    """How an analysis read (``analyze_repo``, ``generate_diagram``, the web map) reads when it
+    cannot send today's single-project text (``reads_one_project``): over ``View.code_projects``
+    -- one checkout's own project and its bases (plan C8) -- and, in a view that filters,
+    through the view's predicates.
+
+    The projects are UNWOUND, one ``{project_name: cp}`` anchor per project, so every anchor
+    keeps its label+project_name index seek; ``cps`` is the same list, for the far end of an
+    edge. The view prelude binds ``m`` (the shadow map), so a Module in these texts is ``mo``.
+
+    A read whose projects sit in different directories (``dirs``: a monorepo root with its
+    sub-projects, narrowed by ``narrow_for_analysis``) also binds ``pd``, project -> the prefix
+    its file paths are shown with, and matches and returns every path through ``at``. Without
+    one, every text is the single-directory text.
+    """
+
+    view: View
+    project: str
+
+    @property
+    def dirs(self) -> bool:
+        """Some read project's files are shown under a directory prefix."""
+        return any(self.view.code_dirs.get(p) for p in self.view.code_projects)
+
+    @property
+    def several(self) -> bool:
+        """The read spans several checkouts, so neither a path nor a qualified name names one
+        module: rows that are joined in Python carry their project."""
+        return len(self.view.checkouts) > 1
+
+    def at(self, var: str) -> str:
+        """*var*'s file path as the analysis shows it and matches ``$path`` against: relative to
+        the analysed directory. A node outside the read projects keeps its stored path, and a
+        null path stays null."""
+        if not self.dirs:
+            return f"{var}.file_path"
+        return f"(coalesce(pd[{var}.project_name], '') + {var}.file_path)"
+
+    def project_of(self, var: str, column: str) -> str:
+        """``, {var}.project_name AS {column}`` when ``several``; nothing otherwise."""
+        return f", {var}.project_name AS {column}" if self.several else ""
+
+    @property
+    def _bind(self) -> str:
+        return ", $code_dirs AS pd" if self.dirs else ""
+
+    @property
+    def pre(self) -> str:
+        """Everything before the first MATCH: the prelude, then the anchor's UNWIND."""
+        head = f"{_VIEW_PRELUDE}, " if not self.view.is_plain else "WITH "
+        return f"{head}$code_projects AS cps{self._bind} UNWIND cps AS cp "
+
+    @property
+    def pre_any(self) -> str:
+        """``pre`` without the UNWIND, for a read with a label disjunction on either end: it
+        matches ``n.project_name IN cps``. Memgraph 3.15 plans ``UNWIND cps AS cp MATCH (n
+        {project_name: cp}) WHERE (n:A OR n:B) AND <property filter>`` as a Union of label scans
+        under a Distinct on ``n`` alone, which drops every project's rows after the first. On the
+        far end of an UNWIND-anchored edge the same Union is one planner choice away, so no
+        disjunction sits under an UNWIND at all."""
+        head = f"{_VIEW_PRELUDE}, " if not self.view.is_plain else "WITH "
+        return f"{head}$code_projects AS cps{self._bind} "
+
+    @property
+    def pre_uid(self) -> str:
+        """The prelude alone, for a read anchored on a uid rather than on the projects."""
+        return "" if self.view.is_plain else f"{_VIEW_PRELUDE} "
+
+    @property
+    def carry(self) -> str:
+        """The bound names a ``WITH`` must pass on for the predicates after it."""
+        names = ", cps" if self.view.is_plain else ", m, ps, v, h, cps"
+        return f"{names}, pd" if self.dirs else names
+
+    def node(self, *variables: str) -> str:
+        """`` AND`` the node predicate for each of *variables*; nothing in a plain view."""
+        if self.view.is_plain:
+            return ""
+        return "".join(f" AND {_node_ok(var)}" for var in variables)
+
+    def edge(self, *variables: str) -> str:
+        """`` AND`` the edge predicate for each of *variables*. Only an overlay view admits an
+        ``OVL_`` type at all, so no other view needs it."""
+        if not self.view.is_overlay:
+            return ""
+        return "".join(f" AND {_edge_ok(var)}" for var in variables)
+
+    def params(self, params: dict[str, Any]) -> dict[str, Any]:
+        scoped = {**params, "code_projects": list(self.view.code_projects) or [self.project], **_view_params(self.view)}
+        if self.dirs:
+            scoped["code_dirs"] = {p: f"{d}/" for p in self.view.code_projects if (d := self.view.code_dirs.get(p))}
+        return scoped
+
+
+def base_type_of(rvar: str, view: View) -> str:
+    """``type(rvar)`` as its base type, in Cypher: an ``OVL_CALLS`` edge reads as CALLS to
+    everyone given the answer, already where ORDER BY and LIMIT see it (ADR-0057). Only an
+    overlay view reaches an ``OVL_`` edge, so any other reads ``type(rvar)`` as it is."""
+    if not view.is_overlay:
+        return f"type({rvar})"
+    return f"CASE WHEN type({rvar}) STARTS WITH 'OVL_' THEN substring(type({rvar}), 4) ELSE type({rvar}) END"
+
+
 def _row_visible(record: dict[str, Any], view: View) -> bool:
     """``View.visible`` for a search row, after chunk resolution."""
     node = record.get("node") or record.get("n")
@@ -6448,13 +6557,60 @@ class GraphClient:
         path: str,
         limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
         """Entity counts, package breakdown, largest modules, external deps —
         ``analyze_repo(analysis="structure")``.
         """
+        contains = view_types([RelType.CONTAINS], view)
+        defines = view_types([RelType.DEFINES], view)
+        imports = view_types([RelType.IMPORTS], view)
+        depends = view_types([RelType.DEPENDS_ON], view)
         params: dict[str, Any] = {"project": project, "path": path}
         pa = " AND n.file_path STARTS WITH $path" if path else ""
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa_n = f" AND {s.at('n')} STARTS WITH $path" if path else ""
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
+            pa_src = f" AND {s.at('src')} STARTS WITH $path" if path else ""
+            scoped = s.params(params)
+            return {
+                "counts": await self.execute(
+                    f"{s.pre}MATCH (n:{NodeLabel.ENTITY} {{project_name: cp}}) WHERE NOT n:Project{pa_n}{s.node('n')} "
+                    f"RETURN {primary_label_expr('n')} AS label, n.kind AS kind, count(n) AS cnt ORDER BY cnt DESC",
+                    scoped,
+                ),
+                "packages": await self.execute(
+                    f"{s.pre}MATCH (pkg:Package {{project_name: cp}})-[r:{contains}]->(mo:Module) "
+                    f"WHERE true{pa_mo}{s.node('pkg', 'mo')}{s.edge('r')} "
+                    "RETURN pkg.name AS package, pkg.qualified_name AS qn, count(mo) AS modules "
+                    f"ORDER BY modules DESC LIMIT {limit}",
+                    scoped,
+                ),
+                "largest_modules": await self.execute(
+                    f"{s.pre}MATCH (mo:Module {{project_name: cp}})-[r:{defines}]->(e) "
+                    f"WHERE true{pa_mo}{s.node('mo', 'e')}{s.edge('r')} "
+                    f"RETURN mo.name AS module, mo.qualified_name AS qn, {s.at('mo')} AS file_path, "
+                    f"count(e) AS entities ORDER BY entities DESC LIMIT {limit}",
+                    scoped,
+                ),
+                # A package's version is the asking checkout's own statement when it makes one
+                # (an overlay that restated its manifest), else the statement of the project
+                # owning the package node. A Project node has no file_path, so the shadow set
+                # cannot decide this (plan G6/G17).
+                "external_deps": await self.execute(
+                    f"{s.pre}MATCH (ep:ExternalPackage {{project_name: cp}}) WHERE true{s.node('ep')} "
+                    f"OPTIONAL MATCH (ep)<-[r:{imports}]-(src) WHERE true{pa_src}{s.node('src')}{s.edge('r')} "
+                    f"WITH ep, count(src) AS imported_by{s.carry} "
+                    f"OPTIONAL MATCH (:Project {{uid: $project}})-[od:{depends}]->(ep) WHERE true{s.edge('od')} "
+                    f"OPTIONAL MATCH (owner:Project)-[bd:{depends}]->(ep) "
+                    f"WHERE owner.uid = ep.project_name{s.edge('bd')} "
+                    "RETURN ep.name AS package, ep.ecosystem AS ecosystem, "
+                    "coalesce(od.version, bd.version) AS version, imported_by "
+                    f"ORDER BY imported_by DESC LIMIT {limit}",
+                    scoped,
+                ),
+            }
         counts_raw = await self.execute(
             # :Entity, not a bare match: what follows is a blocklist, and an EmbedChunk
             # passes every clause of it. The marker sits on exactly the nodes that are
@@ -6468,7 +6624,7 @@ class GraphClient:
         )
         pa_m = " WHERE m.file_path STARTS WITH $path" if path else ""
         pkg_raw = await self.execute(
-            "MATCH (pkg:Package {project_name: $project})-[:CONTAINS]->(m:Module)"
+            f"MATCH (pkg:Package {{project_name: $project}})-[:{contains}]->(m:Module)"
             f"{pa_m} "
             "RETURN pkg.name AS package, pkg.qualified_name AS qn, count(m) AS modules "
             f"ORDER BY modules DESC LIMIT {limit}",
@@ -6476,7 +6632,7 @@ class GraphClient:
         )
         lm_w = " WHERE m.file_path STARTS WITH $path" if path else ""
         largest_raw = await self.execute(
-            "MATCH (m:Module {project_name: $project})-[:DEFINES]->(e)"
+            f"MATCH (m:Module {{project_name: $project}})-[:{defines}]->(e)"
             f"{lm_w} "
             "RETURN m.name AS module, m.qualified_name AS qn, m.file_path AS file_path, "
             f"count(e) AS entities ORDER BY entities DESC LIMIT {limit}",
@@ -6485,7 +6641,7 @@ class GraphClient:
         ext_w = " WHERE src IS NULL OR src.file_path STARTS WITH $path" if path else ""
         ext_raw = await self.execute(
             "MATCH (ep:ExternalPackage {project_name: $project}) "
-            "OPTIONAL MATCH (ep)<-[:IMPORTS]-(src) "
+            f"OPTIONAL MATCH (ep)<-[:{imports}]-(src) "
             f"{ext_w} "
             # The version moved onto the dependency edge in v18. OPTIONAL, and appended
             # after the importer filter rather than replacing it: most ExternalPackages
@@ -6493,7 +6649,7 @@ class GraphClient:
             # imported but undeclared), and a plain MATCH would silently shrink the
             # report to only the packages someone pinned. A missing edge yields a null
             # version, which is exactly what a missing ep.version yielded before.
-            "OPTIONAL MATCH (:Project {uid: $project})-[dep:DEPENDS_ON]->(ep) "
+            f"OPTIONAL MATCH (:Project {{uid: $project}})-[dep:{depends}]->(ep) "
             "RETURN ep.name AS package, ep.ecosystem AS ecosystem, dep.version AS version, count(src) AS imported_by "
             f"ORDER BY imported_by DESC LIMIT {limit}",
             params,
@@ -6506,69 +6662,132 @@ class GraphClient:
         path: str,
         limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
-        """Hub entities, hub modules, and leaf entities — ``analyze_repo(analysis="centrality")``."""
+        """Hub entities, hub modules, and leaf entities — ``analyze_repo(analysis="centrality")``.
+        In an overlay view an ``OVL_`` edge counts as the edge it overlays."""
+        refs = view_types([RelType.IMPORTS, RelType.INHERITS, RelType.CALLS], view)
+        imports = view_types([RelType.IMPORTS], view)
+        # `type(r) = 'IMPORTS'` in a plain view, so its text stays today's.
+        sums = ", ".join(
+            f"sum(CASE WHEN {view_type_is('r', repr(rel.value), view)} THEN 1 ELSE 0 END) AS {column}"
+            for rel, column in (
+                (RelType.IMPORTS, "imported_by"),
+                (RelType.INHERITS, "inherited_by"),
+                (RelType.CALLS, "called_by"),
+            )
+        )
         params: dict[str, Any] = {"project": project, "path": path}
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
-        hubs_raw = await self.execute(
-            "MATCH (n {project_name: $project})<-[r:IMPORTS|INHERITS|CALLS]-(src) "
-            f"WHERE NOT n:ExternalPackage AND NOT n:ExternalSymbol{pa} "
+        s = None if reads_one_project(project, view) else AnalysisScope(view, project)
+        n_path = s.at("n") if s else "n.file_path"
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
+        hub_columns = (
             f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            "n.kind AS kind, n.file_path AS file_path, "
-            "count(r) AS in_degree, "
-            "sum(CASE WHEN type(r) = 'IMPORTS' THEN 1 ELSE 0 END) AS imported_by, "
-            "sum(CASE WHEN type(r) = 'INHERITS' THEN 1 ELSE 0 END) AS inherited_by, "
-            "sum(CASE WHEN type(r) = 'CALLS' THEN 1 ELSE 0 END) AS called_by "
-            f"ORDER BY in_degree DESC LIMIT {limit}",
+            f"n.kind AS kind, {n_path} AS file_path, "
+            f"count(r) AS in_degree, {sums} "
+            f"ORDER BY in_degree DESC LIMIT {limit}"
+        )
+        # EnvVar/ResourceFile can never receive IMPORTS/INHERITS/CALLS, so
+        # a label-only filter would report every one of them as a leaf.
+        leaf_labels = (
+            "WHERE NOT n:Project AND NOT n:Package "
+            f"AND NOT n:ExternalPackage AND NOT n:ExternalSymbol{pa} "
+            "AND NOT n:EnvVar AND NOT n:ResourceFile "
+        )
+        leaf_columns = (
+            f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
+            f"n.kind AS kind, {n_path} AS file_path LIMIT {limit}"
+        )
+        if s is not None:
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
+            scoped = s.params(params)
+            return {
+                "hubs": await self.execute(
+                    f"{s.pre}MATCH (n {{project_name: cp}})<-[r:{refs}]-(src) "
+                    f"WHERE NOT n:ExternalPackage AND NOT n:ExternalSymbol{pa}{s.node('n', 'src')}{s.edge('r')} "
+                    f"{hub_columns}",
+                    scoped,
+                ),
+                "hub_modules": await self.execute(
+                    f"{s.pre}MATCH (mo:Module {{project_name: cp}})<-[r:{imports}]-(src) "
+                    f"WHERE true{pa_mo}{s.node('mo', 'src')}{s.edge('r')} "
+                    f"RETURN mo.name AS name, mo.qualified_name AS qn, {s.at('mo')} AS file_path, "
+                    f"count(src) AS imported_by ORDER BY imported_by DESC LIMIT {limit}",
+                    scoped,
+                ),
+                # A leaf in the view: no in-edge the view shows, from a node it shows.
+                "leaves": await self.execute(
+                    f"{s.pre}MATCH (n:{NodeLabel.ENTITY} {{project_name: cp}}) {leaf_labels}"
+                    f"AND NOT EXISTS {{ MATCH (n)<-[r:{refs}]-(src) WHERE true{s.node('src')}{s.edge('r')} }}"
+                    f"{s.node('n')} {leaf_columns}",
+                    scoped,
+                ),
+            }
+        hubs_raw = await self.execute(
+            f"MATCH (n {{project_name: $project}})<-[r:{refs}]-(src) "
+            f"WHERE NOT n:ExternalPackage AND NOT n:ExternalSymbol{pa} {hub_columns}",
             params,
         )
         pa_m = " AND m.file_path STARTS WITH $path" if path else ""
         hub_modules_raw = await self.execute(
-            "MATCH (m:Module {project_name: $project})<-[:IMPORTS]-(src) "
+            f"MATCH (m:Module {{project_name: $project}})<-[:{imports}]-(src) "
             f"WHERE true{pa_m} "
             "RETURN m.name AS name, m.qualified_name AS qn, m.file_path AS file_path, "
             f"count(src) AS imported_by ORDER BY imported_by DESC LIMIT {limit}",
             params,
         )
-        pa_leaf = " AND n.file_path STARTS WITH $path" if path else ""
         leaf_raw = await self.execute(
-            f"MATCH (n:{NodeLabel.ENTITY} {{project_name: $project}}) "
-            "WHERE NOT n:Project AND NOT n:Package "
-            f"AND NOT n:ExternalPackage AND NOT n:ExternalSymbol{pa_leaf} "
-            # EnvVar/ResourceFile can never receive IMPORTS/INHERITS/CALLS, so
-            # a label-only filter would report every one of them as a leaf.
-            "AND NOT n:EnvVar AND NOT n:ResourceFile "
-            "AND NOT ()-[:IMPORTS|INHERITS|CALLS]->(n) "
-            f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            f"n.kind AS kind, n.file_path AS file_path LIMIT {limit}",
+            f"MATCH (n:{NodeLabel.ENTITY} {{project_name: $project}}) {leaf_labels}"
+            f"AND NOT ()-[:{refs}]->(n) {leaf_columns}",
             params,
         )
         return {"hubs": hubs_raw, "hub_modules": hub_modules_raw, "leaves": leaf_raw}
 
-    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:  # noqa: ARG002
+    async def get_module_import_edges(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
         """Direct module-to-module and entity-level import edges.
 
         Shared by ``analyze_repo(analysis="dependencies")`` and
         ``generate_diagram(diagram_type="imports")`` — identical query, only
         the downstream aggregation/rendering differs.
         """
+        imports = view_types([RelType.IMPORTS], view)
+        defines = view_types([RelType.DEFINES], view)
         params: dict[str, Any] = {"project": project, "path": path}
-        pa_m1 = " AND m1.file_path STARTS WITH $path" if path else ""
-        direct_raw = await self.execute(
-            "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->"
-            "(m2:Module {project_name: $project}) "
-            f"WHERE m1 <> m2{pa_m1} "
+        s = None if reads_one_project(project, view) else AnalysisScope(view, project)
+        m1_path, m2_path = (s.at("m1"), s.at("m2")) if s else ("m1.file_path", "m2.file_path")
+        pa_m1 = f" AND {m1_path} STARTS WITH $path" if path else ""
+        # Under several checkouts a row names its modules' projects: the module graph keys a
+        # module by project and path (``server.analysis.build_module_graph``).
+        owners = f"{s.project_of('m1', 'from_project')}{s.project_of('m2', 'to_project')}" if s else ""
+        columns = (
             "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, "
-            "m1.file_path AS from_path, m2.file_path AS to_path",
+            f"{m1_path} AS from_path, {m2_path} AS to_path{owners}"
+        )
+        if s is not None:
+            scoped = s.params(params)
+            return {
+                "direct": await self.execute(
+                    f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(m2:Module) "
+                    f"WHERE m2.project_name IN cps AND m1 <> m2{pa_m1}{s.node('m1', 'm2')}{s.edge('r')} {columns}",
+                    scoped,
+                ),
+                "indirect": await self.execute(
+                    f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(e)<-[d:{defines}]-(m2:Module) "
+                    f"WHERE m2.project_name IN cps AND m1 <> m2 AND NOT e:Module{pa_m1}"
+                    f"{s.node('m1', 'e', 'm2')}{s.edge('r', 'd')} {columns}",
+                    scoped,
+                ),
+            }
+        direct_raw = await self.execute(
+            f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->"
+            "(m2:Module {project_name: $project}) "
+            f"WHERE m1 <> m2{pa_m1} {columns}",
             params,
         )
         indirect_raw = await self.execute(
-            "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->(e)"
-            "<-[:DEFINES]-(m2:Module {project_name: $project}) "
-            f"WHERE m1 <> m2 AND NOT e:Module{pa_m1} "
-            "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, "
-            "m1.file_path AS from_path, m2.file_path AS to_path",
+            f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->(e)"
+            f"<-[:{defines}]-(m2:Module {{project_name: $project}}) "
+            f"WHERE m1 <> m2 AND NOT e:Module{pa_m1} {columns}",
             params,
         )
         return {"direct": direct_raw, "indirect": indirect_raw}
@@ -6578,52 +6797,98 @@ class GraphClient:
         project: str,
         path: str,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
         """External package/symbol import counts — ``analyze_repo(analysis="dependencies")``."""
+        imports = view_types([RelType.IMPORTS], view)
         params: dict[str, Any] = {"project": project, "path": path}
         pa_src = " AND src.file_path STARTS WITH $path" if path else ""
+        pkg_columns = "RETURN ep.name AS package, ep.ecosystem AS ecosystem, count(src) AS cnt"
+        sym_columns = "RETURN es.package AS package, es.ecosystem AS ecosystem, count(src) AS cnt"
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa_src = f" AND {s.at('src')} STARTS WITH $path" if path else ""
+            scoped = s.params(params)
+            return {
+                "ext_packages": await self.execute(
+                    f"{s.pre}MATCH (src {{project_name: cp}})-[r:{imports}]->(ep:ExternalPackage) "
+                    f"WHERE true{pa_src}{s.node('src', 'ep')}{s.edge('r')} {pkg_columns}",
+                    scoped,
+                ),
+                "ext_symbols": await self.execute(
+                    f"{s.pre}MATCH (src {{project_name: cp}})-[r:{imports}]->(es:ExternalSymbol) "
+                    f"WHERE true{pa_src}{s.node('src', 'es')}{s.edge('r')} {sym_columns}",
+                    scoped,
+                ),
+            }
         ext_pkg_raw = await self.execute(
-            "MATCH (src {project_name: $project})-[:IMPORTS]->(ep:ExternalPackage) "
-            f"WHERE true{pa_src} "
-            "RETURN ep.name AS package, ep.ecosystem AS ecosystem, count(src) AS cnt",
+            f"MATCH (src {{project_name: $project}})-[:{imports}]->(ep:ExternalPackage) "
+            f"WHERE true{pa_src} {pkg_columns}",
             params,
         )
         ext_sym_raw = await self.execute(
-            "MATCH (src {project_name: $project})-[:IMPORTS]->(es:ExternalSymbol) "
-            f"WHERE true{pa_src} "
-            "RETURN es.package AS package, es.ecosystem AS ecosystem, count(src) AS cnt",
+            f"MATCH (src {{project_name: $project}})-[:{imports}]->(es:ExternalSymbol) "
+            f"WHERE true{pa_src} {sym_columns}",
             params,
         )
         return {"ext_packages": ext_pkg_raw, "ext_symbols": ext_sym_raw}
 
-    async def get_quality_data(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:  # noqa: ARG002
+    async def get_quality_data(self, project: str, path: str, *, view: View) -> dict[str, list[dict[str, Any]]]:
         """Per-module entity counts and fan-in-inclusive import edges —
         ``analyze_repo(analysis="quality")``.
         """
+        imports = view_types([RelType.IMPORTS], view)
+        defines = view_types([RelType.DEFINES], view)
         params: dict[str, Any] = {"project": project, "path": path}
         pa_m = " AND m.file_path STARTS WITH $path" if path else ""
         # Match on either side so a scoped module's fan-in from out-of-scope
         # importers (and fan-out to out-of-scope targets) are both captured —
         # see server.analysis._analyze_quality's docstring-level comment.
         pa_edge = " AND (m1.file_path STARTS WITH $path OR m2.file_path STARTS WITH $path)" if path else ""
+        edge_columns = "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod"
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
+            pa_edge = f" AND ({s.at('m1')} STARTS WITH $path OR {s.at('m2')} STARTS WITH $path)" if path else ""
+            scoped = s.params(params)
+            return {
+                "entities": await self.execute(
+                    f"{s.pre}MATCH (mo:Module {{project_name: cp}})-[r:{defines}]->(e) "
+                    f"WHERE NOT e:Module{pa_mo}{s.node('mo', 'e')}{s.edge('r')} "
+                    f"RETURN mo.qualified_name AS module, {s.at('mo')} AS file_path, count(e) AS entity_count "
+                    "ORDER BY entity_count DESC",
+                    scoped,
+                ),
+                "direct": await self.execute(
+                    f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(m2:Module) "
+                    f"WHERE m2.project_name IN cps AND m1 <> m2{pa_edge}{s.node('m1', 'm2')}{s.edge('r')} "
+                    f"{edge_columns}",
+                    scoped,
+                ),
+                "indirect": await self.execute(
+                    f"{s.pre}MATCH (m1:Module {{project_name: cp}})-[r:{imports}]->(e)<-[d:{defines}]-(m2:Module) "
+                    f"WHERE m2.project_name IN cps AND m1 <> m2 AND NOT e:Module{pa_edge}"
+                    f"{s.node('m1', 'e', 'm2')}{s.edge('r', 'd')} {edge_columns}",
+                    scoped,
+                ),
+            }
         entity_raw = await self.execute(
-            "MATCH (m:Module {project_name: $project})-[:DEFINES]->(e) "
+            f"MATCH (m:Module {{project_name: $project}})-[:{defines}]->(e) "
             f"WHERE NOT e:Module{pa_m} "
             "RETURN m.qualified_name AS module, m.file_path AS file_path, count(e) AS entity_count "
             "ORDER BY entity_count DESC",
             params,
         )
         direct_raw = await self.execute(
-            "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->"
+            f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->"
             "(m2:Module {project_name: $project}) "
             f"WHERE m1 <> m2{pa_edge} "
             "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod",
             params,
         )
         indirect_raw = await self.execute(
-            "MATCH (m1:Module {project_name: $project})-[:IMPORTS]->(e)"
-            "<-[:DEFINES]-(m2:Module {project_name: $project}) "
+            f"MATCH (m1:Module {{project_name: $project}})-[:{imports}]->(e)"
+            f"<-[:{defines}]-(m2:Module {{project_name: $project}}) "
             f"WHERE m1 <> m2 AND NOT e:Module{pa_edge} "
             "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod",
             params,
@@ -6636,25 +6901,71 @@ class GraphClient:
         path: str,
         limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
         """Inheritance, enums, visibility distribution, docstring coverage, and
         detected patterns — ``analyze_repo(analysis="patterns")``.
         """
+        inherits = view_types([RelType.INHERITS], view)
+        defines = view_types([RelType.DEFINES], view)
+        handles = view_types([RelType.HANDLES_COMMAND, RelType.HANDLES_ROUTE, RelType.HANDLES_EVENT], view)
         params: dict[str, Any] = {"project": project, "path": path}
         pa = " AND child.file_path STARTS WITH $path" if path else ""
-        inherit_raw = await self.execute(
-            "MATCH (child:TypeDef {project_name: $project})-[:INHERITS]->(parent) "
-            f"WHERE true{pa} "
+        pa_n = " AND n.file_path STARTS WITH $path" if path else ""
+        inherit_columns = (
             "RETURN child.name AS child, child.qualified_name AS child_qn, "
-            f"parent.name AS parent, parent.qualified_name AS parent_qn LIMIT {limit}",
+            f"parent.name AS parent, parent.qualified_name AS parent_qn LIMIT {limit}"
+        )
+        doc_columns = (
+            "WITH count(n) AS total, "
+            "sum(CASE WHEN n.docstring IS NOT NULL AND n.docstring <> '' THEN 1 ELSE 0 END) AS documented "
+            "RETURN total, documented"
+        )
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
+            pa_n = f" AND {s.at('n')} STARTS WITH $path" if path else ""
+            scoped = s.params(params)
+            return {
+                "inheritance": await self.execute(
+                    f"{s.pre}MATCH (child:TypeDef {{project_name: cp}})-[r:{inherits}]->(parent) "
+                    f"WHERE true{pa}{s.node('child', 'parent')}{s.edge('r')} {inherit_columns}",
+                    scoped,
+                ),
+                "enums": await self.execute(
+                    f"{s.pre}MATCH (n:TypeDef {{project_name: cp, kind: 'enum'}}) WHERE true{pa_n}{s.node('n')} "
+                    f"OPTIONAL MATCH (n)-[d:{defines}]->(val:Value) WHERE true{s.node('val')}{s.edge('d')} "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
+                    f"count(val) AS members ORDER BY name LIMIT {limit}",
+                    scoped,
+                ),
+                "visibility": await self.execute(
+                    f"{s.pre}MATCH (n {{project_name: cp}}) WHERE n.visibility IS NOT NULL{pa_n}{s.node('n')} "
+                    "RETURN n.visibility AS visibility, count(n) AS cnt ORDER BY cnt DESC",
+                    scoped,
+                ),
+                "docstring": await self.execute(
+                    f"{s.pre_any}MATCH (n) WHERE n.project_name IN cps "
+                    f"AND (n:Callable OR n:TypeDef OR n:Value){pa_n}{s.node('n')} {doc_columns}",
+                    scoped,
+                ),
+                "detected_patterns": await self.execute(
+                    f"{s.pre}MATCH (n {{project_name: cp}})-[r:{handles}]->(target) "
+                    f"WHERE true{pa_n}{s.node('n', 'target')}{s.edge('r')} "
+                    f"RETURN {base_type_of('r', view)} AS pattern_type, n.name AS name, n.qualified_name AS qn, "
+                    f"target.name AS target_name ORDER BY pattern_type, name LIMIT {limit}",
+                    scoped,
+                ),
+            }
+        inherit_raw = await self.execute(
+            f"MATCH (child:TypeDef {{project_name: $project}})-[:{inherits}]->(parent) "
+            f"WHERE true{pa} {inherit_columns}",
             params,
         )
-        pa_n = " AND n.file_path STARTS WITH $path" if path else ""
         enum_raw = await self.execute(
             "MATCH (n:TypeDef {project_name: $project, kind: 'enum'})"
             f" WHERE true{pa_n} "
-            "OPTIONAL MATCH (n)-[:DEFINES]->(m:Value) "
+            f"OPTIONAL MATCH (n)-[:{defines}]->(m:Value) "
             "RETURN n.name AS name, n.qualified_name AS qn, n.file_path AS file_path, "
             f"count(m) AS members ORDER BY name LIMIT {limit}",
             params,
@@ -6667,15 +6978,11 @@ class GraphClient:
             params,
         )
         doc_raw = await self.execute(
-            "MATCH (n {project_name: $project}) "
-            f"WHERE (n:Callable OR n:TypeDef OR n:Value){pa_n} "
-            "WITH count(n) AS total, "
-            "sum(CASE WHEN n.docstring IS NOT NULL AND n.docstring <> '' THEN 1 ELSE 0 END) AS documented "
-            "RETURN total, documented",
+            f"MATCH (n {{project_name: $project}}) WHERE (n:Callable OR n:TypeDef OR n:Value){pa_n} {doc_columns}",
             params,
         )
         pattern_raw = await self.execute(
-            "MATCH (n {project_name: $project})-[r:HANDLES_COMMAND|HANDLES_ROUTE|HANDLES_EVENT]->(target) "
+            f"MATCH (n {{project_name: $project}})-[r:{handles}]->(target) "
             f"WHERE true{pa_n} "
             "RETURN type(r) AS pattern_type, n.name AS name, n.qualified_name AS qn, "
             f"target.name AS target_name ORDER BY pattern_type, name LIMIT {limit}",
@@ -6689,7 +6996,7 @@ class GraphClient:
             "detected_patterns": pattern_raw,
         }
 
-    async def get_dead_code_candidates(self, project: str, path: str, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_dead_code_candidates(self, project: str, path: str, *, view: View) -> list[dict[str, Any]]:
         """Invocable Callables/TypeDefs nothing references — ``analyze_repo(analysis="dead_code")``.
 
         Restricted to ``_CODE_ENTITY_KINDS`` so that config/infra declarations
@@ -6697,6 +7004,10 @@ class GraphClient:
         jobs, ...) do not swamp the result: they carry the same Callable/TypeDef
         labels as real code but can never receive a CALLS edge, so a label-only
         filter reports every one of them as dead.
+
+        In an overlay view "nothing references" means nothing the view shows: a base
+        function called only from the worktree (over its ``OVL_CALLS``) is alive there and
+        dead in main, and one whose only caller file the worktree replaced is dead there.
         """
         params: dict[str, Any] = {
             "project": project,
@@ -6705,39 +7016,83 @@ class GraphClient:
             "hook_decorators": sorted(_FRAMEWORK_HOOK_DECORATORS),
             "grant_kinds": sorted(_GRANT_ONLY_KINDS),
         }
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
-        # "Unused" cannot mean "no CALLS edge". A class is used by being annotated,
-        # subclassed or imported, and instantiating it calls its __init__ rather than the
-        # class — so a CALLS-only test called 29 of 30 live entities in one package dead,
-        # while the graph itself held the disproof (AppContext: 34 incoming edges,
-        # including USES_TYPE). Acting on that output deletes working code, which makes a
-        # false positive here far more expensive than a miss.
-        refs = (
-            f"{RelType.CALLS}|{RelType.USES_TYPE}|{RelType.IMPORTS}"
-            f"|{RelType.INHERITS}|{RelType.IMPLEMENTS}|{RelType.OVERRIDES}"
-            # Handed to a registry or a callback slot counts as used, even though the
-            # call that eventually runs it is a framework's, not this codebase's.
-            f"|{RelType.REFERENCES}"
-        )
         # One statement per label. `(n {project_name}) WHERE (n:Callable OR n:TypeDef) AND
         # n.kind IN $code_kinds` planned a union of lookups on the database-wide kind index
         # under nested Unwinds over the 20-kind list, and timed out at 10 s on a 131k-node
         # graph for a 12k-node project. Labelled, each is one project_name index scan.
         rows: list[dict[str, Any]] = []
         for label in (NodeLabel.CALLABLE, NodeLabel.TYPE_DEF):
-            rows += await self._dead_code_candidates_for(label, refs, pa, params)
+            rows += await self._dead_code_candidates_for(label, project, path, params, view=view)
         return sorted(
             rows,
             key=lambda r: (r["file_path"] is None, r["file_path"] or "", r["line_start"] is None, r["line_start"] or 0),
         )
 
     async def _dead_code_candidates_for(
-        self, label: NodeLabel, refs: str, pa: str, params: dict[str, Any]
+        self, label: NodeLabel, project: str, path: str, params: dict[str, Any], *, view: View
     ) -> list[dict[str, Any]]:
+        n_path = "n.file_path"
+        # "Unused" cannot mean "no CALLS edge". A class is used by being annotated,
+        # subclassed or imported, and instantiating it calls its __init__ rather than the
+        # class — so a CALLS-only test called 29 of 30 live entities in one package dead,
+        # while the graph itself held the disproof (AppContext: 34 incoming edges,
+        # including USES_TYPE). Acting on that output deletes working code, which makes a
+        # false positive here far more expensive than a miss.
+        refs = view_types(
+            [
+                *(RelType.CALLS, RelType.USES_TYPE, RelType.IMPORTS),
+                *(RelType.INHERITS, RelType.IMPLEMENTS, RelType.OVERRIDES),
+                # Handed to a registry or a callback slot counts as used, even though the
+                # call that eventually runs it is a framework's, not this codebase's.
+                RelType.REFERENCES,
+            ],
+            view,
+        )
+        defines = view_types([RelType.DEFINES], view)
+        calls = view_types([RelType.CALLS], view)
+        registered = view_types([RelType.REGISTERED_BY], view)
+        overrides = view_types([RelType.OVERRIDES], view)
+        implements = view_types([RelType.IMPLEMENTS], view)
+        if reads_one_project(project, view):
+            anchor = f"MATCH (n:{label} {{project_name: $project}}) "
+            node_n = ""
+            inbound = (
+                f"AND NOT EXISTS {{ MATCH (n)<-[:{refs}]-(src) WHERE NOT coalesce(src.kind, '') IN $grant_kinds }} "
+            )
+            member_call = f"AND NOT (n)-[:{defines}]->()<-[:{calls}]-() "
+            nested = f"AND NOT (:{NodeLabel.CALLABLE})-[:{defines}]->(n) "
+            registered_by = f"AND NOT (n)-[:{registered}]->() "
+            overrides_base = f"AND NOT (n)-[:{overrides}]->() "
+            implements_stub = f"AND NOT (n)-[:{implements}]->() "
+        else:
+            # Every edge and the node at its far end must be in the view: a base edge from a
+            # caller file the overlay shadows keeps nothing alive there.
+            s = AnalysisScope(view, project)
+            params = s.params(params)
+            anchor = f"{s.pre}MATCH (n:{label} {{project_name: cp}}) "
+            n_path = s.at("n")
+            node_n = s.node("n")
+            inbound = (
+                f"AND NOT EXISTS {{ MATCH (n)<-[r:{refs}]-(src) "
+                f"WHERE NOT coalesce(src.kind, '') IN $grant_kinds{s.edge('r')}{s.node('src')} }} "
+            )
+            member_call = (
+                f"AND NOT EXISTS {{ MATCH (n)-[d:{defines}]->(k)<-[c:{calls}]-(x) "
+                f"WHERE true{s.edge('d', 'c')}{s.node('k', 'x')} }} "
+            )
+            nested = (
+                f"AND NOT EXISTS {{ MATCH (o:{NodeLabel.CALLABLE})-[d:{defines}]->(n) "
+                f"WHERE true{s.edge('d')}{s.node('o')} }} "
+            )
+            target_ok = f"WHERE true{s.edge('r')}{s.node('y')} }} "
+            registered_by = f"AND NOT EXISTS {{ MATCH (n)-[r:{registered}]->(y) {target_ok}"
+            overrides_base = f"AND NOT EXISTS {{ MATCH (n)-[r:{overrides}]->(y) {target_ok}"
+            implements_stub = f"AND NOT EXISTS {{ MATCH (n)-[r:{implements}]->(y) {target_ok}"
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
         return await self.execute(
-            f"MATCH (n:{label} {{project_name: $project}}) "
+            f"{anchor}"
             f"WHERE n.kind IN $code_kinds "
-            f"AND NOT n.name STARTS WITH '__'{pa} "
+            f"AND NOT n.name STARTS WITH '__'{pa}{node_n} "
             # The inbound test names its source so grants can be excluded from it. A
             # permission set gives every Apex class it grants an inbound IMPORTS, which
             # made `NOT ()-[...]->(n)` false for all of them the moment permission sets
@@ -6747,10 +7102,9 @@ class GraphClient:
             # Written from `n`, never from `src`: Memgraph plans an EXISTS subquery from its
             # first node, and `(src)-[...]->(n)` became a scan of the whole database per
             # candidate -- past 30 s for 7.7k candidates, against 0.02 s anchored on `n`.
-            f"AND NOT EXISTS {{ MATCH (n)<-[:{refs}]-(src) "
-            "WHERE NOT coalesce(src.kind, '') IN $grant_kinds } "
+            f"{inbound}"
             # Constructing a class produces an edge to its __init__, not to the class.
-            f"AND NOT (n)-[:{RelType.DEFINES}]->()<-[:{RelType.CALLS}]-() "
+            f"{member_call}"
             # A function defined INSIDE another function is reached through its enclosing
             # scope, not by name: a decorator registers it, a closure returns it, a
             # callback receives it. Nothing calls it directly and nothing ever will, so a
@@ -6758,15 +7112,15 @@ class GraphClient:
             # 39 such false positives here in one commit — 20 of them the @mcp.tool()
             # handlers that ARE this server's public surface. Its liveness is the
             # enclosing function's liveness, which this predicate already judges separately.
-            f"AND NOT (:{NodeLabel.CALLABLE})-[:{RelType.DEFINES}]->(n) "
+            f"{nested}"
             # A registered handler is reached by whatever owns the registry. The edge runs
             # FROM the handler ("registered by"), so liveness is an outbound test here.
-            f"AND NOT (n)-[:{RelType.REGISTERED_BY}]->() "
+            f"{registered_by}"
             # An override is reached through its base. The graph already HELD this fact and
             # the predicate discarded it: EmbedConsumer._pre_run overrides
             # TierConsumer._pre_run, which TierConsumer.run calls. The template-method hook
             # was 100% false-positive.
-            f"AND NOT (n)-[:{RelType.OVERRIDES}]->() "
+            f"{overrides_base}"
             # A decorator with a registration argument IS the inbound edge, whoever owns the
             # registry. `@app.command("mine-git-history")` reduces to the bare attribute
             # `command`, which names no project callable, so REGISTERED_BY is dropped and
@@ -6786,21 +7140,30 @@ class GraphClient:
             # called through GraphBackend, never by name, and the IMPLEMENTS edge runs FROM
             # the concrete method TO the stub. Sampling the output found the top 10 hits
             # were all this one class — 16 of 77 — reachable and reported dead.
-            f"AND NOT (n)-[:{RelType.IMPLEMENTS}]->() "
+            f"{implements_stub}"
             f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            "n.kind AS kind, n.file_path AS file_path, n.line_start AS line_start "
-            "ORDER BY n.file_path, n.line_start",
+            f"n.kind AS kind, {n_path} AS file_path, n.line_start AS line_start "
+            f"ORDER BY {'n.file_path' if n_path == 'n.file_path' else 'file_path'}, n.line_start",
             params,
         )
 
-    async def get_complexity_hotspots(self, project: str, path: str, limit: int, *, view: View) -> list[dict[str, Any]]:  # noqa: ARG002
+    async def get_complexity_hotspots(self, project: str, path: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Top-N Callables by LOC span — ``analyze_repo(analysis="complexity")``."""
         params: dict[str, Any] = {"project": project, "path": path}
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
+        n_path = "n.file_path"
+        anchor = "MATCH (n:Callable {project_name: $project}) "
+        node_n = ""
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            params = s.params(params)
+            anchor = f"{s.pre}MATCH (n:Callable {{project_name: cp}}) "
+            n_path = s.at("n")
+            node_n = s.node("n")
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
         return await self.execute(
-            "MATCH (n:Callable {project_name: $project}) "
-            f"WHERE n.line_start IS NOT NULL AND n.line_end IS NOT NULL{pa} "
-            "RETURN n.name AS name, n.qualified_name AS qn, n.kind AS kind, n.file_path AS file_path, "
+            f"{anchor}"
+            f"WHERE n.line_start IS NOT NULL AND n.line_end IS NOT NULL{pa}{node_n} "
+            f"RETURN n.name AS name, n.qualified_name AS qn, n.kind AS kind, {n_path} AS file_path, "
             "n.line_start AS line_start, n.line_end AS line_end, (n.line_end - n.line_start) AS loc_span "
             f"ORDER BY loc_span DESC LIMIT {limit}",
             params,
@@ -6813,13 +7176,56 @@ class GraphClient:
         limit: int,
         bus_factor_threshold: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
         """Commit-count hotspots, bus-factor risks, and co-change pairs —
         ``analyze_repo(analysis="git_signals")``.
+
+        In an overlay view (plan D13) a file the worktree changed answers with the worktree's
+        own mined properties and every other file with its base's -- main's history, not the
+        branch's -- marked ``history_source: "base"``. The exact per-file branch history is
+        Phase 2.
         """
+        co_changes = view_types([RelType.CO_CHANGES_WITH], view)
         params: dict[str, Any] = {"project": project, "path": path, "max_authors": bus_factor_threshold}
         pa = " AND n.file_path STARTS WITH $path" if path else ""
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            scoped = s.params(params)
+            source = "CASE WHEN {var}.project_name IN $atlas_bases THEN 'base' END" if view.is_overlay else "null"
+            pa = f" AND {s.at('n')} STARTS WITH $path" if path else ""
+            pa_edge = f" AND ({s.at('a')} STARTS WITH $path OR {s.at('b')} STARTS WITH $path)" if path else ""
+            return {
+                "hotspots": await self.execute(
+                    f"{s.pre}MATCH (n {{project_name: cp}}) WHERE n.git_commit_count IS NOT NULL{pa}{s.node('n')} "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
+                    "n.git_commit_count AS commit_count, n.git_author_count AS author_count, "
+                    "n.git_days_since_last_commit AS days_since_last_commit, "
+                    f"{source.format(var='n')} AS history_source "
+                    f"ORDER BY commit_count DESC LIMIT {limit}",
+                    scoped,
+                ),
+                "bus_factor": await self.execute(
+                    f"{s.pre}MATCH (n {{project_name: cp}}) "
+                    f"WHERE n.git_commit_count IS NOT NULL AND n.git_author_count <= $max_authors{pa}{s.node('n')} "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
+                    "n.git_commit_count AS commit_count, n.git_author_count AS author_count, "
+                    f"{source.format(var='n')} AS history_source "
+                    f"ORDER BY commit_count DESC LIMIT {limit}",
+                    scoped,
+                ),
+                # CO_CHANGES_WITH is out-of-band and an overlay never writes an OVL_ one: a pair
+                # of base files reports main's co-change history.
+                "co_change": await self.execute(
+                    f"{s.pre}MATCH (a {{project_name: cp}})-[r:{co_changes}]->(b) "
+                    f"WHERE b.project_name IN cps{pa_edge}{s.node('a', 'b')}{s.edge('r')} "
+                    f"RETURN a.qualified_name AS a_qn, {s.at('a')} AS a_path, "
+                    f"b.qualified_name AS b_qn, {s.at('b')} AS b_path, r.count AS count, "
+                    f"{source.format(var='a')} AS history_source "
+                    f"ORDER BY count DESC LIMIT {limit}",
+                    scoped,
+                ),
+            }
         hotspots_raw = await self.execute(
             "MATCH (n {project_name: $project}) "
             f"WHERE n.git_commit_count IS NOT NULL{pa} "
@@ -6839,7 +7245,7 @@ class GraphClient:
         )
         pa_edge = " AND (a.file_path STARTS WITH $path OR b.file_path STARTS WITH $path)" if path else ""
         co_change_raw = await self.execute(
-            f"MATCH (a {{project_name: $project}})-[r:{RelType.CO_CHANGES_WITH}]->(b {{project_name: $project}}) "
+            f"MATCH (a {{project_name: $project}})-[r:{co_changes}]->(b {{project_name: $project}}) "
             f"WHERE true{pa_edge} "
             "RETURN a.qualified_name AS a_qn, a.file_path AS a_path, "
             "b.qualified_name AS b_qn, b.file_path AS b_path, r.count AS count "
@@ -6854,17 +7260,31 @@ class GraphClient:
         path: str,
         max_nodes: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
-        """Package→child (Package|Module) CONTAINS edges — ``generate_diagram(diagram_type="packages")``."""
+        """Package→child (Package|Module) CONTAINS edges — ``generate_diagram(diagram_type="packages")``.
+        In an overlay view a worktree Package that replaced its ``__init__.py`` reaches the base
+        children it left alone over its ``OVL_CONTAINS`` edges (plan C1)."""
+        contains = view_types([RelType.CONTAINS], view)
         params: dict[str, Any] = {"project": project, "path": path, "limit": max_nodes}
         pa = " AND child.file_path STARTS WITH $path" if path else ""
-        return await self.execute(
-            "MATCH (pkg:Package {project_name: $project})-[:CONTAINS]->(child) "
-            f"WHERE (child:Package OR child:Module){pa} "
+        columns = (
             "RETURN pkg.qualified_name AS parent_qn, pkg.name AS parent_name, "
             f"{primary_label_expr('child')} AS child_label, child.qualified_name AS child_qn, child.name AS child_name "
-            "ORDER BY parent_qn, child_qn LIMIT $limit",
+            "ORDER BY parent_qn, child_qn LIMIT $limit"
+        )
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
+            return await self.execute(
+                # `pre_any`, not `pre`: the far end is a label disjunction (AnalysisScope.pre_any).
+                f"{s.pre_any}MATCH (pkg:Package)-[r:{contains}]->(child) WHERE pkg.project_name IN cps "
+                f"AND (child:Package OR child:Module){pa}{s.node('pkg', 'child')}{s.edge('r')} {columns}",
+                s.params(params),
+            )
+        return await self.execute(
+            f"MATCH (pkg:Package {{project_name: $project}})-[:{contains}]->(child) "
+            f"WHERE (child:Package OR child:Module){pa} {columns}",
             params,
         )
 
@@ -6874,18 +7294,28 @@ class GraphClient:
         path: str,
         max_nodes: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """Child→parent TypeDef INHERITS edges — ``generate_diagram(diagram_type="inheritance")``."""
+        inherits = view_types([RelType.INHERITS], view)
         params: dict[str, Any] = {"project": project, "path": path, "limit": max_nodes}
         pa = " AND child.file_path STARTS WITH $path" if path else ""
-        return await self.execute(
-            "MATCH (child:TypeDef {project_name: $project})-[:INHERITS]->(parent) "
-            f"WHERE true{pa} "
+        columns = (
             "RETURN child.name AS child_name, child.qualified_name AS child_qn, "
             "child.kind AS child_kind, "
             "parent.name AS parent_name, parent.qualified_name AS parent_qn "
-            "ORDER BY parent_qn, child_qn LIMIT $limit",
+            "ORDER BY parent_qn, child_qn LIMIT $limit"
+        )
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
+            return await self.execute(
+                f"{s.pre}MATCH (child:TypeDef {{project_name: cp}})-[r:{inherits}]->(parent) "
+                f"WHERE true{pa}{s.node('child', 'parent')}{s.edge('r')} {columns}",
+                s.params(params),
+            )
+        return await self.execute(
+            f"MATCH (child:TypeDef {{project_name: $project}})-[:{inherits}]->(parent) WHERE true{pa} {columns}",
             params,
         )
 
@@ -6895,13 +7325,55 @@ class GraphClient:
         path: str,
         max_nodes: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, Any] | None:
         """Module lookup + its top-level entities/methods/inheritance —
         ``generate_diagram(diagram_type="module_detail")``. Returns ``None``
         when no module matches *path*.
         """
+        defines = view_types([RelType.DEFINES], view)
+        inherits = view_types([RelType.INHERITS], view)
         params: dict[str, Any] = {"project": project, "path": path}
+        if not reads_one_project(project, view):
+            s = AnalysisScope(view, project)
+            # The node predicate decides the lookup: a path the worktree changed must find
+            # its own module, never the shadowed base one ahead of it in the order.
+            modules = await self.execute(
+                f"{s.pre}MATCH (mo:Module {{project_name: cp}}) WHERE {s.at('mo')} STARTS WITH $path{s.node('mo')} "
+                "RETURN mo.name AS name, mo.qualified_name AS qn, mo.uid AS uid "
+                "ORDER BY mo.qualified_name LIMIT 1",
+                s.params(params),
+            )
+            if not modules:
+                return None
+            mod = modules[0]
+            uid_params = {"uid": mod["uid"], **_view_params(view)}
+            return {
+                "module": mod,
+                "entities": await self.execute(
+                    f"{s.pre_uid}MATCH (mo:{NodeLabel.ENTITY} {{uid: $uid}})-[r:{defines}]->(e) "
+                    f"WHERE true{s.node('e')}{s.edge('r')} "
+                    f"RETURN e.name AS name, e.qualified_name AS qn, {primary_label_expr('e')} AS label, "
+                    f"e.kind AS kind, e.visibility AS vis, e.signature AS sig ORDER BY e.line_start LIMIT {max_nodes}",
+                    uid_params,
+                ),
+                "methods": await self.execute(
+                    f"{s.pre_uid}MATCH (mo:{NodeLabel.ENTITY} {{uid: $uid}})-[r1:{defines}]->(td:TypeDef)"
+                    f"-[r2:{defines}]->(method:Callable) WHERE true{s.node('td', 'method')}{s.edge('r1', 'r2')} "
+                    "RETURN td.qualified_name AS class_qn, td.name AS class_name, "
+                    "method.name AS name, method.visibility AS vis, method.kind AS kind "
+                    f"ORDER BY td.name, method.line_start LIMIT {max_nodes}",
+                    uid_params,
+                ),
+                "inherits": await self.execute(
+                    f"{s.pre_uid}MATCH (mo:{NodeLabel.ENTITY} {{uid: $uid}})-[r1:{defines}]->(td:TypeDef)"
+                    f"-[r2:{inherits}]->(parent) WHERE true{s.node('td', 'parent')}{s.edge('r1', 'r2')} "
+                    "RETURN td.qualified_name AS child_qn, td.name AS child_name, "
+                    "parent.qualified_name AS parent_qn, parent.name AS parent_name "
+                    f"LIMIT {max_nodes}",
+                    uid_params,
+                ),
+            }
         modules = await self.execute(
             "MATCH (m:Module {project_name: $project}) "
             "WHERE m.file_path STARTS WITH $path "
@@ -6913,20 +7385,20 @@ class GraphClient:
             return None
         mod = modules[0]
         entities = await self.execute(
-            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:DEFINES]->(e) "
+            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:{defines}]->(e) "
             f"RETURN e.name AS name, e.qualified_name AS qn, {primary_label_expr('e')} AS label, "
             f"e.kind AS kind, e.visibility AS vis, e.signature AS sig ORDER BY e.line_start LIMIT {max_nodes}",
             {"uid": mod["uid"]},
         )
         methods = await self.execute(
-            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:DEFINES]->(td:TypeDef)-[:DEFINES]->(method:Callable) "
+            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:{defines}]->(td:TypeDef)-[:{defines}]->(method:Callable) "
             "RETURN td.qualified_name AS class_qn, td.name AS class_name, "
             "method.name AS name, method.visibility AS vis, method.kind AS kind "
             f"ORDER BY td.name, method.line_start LIMIT {max_nodes}",
             {"uid": mod["uid"]},
         )
         inherits = await self.execute(
-            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:DEFINES]->(td:TypeDef)-[:INHERITS]->(parent) "
+            f"MATCH (m:{NodeLabel.ENTITY} {{uid: $uid}})-[:{defines}]->(td:TypeDef)-[:{inherits}]->(parent) "
             "RETURN td.qualified_name AS child_qn, td.name AS child_name, "
             "parent.qualified_name AS parent_qn, parent.name AS parent_name "
             f"LIMIT {max_nodes}",
@@ -6941,7 +7413,7 @@ class GraphClient:
         limit: int,
         edge_limit: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, list[dict[str, Any]]]:
         """Whole-scope skeleton + boundary — ``analyze_repo(analysis="module_summary")``.
 
@@ -6957,8 +7429,18 @@ class GraphClient:
         confidence/strategy columns so any relationship property that exists
         (ADR-0014's ``confidence``/``strategy`` plus later additions) reaches
         the formatter without another query change.
+
+        In an overlay view a scope mixes the worktree's changed files with its base's
+        unchanged ones; an ``OVL_`` edge reports its base type, and its ``view`` key is dropped.
         """
         params: dict[str, Any] = {"project": project, "path": path, "limit": limit, "edge_limit": edge_limit}
+        if not reads_one_project(project, view):
+            return await self._scoped_module_summary(project, params, view=view)
+        defines = view_types([RelType.DEFINES], view)
+        documents = view_types([RelType.DOCUMENTS], view)
+        structural_types = [RelType.CALLS, RelType.INHERITS, RelType.IMPLEMENTS, RelType.USES_TYPE, RelType.OVERRIDES]
+        structural = view_types(structural_types, view)
+        boundary = view_types([*structural_types, RelType.IMPORTS], view)
         modules = await self.execute(
             f"MATCH (m:{NodeLabel.MODULE} {{project_name: $project}}) WHERE m.file_path STARTS WITH $path "
             "RETURN m.qualified_name AS qn, m.name AS name, m.file_path AS file_path, "
@@ -6969,15 +7451,13 @@ class GraphClient:
             "MATCH (e {project_name: $project}) "
             f"WHERE (e:{NodeLabel.TYPE_DEF} OR e:{NodeLabel.CALLABLE} OR e:{NodeLabel.VALUE}) "
             "AND e.file_path STARTS WITH $path "
-            f"OPTIONAL MATCH (p)-[:{RelType.DEFINES}]->(e) "
+            f"OPTIONAL MATCH (p)-[:{defines}]->(e) "
             f"RETURN e.uid AS uid, e.name AS name, e.qualified_name AS qn, {primary_label_expr('e')} AS label, "
             "e.kind AS kind, e.visibility AS vis, e.signature AS sig, e.docstring AS docstring, "
             "e.line_start AS line_start, e.line_end AS line_end, e.file_path AS file_path, "
             "p.qualified_name AS parent_qn ORDER BY e.file_path, e.line_start LIMIT $limit",
             params,
         )
-        structural = f"{RelType.CALLS}|{RelType.INHERITS}|{RelType.IMPLEMENTS}|{RelType.USES_TYPE}|{RelType.OVERRIDES}"
-        boundary = f"{structural}|{RelType.IMPORTS}"
         internal_edges = await self.execute(
             f"MATCH (a {{project_name: $project}})-[r:{structural}]->(b {{project_name: $project}}) "
             "WHERE a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path AND a.uid <> b.uid "
@@ -7004,12 +7484,91 @@ class GraphClient:
             params,
         )
         docs = await self.execute(
-            f"MATCH (d)-[r:{RelType.DOCUMENTS}]->(e {{project_name: $project}}) "
+            f"MATCH (d)-[r:{documents}]->(e {{project_name: $project}}) "
             "WHERE e.file_path STARTS WITH $path "
             f"RETURN d.qualified_name AS doc_qn, d.name AS doc_name, {primary_label_expr('d')} AS doc_label, "
             "e.qualified_name AS to_qn, r.link_type AS link_type ORDER BY to_qn, doc_qn LIMIT $limit",
             params,
         )
+        return {
+            "modules": modules,
+            "entities": entities,
+            "internal_edges": internal_edges,
+            "fan_in": fan_in,
+            "fan_out": fan_out,
+            "docs": docs,
+        }
+
+    async def _scoped_module_summary(
+        self, project: str, params: dict[str, Any], *, view: View
+    ) -> dict[str, list[dict[str, Any]]]:
+        """``get_module_summary`` over ``View.code_projects``, through the view (``AnalysisScope``)."""
+        defines = view_types([RelType.DEFINES], view)
+        documents = view_types([RelType.DOCUMENTS], view)
+        structural_types = [RelType.CALLS, RelType.INHERITS, RelType.IMPLEMENTS, RelType.USES_TYPE, RelType.OVERRIDES]
+        structural = view_types(structural_types, view)
+        boundary = view_types([*structural_types, RelType.IMPORTS], view)
+        s = AnalysisScope(view, project)
+        scoped = s.params(params)
+        rel_type = base_type_of("r", view)
+        # Every path is matched and shown through `at`; with directories a row orders by the
+        # shown path, its `file_path` column.
+        mo_path, e_path, a_path, b_path = s.at("mo"), s.at("e"), s.at("a"), s.at("b")
+        mo_order, e_order = ("file_path", "file_path") if s.dirs else ("mo.file_path", "e.file_path")
+        modules = await self.execute(
+            f"{s.pre}MATCH (mo:{NodeLabel.MODULE} {{project_name: cp}}) "
+            f"WHERE {mo_path} STARTS WITH $path{s.node('mo')} "
+            f"RETURN mo.qualified_name AS qn, mo.name AS name, {mo_path} AS file_path, "
+            f"mo.docstring AS docstring ORDER BY {mo_order} LIMIT $limit",
+            scoped,
+        )
+        entities = await self.execute(
+            f"{s.pre_any}MATCH (e) WHERE e.project_name IN cps "
+            f"AND (e:{NodeLabel.TYPE_DEF} OR e:{NodeLabel.CALLABLE} OR e:{NodeLabel.VALUE}) "
+            f"AND {e_path} STARTS WITH $path{s.node('e')} "
+            f"OPTIONAL MATCH (p)-[d:{defines}]->(e) WHERE true{s.node('p')}{s.edge('d')} "
+            f"RETURN e.uid AS uid, e.name AS name, e.qualified_name AS qn, {primary_label_expr('e')} AS label, "
+            "e.kind AS kind, e.visibility AS vis, e.signature AS sig, e.docstring AS docstring, "
+            f"e.line_start AS line_start, e.line_end AS line_end, {e_path} AS file_path, "
+            f"p.qualified_name AS parent_qn ORDER BY {e_order}, e.line_start LIMIT $limit",
+            scoped,
+        )
+        internal_edges = await self.execute(
+            f"{s.pre}MATCH (a {{project_name: cp}})-[r:{structural}]->(b) "
+            f"WHERE b.project_name IN cps AND {a_path} STARTS WITH $path AND {b_path} STARTS WITH $path "
+            f"AND a.uid <> b.uid{s.node('a', 'b')}{s.edge('r')} "
+            f"RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, {rel_type} AS rel_type, "
+            "properties(r) AS props ORDER BY rel_type, from_qn, to_qn LIMIT $edge_limit",
+            scoped,
+        )
+        fan_in = await self.execute(
+            f"{s.pre}MATCH (a {{project_name: cp}})-[r:{boundary}]->(b) "
+            f"WHERE b.project_name IN cps AND {b_path} STARTS WITH $path "
+            f"AND (a.file_path IS NULL OR NOT {a_path} STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
+            f"RETURN a.qualified_name AS from_qn, a.name AS from_name, {a_path} AS from_path, "
+            f"{primary_label_expr('a')} AS from_label, b.qualified_name AS to_qn, {rel_type} AS rel_type, "
+            "properties(r) AS props ORDER BY rel_type, to_qn, from_qn LIMIT $edge_limit",
+            scoped,
+        )
+        fan_out = await self.execute(
+            f"{s.pre}MATCH (a {{project_name: cp}})-[r:{boundary}]->(b) "
+            f"WHERE b.project_name IN cps AND {a_path} STARTS WITH $path "
+            f"AND (b.file_path IS NULL OR NOT {b_path} STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
+            "RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, b.name AS to_name, "
+            f"{b_path} AS to_path, {primary_label_expr('b')} AS to_label, {rel_type} AS rel_type, "
+            "properties(r) AS props ORDER BY rel_type, from_qn, to_qn LIMIT $edge_limit",
+            scoped,
+        )
+        docs = await self.execute(
+            f"{s.pre}MATCH (d)-[r:{documents}]->(e {{project_name: cp}}) "
+            f"WHERE {e_path} STARTS WITH $path{s.node('d', 'e')}{s.edge('r')} "
+            f"RETURN d.qualified_name AS doc_qn, d.name AS doc_name, {primary_label_expr('d')} AS doc_label, "
+            "e.qualified_name AS to_qn, r.link_type AS link_type ORDER BY to_qn, doc_qn LIMIT $limit",
+            scoped,
+        )
+        for row in (*internal_edges, *fan_in, *fan_out):
+            if isinstance(row.get("props"), dict):
+                row["props"] = {k: v for k, v in row["props"].items() if k != "view"}
         return {
             "modules": modules,
             "entities": entities,

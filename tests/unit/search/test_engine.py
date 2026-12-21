@@ -22,7 +22,9 @@ from code_atlas.search.engine import (
     _is_test_result,
     _prioritize_callers,
     _render_node_text,
+    _sub_dir,
     _truncate_to_budget,
+    analysis_path,
     analyze_query,
     assemble_context,
     count_tokens,
@@ -30,6 +32,7 @@ from code_atlas.search.engine import (
     expand_scope,
     hybrid_search,
     importance_factor,
+    narrow_for_analysis,
     rrf_fuse,
 )
 from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN, ImportanceSettings, SearchSettings
@@ -1335,3 +1338,135 @@ class TestProvenanceRanking:
         ranked = _boost_results(results)
 
         assert ranked[0].uid == "strong_undeclared"
+
+
+class TestNarrowForAnalysis:
+    """An analysis covers a directory of a checkout (ADR-0057): the named project's, narrowed
+    by a path relative to it, sub-projects inside it included."""
+
+    # A monorepo root `tb` with two subs; `services/authz` shares a raw prefix with auth.
+    ROOT = View.base(
+        ["tb", "tb/auth", "tb/authz", "tb/deep"],
+        dirs={"tb": "", "tb/auth": "services/auth", "tb/authz": "services/authz", "tb/deep": "services/auth/x/y"},
+    )
+
+    @pytest.mark.parametrize(
+        ("label", "path", "kept", "shown"),
+        [
+            (
+                "tb",
+                "",
+                ["tb", "tb/auth", "tb/authz", "tb/deep"],
+                ["", "services/auth", "services/authz", "services/auth/x/y"],
+            ),
+            ("tb", "src", ["tb"], [""]),
+            (
+                "tb",
+                "services",
+                ["tb", "tb/auth", "tb/authz", "tb/deep"],
+                ["", "services/auth", "services/authz", "services/auth/x/y"],
+            ),
+            # A raw prefix, as `STARTS WITH` reads it: it reaches both subs.
+            (
+                "tb",
+                "services/au",
+                ["tb", "tb/auth", "tb/authz", "tb/deep"],
+                ["", "services/auth", "services/authz", "services/auth/x/y"],
+            ),
+            # Inside a sub, the root holds no files.
+            ("tb", "services/auth/x", ["tb/auth", "tb/deep"], ["services/auth", "services/auth/x/y"]),
+            ("tb", "services/auth/", ["tb/auth", "tb/deep"], ["services/auth", "services/auth/x/y"]),
+            ("tb/auth", "", ["tb/auth", "tb/deep"], ["", "x/y"]),
+            ("tb/auth", "x", ["tb/auth", "tb/deep"], ["", "x/y"]),
+            ("tb/auth", "z", ["tb/auth"], [""]),
+            ("tb/authz", "", ["tb/authz"], [""]),
+        ],
+    )
+    def test_a_directory_keeps_the_projects_inside_it(self, label, path, kept, shown):
+        view = narrow_for_analysis(self.ROOT, label, path)
+        assert view is not None
+        assert list(view.code_projects) == kept
+        assert [view.code_dirs[p] for p in kept] == shown
+
+    def test_a_path_into_a_sub_reads_what_naming_the_sub_reads(self):
+        by_root = narrow_for_analysis(self.ROOT, "tb", "services/auth/x")
+        by_sub = narrow_for_analysis(self.ROOT, "tb/auth", "x")
+        assert by_root is not None
+        assert by_sub is not None
+        assert by_root.code_projects == by_sub.code_projects
+
+    def test_twins_share_a_directory(self):
+        lane = View.overlay(
+            own=["W", "W/auth"],
+            twins={"tb": "W", "tb/auth": "W/auth"},
+            shadow_paths={},
+            dirs={"W": "", "W/auth": "services/auth", "tb": "", "tb/auth": "services/auth"},
+        )
+        view = narrow_for_analysis(lane, "W/auth", "")
+        assert view is not None
+        assert view.code_projects == ("W/auth", "tb/auth")
+        assert dict(view.code_dirs) == {"W/auth": "", "tb/auth": ""}
+
+    def test_an_unknown_directory_is_read_only_for_the_whole_checkout(self):
+        view = View.base(["tb", "tb/auth"], dirs={"tb": ""})
+        whole = narrow_for_analysis(view, "tb", "")
+        assert whole is not None
+        assert whole.code_projects == ("tb", "tb/auth")
+        assert dict(whole.code_dirs) == {"tb": ""}
+        part = narrow_for_analysis(view, "tb", "src")
+        assert part is not None
+        assert part.code_projects == ("tb",)
+
+    def test_a_project_outside_the_checkouts_is_refused(self):
+        assert narrow_for_analysis(self.ROOT, "vault", "") is None
+
+    def test_the_path_is_normalised(self):
+        back = "\\"
+        assert analysis_path(f".{back}services{back}auth") == "services/auth"
+        assert analysis_path("././services/auth") == "services/auth"
+        view = narrow_for_analysis(self.ROOT, "tb", f"services{back}auth{back}x")
+        assert view is not None
+        assert view.code_projects == ("tb/auth", "tb/deep")
+
+    def test_a_sub_directory_keeps_its_own_case(self):
+        back = "\\"
+        assert _sub_dir(f"D:{back}Repo", "D:/Repo/Services/Auth/") == "Services/Auth"
+        assert _sub_dir("/repo", "/repo") == ""
+        assert _sub_dir("/repo", "/elsewhere/auth") is None
+        assert _sub_dir(None, "/repo/auth") is None
+
+    async def test_an_overlay_without_a_recorded_main_keeps_its_base_under_a_path(self):
+        """With no main checkout found (the overlay's main root went unrecorded), each base
+        still has a directory -- from its own name prefix -- so a path narrows the base
+        rather than dropping every file the worktree left alone."""
+        from code_atlas.search.engine import resolve_view
+
+        nodes = {
+            "tb": {"root_path": "/x/tb"},
+            "tb/auth": {"root_path": "/x/tb/services/auth"},
+            "tb@br": {"root_path": "/x/tb-br", "mode": "overlay", "base_project": "tb"},
+            "tb@br/auth": {"root_path": "/x/tb-br/services/auth", "mode": "overlay", "base_project": "tb/auth"},
+        }
+        inputs = {"tb@br": "tb", "tb@br/auth": "tb/auth"}
+
+        class Graph:
+            async def get_project_status(self, project_name=None):
+                return [{"n": {"name": n, **p}} for n, p in nodes.items()]
+
+            async def get_view_inputs(self, name):
+                base = inputs.get(name)
+                return {"mode": "overlay", "base_project": base, "shadow_paths": []} if base else None
+
+        view = await resolve_view(Graph(), "tb@br")  # ty: ignore[invalid-argument-type]
+        assert dict(view.code_dirs) == {
+            "tb@br": "",
+            "tb@br/auth": "services/auth",
+            "tb": "",
+            "tb/auth": "services/auth",
+        }
+        src = narrow_for_analysis(view, "tb@br", "src")
+        assert src is not None
+        assert src.code_projects == ("tb@br", "tb")
+        auth = narrow_for_analysis(view, "tb@br", "services/auth")
+        assert auth is not None
+        assert auth.code_projects == ("tb@br/auth", "tb/auth")

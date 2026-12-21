@@ -61,7 +61,8 @@ class View:
     projects: tuple[str, ...] = ()
     """Search scope: own project (and monorepo subs), bases, ``_global``, extra vaults."""
     code_projects: tuple[str, ...] = ()
-    """Analysis scope: own project and bases, without ``_global`` or vaults."""
+    """Analysis scope: own projects (monorepo subs included) and bases, without ``_global`` or
+    vaults; ``narrow_for_analysis`` cuts it to one directory."""
     bases: tuple[str, ...] = ()
     """The base projects an overlay view reads through to."""
     shadow: Mapping[str, bool] = field(default_factory=lambda: MappingProxyType({}))
@@ -76,11 +77,17 @@ class View:
     Defaults to ``{view: True}``; empty for a base view, which admits none."""
     checkouts: tuple[str, ...] = ()
     """The checkouts this view answers for, named in every query tool's answer (plan C26)."""
+    code_dirs: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    """Code project -> its directory, ``/``-separated: relative to its checkout's root as
+    ``resolve_view`` builds it (``""`` for the top project), relative to the analysed directory
+    once ``narrow_for_analysis`` has narrowed the view. A project without an entry has no known
+    directory and is shown with its stored paths."""
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "shadow", _frozen_map(self.shadow))
         object.__setattr__(self, "hidden", _frozen_map(self.hidden))
         object.__setattr__(self, "twins", _frozen_map(self.twins))
+        object.__setattr__(self, "code_dirs", _frozen_map(self.code_dirs))
         views = self.views or ({self.view: True} if self.view is not None else {})
         object.__setattr__(self, "views", _frozen_map(views))
 
@@ -133,15 +140,17 @@ class View:
         code_projects: Sequence[str] | None = None,
         hidden: Iterable[str] = (),
         checkouts: Sequence[str] = (),
+        dirs: Mapping[str, str] | None = None,
     ) -> View:
         """A base view over *projects*; *code_projects* defaults to the same list. *hidden* names
         the worktree projects that are not this view's (plan C26): ``get_node``, which is not
-        project-scoped, must not answer from them."""
+        project-scoped, must not answer from them. *dirs* is ``code_dirs``."""
         return cls(
             projects=tuple(projects),
             code_projects=tuple(projects if code_projects is None else code_projects),
             hidden=dict.fromkeys(hidden, True),
             checkouts=tuple(checkouts),
+            code_dirs=dirs or {},
         )
 
     @classmethod
@@ -154,20 +163,26 @@ class View:
         extra: Sequence[str] = (),
         hidden: Iterable[str] = (),
         checkouts: Sequence[str] = (),
+        dirs: Mapping[str, str] | None = None,
     ) -> View:
         """Worktree ``own[0]``'s view (``own`` also lists its monorepo subs), reading through the
         base projects in *twins* (base -> the own project overlaying it) outside each base's
-        *shadow_paths*. *extra* are the vaults searched beside it."""
+        *shadow_paths*. *extra* are the vaults searched beside it. Its code is every own project
+        and every base; *dirs* is ``code_dirs``."""
         bases = tuple(twins)
         projects = dict.fromkeys([*own, *bases, *extra])
         return cls(
             view=own[0],
             projects=tuple(projects),
-            code_projects=(own[0], *(b for b, w in twins.items() if w == own[0])),
+            code_projects=tuple(dict.fromkeys([*own, *bases])),
+            code_dirs=dirs or {},
             bases=bases,
             shadow={f"{base}|{path}": True for base, paths in shadow_paths.items() for path in paths},
             hidden=dict.fromkeys(hidden, True),
             twins={base: (w,) for base, w in twins.items()},
+            # Each own project's indexer writes its OVL_ edges under its own name, a monorepo
+            # sub-project's included: the view admits them all.
+            views=dict.fromkeys(own, True),
             checkouts=tuple(checkouts) or (own[0],),
         )
 
@@ -183,11 +198,12 @@ class View:
         extra: Sequence[str] = (),
         hidden: Iterable[str] = (),
         checkouts: Sequence[str] = (),
+        dirs: Mapping[str, str] | None = None,
     ) -> View:
         """Several checkouts at once (plan C26): *own* lists each one's projects, *overlays* the
         overlay views among them -- whose ``OVL_`` edges are all admitted -- and *shadow* the
         ``"<base>|<path>"`` keys that none of them leaves unchanged. With no overlay listed this
-        is a base view over *own* and *bases*."""
+        is a base view over *own* and *bases*. *dirs* is ``code_dirs``."""
         projects = tuple(dict.fromkeys([*own, *bases, *extra]))
         return cls(
             view=overlays[0] if overlays else None,
@@ -199,6 +215,7 @@ class View:
             twins={base: tuple(ws) for base, ws in twins.items()},
             views=dict.fromkeys(overlays, True),
             checkouts=tuple(checkouts),
+            code_dirs=dirs or {},
         )
 
 

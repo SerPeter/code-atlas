@@ -146,6 +146,11 @@ def _require_base(view: View) -> None:
     siblings and parent from that checkout's uid, ``trace_path_between``,
     ``compute_blast_radius``, ``batch_call_stats``, and ``get_linked_docs`` following a
     DOCUMENTS edge into another checkout.
+
+    An analysis read answers for the project it names alone, with ``project_name = ?``: it does
+    not read ``View.code_projects`` or ``View.code_dirs``. A monorepo root's analysis therefore
+    covers the root's own files, not its sub-projects', and a ``path`` into a sub-project's
+    directory finds nothing there; a sub-project named directly answers for its own files.
     """
     if view.is_overlay:
         raise ValueError("the SQLite backend holds no overlay and answers only a base view")

@@ -271,7 +271,8 @@ def view_aware() -> dict[tuple[str, str], set[str]]:
     return {(rel, fn): names for rel in SCANNED for fn, names in _view_aware_functions(_parse(rel)).items()}
 
 
-RATCHET = {(e["file"], fn) for e in ALLOWLIST["not_yet_view_aware"] for fn in e["functions"]}
+# Absent once every read is converted (TOML has no empty array of tables).
+RATCHET = {(e["file"], fn) for e in ALLOWLIST.get("not_yet_view_aware", []) for fn in e["functions"]}
 FILTERED_IN_PYTHON = {e["method"] for e in ALLOWLIST["filtered_in_python"]}
 
 
@@ -367,7 +368,7 @@ class TestAllowlist:
         entries = [
             *ALLOWLIST["untyped"],
             *ALLOWLIST["physical"],
-            *ALLOWLIST["not_yet_view_aware"],
+            *ALLOWLIST.get("not_yet_view_aware", []),
             *ALLOWLIST["filtered_in_python"],
         ]
         entries.append(ALLOWLIST["detach_delete"])
@@ -715,6 +716,48 @@ class TestRenderedQueries:
         )
         problems = [p for q, _ in overlay for p in overlay_form_violations(q)]
         assert not problems, f"{method}: {problems}"
+
+
+class TestDirectoryScope:
+    """An analysis over a monorepo root and its sub-projects (``AnalysisScope.dirs``) matches and
+    shows every path under its project's directory prefix; any other view binds none."""
+
+    # The root `p` and its sub `p/sub` at `sub/`, as narrow_for_analysis leaves them.
+    DIRS = View.base(["p", "p/sub"], dirs={"p": "", "p/sub": "sub"})
+
+    @staticmethod
+    async def _record_at(method, view, tmp_path, monkeypatch):
+        client, recorder = _recording_client(tmp_path, monkeypatch, _ROWS.get(method))
+        args = _call_args(method)
+        if "path" in args:
+            args["path"] = "pkg"
+        await getattr(client, method)(**args, view=view)
+        return recorder.queries
+
+    @pytest.mark.parametrize(
+        "view",
+        [View.base(["p"]), View.base(["p", "p/sub"], dirs={"p": "", "p/sub": ""}), _OVERLAY],
+        ids=["plain", "one-directory", "overlay"],
+    )
+    @pytest.mark.parametrize("method", VIEW_READS)
+    async def test_a_view_without_directories_binds_none(self, method, view, tmp_path, monkeypatch):
+        for query, params in await self._record_at(method, view, tmp_path, monkeypatch):
+            assert "$code_dirs" not in query, f"{method}: {query}"
+            assert "pd[" not in query, f"{method}: {query}"
+            assert "code_dirs" not in params, method
+
+    @pytest.mark.parametrize("method", VIEW_READS)
+    async def test_a_directory_view_reads_every_path_under_its_prefix(self, method, tmp_path, monkeypatch):
+        for query, params in await self._record_at(method, self.DIRS, tmp_path, monkeypatch):
+            if "$code_projects" not in query:
+                continue
+            assert not re.search(r"\b\w+\.file_path STARTS WITH \$path", query), f"{method}: {query}"
+            if "pd[" in query:
+                assert "$code_dirs AS pd" in query, f"{method}: {query}"
+                assert params["code_dirs"] == {"p/sub": "sub/"}, method
+            # The Memgraph 3.15 planner rule: no label disjunction under an UNWIND.
+            if "UNWIND cps AS cp" in query:
+                assert not re.search(r"\(\w+:\w+\s*(?:OR\s+\w+:\w+|\|)", query), f"{method}: {query}"
 
 
 class TestTraversalShapes:

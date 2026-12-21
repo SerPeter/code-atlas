@@ -1596,3 +1596,564 @@ class TestCliSearchCheckout:
         # An indexed checkout, or an explicit scope, carries no warning.
         assert "warning" not in self._search(settings, monkeypatch, roots[B])[1]
         assert "warning" not in self._search(settings, monkeypatch, nowhere, "--scope", B)[1]
+
+
+# -- Analyses (plan PR4) ----------------------------------------------------------------------
+#
+# Added on top of the base seed. ``lib.py`` is unshadowed everywhere: ``only_w`` is called only
+# by W's own ``target_fn`` (an ``OVL_CALLS``), ``by_mod`` only by the base ``helper`` in the
+# ``mod.py`` W replaced, and ``alive`` by the base ``top`` -- the control. ``pkg/a.py`` sits in
+# the package whose ``__init__.py`` W replaced, reached from W's Package over ``OVL_CONTAINS``
+# (seeded by hand: PR7's Hook B writes it). Only these carry a ``kind``, so only they can be
+# dead-code candidates.
+
+_ANALYSIS_NODES = [
+    ("Module", "tb:lib", B, "lib.py", ""),
+    ("Callable", "tb:lib.only_w", B, "lib.py", "function"),
+    ("Callable", "tb:lib.by_mod", B, "lib.py", "function"),
+    ("Callable", "tb:lib.alive", B, "lib.py", "function"),
+    ("Module", "tb:pkg.a", B, "pkg/a.py", ""),
+]
+
+_ANALYSIS_EDGES = [
+    ("DEFINES", "tb:lib", "tb:lib.only_w", None),
+    ("DEFINES", "tb:lib", "tb:lib.by_mod", None),
+    ("DEFINES", "tb:lib", "tb:lib.alive", None),
+    ("OVL_CALLS", "tb@br:mod.target_fn", "tb:lib.only_w", W),
+    ("CALLS", "tb:mod.helper", "tb:lib.by_mod", None),
+    ("CALLS", "tb:util.top", "tb:lib.alive", None),
+    ("CONTAINS", "tb:pkg", "tb:pkg.a", None),
+    ("OVL_CONTAINS", "tb@br:pkg", "tb:pkg.a", W),
+]
+
+# git_commit_count per uid: main's history on the base nodes, W's own on its changed file.
+_MINED = {"tb:util.top": 5, "tb:mod.target_fn": 9, "tb@br:mod.target_fn": 2}
+
+
+@pytest.fixture
+async def analysed(world: GraphClient) -> GraphClient:
+    for label, uid, project, file_path, kind in _ANALYSIS_NODES:
+        await world.execute_write(
+            f"CREATE (n:{label}:Entity {{uid: $uid, project_name: $p, file_path: $f, name: $name, "
+            "qualified_name: $qn, kind: $kind})",
+            {"uid": uid, "p": project, "f": file_path, "name": uid.rsplit(".", 1)[-1], "qn": uid.split(":", 1)[1]}
+            | {"kind": kind or None},
+        )
+    for rel, a, b, view in _ANALYSIS_EDGES:
+        props = "{view: $view, retarget: false}" if view else ""
+        await world.execute_write(
+            f"MATCH (a {{uid: $a}}), (b {{uid: $b}}) CREATE (a)-[:{rel} {props}]->(b)", {"a": a, "b": b, "view": view}
+        )
+    await world.execute_write(
+        "UNWIND $rows AS row MATCH (n {uid: row.uid}) SET n.git_commit_count = row.n, n.git_author_count = 1",
+        {"rows": [{"uid": uid, "n": n} for uid, n in _MINED.items()]},
+    )
+    return world
+
+
+async def _dead(graph: GraphClient, project: str, view: View | None = None) -> set[str]:
+    view = view or await resolve_view(graph, project)
+    return {r["qn"] for r in await graph.get_dead_code_candidates(project, "", view=view)}
+
+
+class TestDeadCode:
+    """The T3 dead-code table: "unused" means unused in the view that asks."""
+
+    async def test_a_base_fn_called_only_from_the_worktree_is_dead_in_main_and_alive_there(self, analysed):
+        assert "lib.only_w" in await _dead(analysed, B)
+        assert "lib.only_w" not in await _dead(analysed, W)
+
+    async def test_a_base_fn_whose_only_caller_file_is_shadowed_is_dead_in_the_worktree(self, analysed):
+        assert "lib.by_mod" not in await _dead(analysed, B)
+        assert "lib.by_mod" in await _dead(analysed, W)
+        # A sibling overlay that left mod.py alone keeps main's caller.
+        assert "lib.by_mod" not in await _dead(analysed, W2)
+
+    async def test_a_sibling_overlays_call_keeps_nothing_alive(self, analysed):
+        """The edge predicate: W2's OVL_CALLS joins two nodes W sees, and is still not W's edge."""
+        await analysed.execute_write(
+            "MATCH (a {uid: 'tb:util.top'}), (b {uid: 'tb:lib.by_mod'}) CREATE (a)-[:OVL_CALLS {view: $v}]->(b)",
+            {"v": W2},
+        )
+        assert "lib.by_mod" in await _dead(analysed, W)
+
+    async def test_the_base_view_answers_as_if_no_overlay_existed(self, analysed):
+        """Main's view hides every worktree, so it takes the scoped form; today's text agrees."""
+        assert await _dead(analysed, B) == await _dead(analysed, B, View.base([B])) == {"lib.only_w"}
+        assert await _dead(analysed, W) == {"lib.by_mod"}
+
+
+class TestCentrality:
+    async def test_overlay_edges_count_in_the_worktree_and_not_in_main(self, analysed):
+        hubs = {}
+        for project in (B, W):
+            data = await analysed.get_centrality_data(project, "", 50, view=await resolve_view(analysed, project))
+            hubs[project] = {r["qn"]: r["called_by"] for r in data["hubs"]}
+            leaves = {r["qn"] for r in data["leaves"]}
+            assert ("lib.only_w" in leaves) is (project == B)
+        assert "lib.only_w" not in hubs[B]
+        assert hubs[W]["lib.only_w"] == 1
+        # W2's OVL_CALLS joins two base nodes W sees, and is still not W's edge.
+        assert "util.other" not in hubs[W]
+        # The base caller's retarget into W's twin counts as a call; W2's OVL_CALLS never does.
+        assert hubs[B]["mod.target_fn"] == hubs[W]["mod.target_fn"] == 1
+
+
+class TestCommunityInputs:
+    """A community over a mixed module set: W's version of the files it changed, main's of the rest."""
+
+    @staticmethod
+    async def _inputs(graph: GraphClient, project: str):
+        from code_atlas.server.analysis import _fetch_community_inputs
+
+        modules, calls = await _fetch_community_inputs(graph, project, "", view=await resolve_view(graph, project))
+        return {m["file_path"]: m["uid"] for m in modules}, {(c["from_path"], c["to_path"]): c["calls"] for c in calls}
+
+    async def test_the_worktree_reads_its_own_module_and_main_for_the_rest(self, analysed):
+        modules, calls = await self._inputs(analysed, W)
+        assert modules == {
+            "mod.py": "tb@br:mod",
+            "caller.py": "tb:caller",
+            "lib.py": "tb:lib",
+            "pkg/a.py": "tb:pkg.a",
+        }
+        # EnvVar SECRET sits on mod.py and is never shadowed (D4); the shadowed helper's calls are gone.
+        assert calls == {
+            ("caller.py", "mod.py"): 1,
+            ("mod.py", "lib.py"): 1,
+            ("util.py", "lib.py"): 1,
+            ("util.py", "mod.py"): 2,
+            ("mod.py", "util.py"): 1,
+        }
+
+    async def test_main_reads_its_own_copy(self, analysed):
+        modules, calls = await self._inputs(analysed, B)
+        assert modules["mod.py"] == "tb:mod"
+        assert calls == {
+            ("caller.py", "mod.py"): 1,
+            ("mod.py", "lib.py"): 1,
+            ("util.py", "lib.py"): 1,
+            ("util.py", "mod.py"): 2,
+            ("mod.py", "util.py"): 2,
+        }
+
+
+class TestPackageDiagram:
+    async def test_a_shadowed_init_reaches_the_base_children_over_overlay_contains(self, analysed):
+        for project in (B, W):
+            view = await resolve_view(analysed, project)
+            rows = await analysed.get_diagram_packages(project, "", 20, view=view)
+            assert [(r["parent_qn"], r["child_qn"]) for r in rows] == [("pkg", "pkg.a")], project
+            overview = await analysed.get_structure_overview(project, "", 20, view=view)
+            assert [(r["package"], r["modules"]) for r in overview["packages"]] == [("pkg", 1)], project
+
+
+class TestGitSignals:
+    async def test_base_rows_are_marked_as_mains_history(self, analysed):
+        from code_atlas.server.analysis import analyze_repo
+
+        answers = {}
+        for project in (B, W):
+            result = await analyze_repo(analysed, "git_signals", project, view=await resolve_view(analysed, project))
+            answers[project] = [
+                (r["qualified_name"], r["commit_count"], r.get("history_source")) for r in result["hotspots"]
+            ]
+        assert answers[B] == [("mod.target_fn", 9, None), ("util.top", 5, None)]
+        # W's changed file answers with its own count; the shadowed base row is gone.
+        assert answers[W] == [("util.top", 5, "base"), ("mod.target_fn", 2, None)]
+
+
+async def test_module_summary_reports_overlay_edges_by_their_base_type(analysed):
+    view = await resolve_view(analysed, W)
+    data = await analysed.get_module_summary(W, "mod.py", 50, 50, view=view)
+    fan_in = {(r["from_qn"], r["to_qn"], r["rel_type"]) for r in data["fan_in"]}
+    assert ("caller.run", "mod.target_fn", "CALLS") in fan_in
+    assert all("view" not in (r["props"] or {}) for r in (*data["fan_in"], *data["fan_out"]))
+    assert {r["rel_type"] for r in (*data["fan_in"], *data["fan_out"])} <= {"CALLS"}
+
+
+async def test_a_label_disjunction_anchor_reads_every_code_project(analysed):
+    """Memgraph 3.15 plans `UNWIND cps AS cp MATCH (n {project_name: cp}) WHERE (n:A OR n:B) AND
+    <property filter>` as a Union of label scans under a Distinct on `n` alone, so a node seen
+    for the first `cp` is dropped for the next one and the project filter then discards it: every
+    project after the first answered nothing. W's code projects are (W, B), so it was B's rows
+    -- the files W left alone -- that vanished."""
+    from code_atlas.server.analysis import fetch_doc_modules
+
+    for project in (B, W):
+        view = await resolve_view(analysed, project)
+        summary = await analysed.get_module_summary(project, "lib.py", 50, 50, view=view)
+        assert {e["qn"] for e in summary["entities"]} == {"lib.only_w", "lib.by_mod", "lib.alive"}, project
+        patterns = await analysed.get_patterns_data(project, "util.py", 50, view=view)
+        assert patterns["docstring"] == [{"total": 5, "documented": 0}], project
+        docs, links = await fetch_doc_modules(analysed, project, view=view)
+        assert [d["uid"] for d in docs] == ["tb:note:why"], project
+        # W's citation of its own twin (OVL_DOCUMENTS) stands in for the shadowed base one.
+        assert [(r["from_path"], r["to_path"], r["links"]) for r in links] == [("wiki/why.md", "mod.py", 1)], project
+
+
+async def test_a_label_disjunction_on_the_far_end_reads_every_code_project_in_either_order(analysed):
+    """The same planner bug, one choice away: a read anchored on `UNWIND cps AS cp` with a label
+    disjunction on the far end of the edge is correct only while Memgraph starts from the anchor.
+    Started from the disjunction, a Distinct on the far node keeps it for the first `cp` alone, so
+    the anchor's other projects lose the rows through it. Each project contributes one row here,
+    and the answer must not depend on which project `code_projects` lists first."""
+    from dataclasses import replace
+
+    from code_atlas.server.analysis import fetch_external_imports
+
+    await analysed.execute_write(
+        "CREATE (:ExternalPackage:Entity {uid: 'tb@br:ext/requests', project_name: $w, name: 'requests', "
+        "qualified_name: 'requests'}), "
+        "(:ExternalSymbol:Entity {uid: 'tb:ext/requests.get', project_name: $b, name: 'get', "
+        "qualified_name: 'requests.get'})",
+        {"w": W, "b": B},
+    )
+    await analysed.execute_write(
+        "MATCH (w {uid: 'tb@br:mod'}), (p {uid: 'tb@br:ext/requests'}), (b {uid: 'tb:lib'}), "
+        "(g {uid: 'tb:ext/requests.get'}) CREATE (w)-[:IMPORTS]->(p), (b)-[:IMPORTS]->(g)"
+    )
+    worktree = await resolve_view(analysed, W)
+    every = await resolve_view(analysed, W, checkout=["all"])
+    for view in (worktree, replace(worktree, code_projects=worktree.code_projects[::-1])):
+        _packages, links = await fetch_external_imports(analysed, W, view=view)
+        assert sorted((r["from_path"], r["to_qn"], r["links"]) for r in links) == [
+            ("lib.py", "requests.get", 1),
+            ("mod.py", "requests", 1),
+        ], view.code_projects
+    for view in (every, replace(every, code_projects=every.code_projects[::-1])):
+        rows = await analysed.get_diagram_packages(W, "", 20, view=view)
+        # Main's CONTAINS and W's OVL_CONTAINS reach the one base child: one row each.
+        assert [(r["parent_qn"], r["child_qn"]) for r in rows] == [("pkg", "pkg.a")] * 2, view.code_projects
+
+
+async def test_the_analysis_anchor_keeps_the_project_index(analysed):
+    """Plan PR4's check: one UNWIND anchor per project keeps the label+project_name index seek
+    that today's `{project_name: $project}` anchor gets."""
+    plans = {}
+    for name, project, view in (("plain", B, View.base([B])), ("overlay", W, await resolve_view(analysed, W))):
+        recorded: list[tuple[str, dict]] = []
+
+        async def record(query, params=None, _sink=recorded):
+            _sink.append((query, dict(params or {})))
+            return []
+
+        original = analysed.execute
+        analysed.execute = record  # type: ignore[method-assign]
+        try:
+            await analysed.get_complexity_hotspots(project, "", 5, view=view)
+        finally:
+            analysed.execute = original  # type: ignore[method-assign]
+        ((query, params),) = recorded
+        rows = await analysed.execute(f"EXPLAIN {query}", params)
+        plans[name] = " ".join(str(next(iter(r.values()))) for r in rows)
+    scans = {name: re.findall(r"ScanAll\w*(?: \([^)]*\))?", plan) for name, plan in plans.items()}
+    assert scans["plain"] == ["ScanAllByLabelProperties (n :Callable {project_name})"], plans
+    assert scans["overlay"] == scans["plain"], plans
+
+
+class TestAnalysisTools:
+    """The analysis tools read in the session's view and name the checkout they answered for."""
+
+    async def test_a_worktree_session_answers_for_its_checkout(self, analysed, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        dead = await _invoke_tool(session, "find_dead_code", exclude_tests=False)
+        assert dead["checkout"] == [W]
+        assert dead["project"] == W
+        assert {r["qualified_name"] for r in dead["dead_code"]} == {"lib.by_mod"}
+        diagram = await _invoke_tool(session, "generate_diagram", type="packages")
+        assert diagram["checkout"] == [W]
+
+    async def test_the_checkout_override_answers_for_main(self, analysed, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "analyze_repo", analysis="dead_code", checkout="main")
+        assert result["checkout"] == [B]
+        assert result["project"] == B
+        assert {r["qualified_name"] for r in result["dead_code"]} == {"lib.only_w"}
+
+    async def test_an_unknown_checkout_is_an_error(self, analysed, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        result = await _invoke_tool(make_session(W), "find_hotspots", checkout="nope")
+        assert result["code"] == "UNKNOWN_CHECKOUT"
+
+
+# Every analysis tool, with the minimal arguments it needs.
+_ANALYSIS_TOOLS = [
+    ("analyze_repo", {"analysis": "structure"}),
+    ("generate_diagram", {"type": "packages"}),
+    ("find_dead_code", {"exclude_tests": False}),
+    ("find_complexity_hotspots", {}),
+    ("find_communities", {}),
+    ("find_hotspots", {}),
+    ("summarize_module", {"path": "lib.py"}),
+]
+
+# The checkout override and what each answer must name: the session's own checkout, another
+# worktree, a union, every checkout of the repository.
+_CHECKOUT_CASES = [
+    ("", [W]),
+    (W2, [W2]),
+    (f'["{W}", "{W2}"]', [W, W2]),
+    ("all", [B, W, FULL, W2]),
+]
+
+
+@pytest.fixture
+async def with_full(analysed: GraphClient) -> GraphClient:
+    """The full worktree's own dead function, and a physical CALLS from its copy of ``target_fn``
+    into main's ``only_w``: neither is main's code, so neither may move main's answers."""
+    await analysed.execute_write(
+        "CREATE (:Callable:Entity {uid: 'tb@full:lib.full_only', project_name: $p, file_path: 'lib.py', "
+        "name: 'full_only', qualified_name: 'lib.full_only', kind: 'function'})",
+        {"p": FULL},
+    )
+    await analysed.execute_write(
+        "MATCH (a {uid: 'tb@full:mod.target_fn'}), (b {uid: 'tb:lib.only_w'}) CREATE (a)-[:CALLS]->(b)"
+    )
+    return analysed
+
+
+class TestAnalysisToolCheckouts:
+    """C26 for every analysis tool: the session's checkout by default, every override honoured,
+    and the checkout named in the answer."""
+
+    @pytest.mark.parametrize(("tool", "args"), _ANALYSIS_TOOLS, ids=[t for t, _ in _ANALYSIS_TOOLS])
+    async def test_every_tool_names_the_checkout_it_answered_for(self, analysed, make_session, tool, args):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        for checkout, named in _CHECKOUT_CASES:
+            result = await _invoke_tool(session, tool, **args, checkout=checkout)
+            assert "error" not in result, (checkout, result)
+            assert result["checkout"] == named, checkout
+        result = await _invoke_tool(session, tool, **args, checkout="nope")
+        assert result["code"] == "UNKNOWN_CHECKOUT"
+        assert "checkout" not in result
+
+    async def test_dead_code_follows_the_override(self, with_full, make_session):
+        """Each checkout's answer, from one worktree session: the override is read, not just named."""
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(W)
+        dead = {}
+        for checkout, _named in (*_CHECKOUT_CASES, ("main", [B])):
+            result = await _invoke_tool(session, "find_dead_code", exclude_tests=False, checkout=checkout)
+            dead[checkout] = {(r["qualified_name"], r["file_path"]) for r in result["dead_code"]}
+        assert dead[""] == {("lib.by_mod", "lib.py")}
+        # W2 left mod.py alone, so main's helper still calls by_mod; W's OVL_CALLS is not W2's.
+        assert dead[W2] == {("lib.only_w", "lib.py")}
+        # The union keeps main's mod.py (W2 left it unchanged) and admits W's OVL_CALLS.
+        assert dead[f'["{W}", "{W2}"]'] == set()
+        # Main hides the full worktree: its dead function and its stray call are not main's.
+        assert dead["main"] == {("lib.only_w", "lib.py")}
+        # "all" is every checkout combined: the full worktree's function is listed, its call and
+        # W's OVL_CALLS keep only_w alive, and main's unshadowed helper keeps by_mod alive.
+        assert dead["all"] == {("lib.full_only", "lib.py")}
+
+
+class TestMainIgnoresTheFullWorktree:
+    """A main session's analyses answer for main alone, beside a full worktree of the same repository."""
+
+    async def test_main_neither_lists_nor_counts_the_full_worktree(self, with_full, make_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = make_session(B)
+        dead = await _invoke_tool(session, "find_dead_code", exclude_tests=False)
+        assert dead["checkout"] == [B]
+        assert {r["qualified_name"] for r in dead["dead_code"]} == {"lib.only_w"}
+        centrality = await with_full.get_centrality_data(B, "", 50, view=await resolve_view(with_full, B))
+        assert "lib.only_w" not in {r["qn"] for r in centrality["hubs"]}
+        assert "lib.only_w" in {r["qn"] for r in centrality["leaves"]}
+        structure = await _invoke_tool(session, "analyze_repo", analysis="structure")
+        everything = await _invoke_tool(session, "analyze_repo", analysis="structure", checkout="all")
+        assert structure["checkout"] == [B]
+        # Main's 12 Callables; "all" adds W's two, W2's one and the full worktree's two.
+        assert structure["label_counts"]["Callable"] == 12
+        assert everything["label_counts"]["Callable"] == 17
+
+
+# -- An analysis covers a directory (PR #58) ------------------------------------------------
+#
+# A second, separate seed: the monorepo ``mr`` with the sub-project ``mr/auth`` at
+# ``services/auth``, and the overlay worktree ``mr@br`` whose sub-project ``mr@br/auth``
+# changed ``auth/service.py``. Both versions of ``authenticate`` call main's ``issue``: main's
+# over CALLS, the worktree's over an OVL_CALLS its sub-project wrote under its own name.
+# Directories are not stored: each comes from the Project's root_path below its checkout's top.
+
+MR, MRA, MW, MWA = "mr", "mr/auth", "mr@br", "mr@br/auth"
+
+_MONO_PROJECTS = [
+    {"uid": MR, "mode": "full", "root_path": "/r/mr"},
+    {"uid": MRA, "mode": "full", "root_path": "/r/mr/services/auth"},
+    {
+        "uid": MW,
+        "mode": "overlay",
+        "base_project": MR,
+        "shadow_paths": [],
+        "main_root": "/r/mr",
+        "root_path": "/r/mr-br",
+    },
+    {
+        "uid": MWA,
+        "mode": "overlay",
+        "base_project": MRA,
+        "shadow_paths": ["auth/service.py"],
+        "root_path": "/r/mr-br/services/auth",
+    },
+]
+
+# Each node: its label, uid, project, file_path and kind.
+_MONO_NODES = [
+    ("Module", "mr:app", MR, "app.py", None),
+    ("Callable", "mr:app.root_fn", MR, "app.py", "function"),
+    ("Module", "mr/auth:auth.service", MRA, "auth/service.py", None),
+    ("Callable", "mr/auth:auth.service.authenticate", MRA, "auth/service.py", "function"),
+    ("Module", "mr/auth:auth.tokens", MRA, "auth/tokens.py", None),
+    ("Callable", "mr/auth:auth.tokens.issue", MRA, "auth/tokens.py", "function"),
+    ("Module", "mr@br/auth:auth.service", MWA, "auth/service.py", None),
+    ("Callable", "mr@br/auth:auth.service.authenticate", MWA, "auth/service.py", "function"),
+]
+
+_MONO_EDGES = [
+    ("DEFINES", "mr:app", "mr:app.root_fn", None),
+    ("DEFINES", "mr/auth:auth.service", "mr/auth:auth.service.authenticate", None),
+    ("DEFINES", "mr/auth:auth.tokens", "mr/auth:auth.tokens.issue", None),
+    ("DEFINES", "mr@br/auth:auth.service", "mr@br/auth:auth.service.authenticate", None),
+    ("CALLS", "mr/auth:auth.service.authenticate", "mr/auth:auth.tokens.issue", None),
+    ("OVL_CALLS", "mr@br/auth:auth.service.authenticate", "mr/auth:auth.tokens.issue", MWA),
+]
+
+
+@pytest.fixture
+async def mono(graph_client: GraphClient) -> GraphClient:
+    await graph_client.ensure_schema()
+    await graph_client.execute_write(
+        "UNWIND $rows AS row CREATE (p:Project:Entity) SET p = row, p.name = row.uid, p.project_name = row.uid",
+        {"rows": _MONO_PROJECTS},
+    )
+    for label, uid, project, file_path, kind in _MONO_NODES:
+        qn = uid.split(":", 1)[1]
+        await graph_client.execute_write(
+            f"CREATE (n:{label}:Entity {{uid: $uid, project_name: $p, file_path: $f, name: $name, "
+            "qualified_name: $qn, kind: $kind, line_start: $line})",
+            # The worktree's copy sits lower in its file: the line tells the two versions apart.
+            {"uid": uid, "p": project, "f": file_path, "name": qn.rsplit(".", 1)[-1], "qn": qn, "kind": kind}
+            | {"line": 7 if project == MWA else 1},
+        )
+    for rel, a, b, view in _MONO_EDGES:
+        props = "{view: $view, retarget: false}" if view else ""
+        await graph_client.execute_write(
+            f"MATCH (a {{uid: $a}}), (b {{uid: $b}}) CREATE (a)-[:{rel} {props}]->(b)", {"a": a, "b": b, "view": view}
+        )
+    return graph_client
+
+
+@pytest.fixture
+def mono_session(mono, event_bus, settings, monkeypatch):
+    """An MCP session serving *project* over the monorepo seed."""
+    from code_atlas.search.embeddings import EmbedClient
+    from code_atlas.search.ratelimit import unpaced
+    from code_atlas.server import mcp
+
+    def make(project: str) -> mcp.AppContext:
+        async def served(_app):
+            return project
+
+        monkeypatch.setattr(mcp, "_served_project", served)
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        return mcp.AppContext(graph=mono, bus=event_bus, settings=settings, embed=embed, limiter=unpaced())
+
+    return make
+
+
+async def _mono_dead(session, **kwargs) -> tuple[str, list[tuple[str, str, int]]]:
+    """The project an answer names, and its dead code as (qualified name, path, line), sorted."""
+    from tests.unit.server.test_mcp import _invoke_tool
+
+    result = await _invoke_tool(session, "find_dead_code", exclude_tests=False, **kwargs)
+    assert "error" not in result, result
+    return result["project"], sorted(
+        (r["qualified_name"], r["file_path"], r["line_start"]) for r in result["dead_code"]
+    )
+
+
+_AUTHENTICATE = "auth.service.authenticate"
+_ROOT_FN = ("app.root_fn", "app.py", 1)
+
+
+class TestAnalysisCoversADirectory:
+    """An analysis covers a directory of a checkout: the named project's, narrowed by ``path``."""
+
+    async def test_a_sub_projects_directory_is_derived_from_its_checkouts_root(self, mono):
+        assert dict((await resolve_view(mono, MR)).code_dirs) == {MR: "", MRA: "services/auth"}
+        lane = await resolve_view(mono, MW)
+        assert dict(lane.code_dirs) == {MW: "", MWA: "services/auth", MR: "", MRA: "services/auth"}
+
+    @pytest.mark.parametrize("project", [MWA, MRA])
+    async def test_a_sub_project_named_beside_a_checkout_reads_that_checkouts_sub_project(self, mono_session, project):
+        """Q1: the sub-project named beside ``checkout`` -- by the worktree's name or main's --
+        reads the worktree's version of it and is labelled with it, never the checkout's root."""
+        project_name, dead = await _mono_dead(mono_session(MR), project=project, checkout=MW)
+        assert project_name == project
+        # The worktree's own authenticate (line 7); main's is shadowed. Its OVL_CALLS keeps issue alive.
+        assert dead == [(_AUTHENTICATE, "auth/service.py", 7)]
+
+    async def test_a_worktree_sub_project_named_alone_reads_its_checkout(self, mono_session):
+        """Named alone it resolves its whole checkout, so the view must still admit the
+        OVL_CALLS the sub-project wrote under its own name, not only the root's."""
+        project_name, dead = await _mono_dead(mono_session(MR), project=MWA)
+        assert project_name == MWA
+        assert dead == [(_AUTHENTICATE, "auth/service.py", 7)]
+        # Main's sub-project, named alone, is main's copy.
+        assert await _mono_dead(mono_session(MR), project=MRA) == (MRA, [(_AUTHENTICATE, "auth/service.py", 1)])
+
+    async def test_the_worktree_root_reads_its_sub_project_under_its_directory(self, mono_session):
+        """The default from a worktree session: the root and its sub-project, the sub-project's
+        file under ``services/auth``, and the sub-project's own OVL_CALLS admitted."""
+        session = mono_session(MW)
+        project_name, dead = await _mono_dead(session)
+        assert project_name == MW
+        assert dead == [_ROOT_FN, (_AUTHENTICATE, "services/auth/auth/service.py", 7)]
+        assert (await _mono_dead(session, path="services/auth"))[1] == dead[1:]
+
+    async def test_all_counts_each_checkouts_copy(self, mono_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = mono_session(MR)
+        _project, dead = await _mono_dead(session, checkout="all")
+        assert dead == [
+            _ROOT_FN,
+            (_AUTHENTICATE, "services/auth/auth/service.py", 1),
+            (_AUTHENTICATE, "services/auth/auth/service.py", 7),
+        ]
+        structure = await _invoke_tool(session, "analyze_repo", analysis="structure", checkout="all")
+        assert structure["label_counts"]["Callable"] == 4
+        lane = await _invoke_tool(session, "analyze_repo", analysis="structure", checkout=MW)
+        assert lane["label_counts"]["Callable"] == 3
+        # Communities key a module by uid: the two copies of auth.service are two members.
+        communities = await _invoke_tool(session, "find_communities", checkout="all")
+        assert "error" not in communities, communities
+        members = {
+            m["uid"]: m["file_path"]
+            for c in communities["communities"]
+            for m in c["members"]
+            if m["qualified_name"] == "auth.service"
+        }
+        assert members == {
+            "mr/auth:auth.service": "services/auth/auth/service.py",
+            "mr@br/auth:auth.service": "services/auth/auth/service.py",
+        }
+
+    async def test_a_project_that_is_not_code_of_the_checkout_is_an_invalid_argument(
+        self, mono_session, settings, tmp_path
+    ):
+        from code_atlas.settings import ExtraVaultSettings
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        settings.knowledge.extra_vaults = [ExtraVaultSettings(path=str(tmp_path), project_name="mr-vault")]
+        result = await _invoke_tool(mono_session(MR), "find_dead_code", project="mr-vault", checkout="main")
+        assert result["code"] == "INVALID_ARGUMENT", result
