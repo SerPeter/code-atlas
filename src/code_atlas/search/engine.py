@@ -23,7 +23,7 @@ from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN
 from code_atlas.telemetry import get_meter, get_metrics, get_tracer
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Hashable, MutableMapping, Sequence
     from typing import Protocol
 
     from code_atlas.graph.protocol import GraphBackend
@@ -406,12 +406,15 @@ def expand_scope(
     scope: str,
     all_projects: list[str],
     always_include: list[str] | None = None,
+    hidden: Collection[str] = (),
 ) -> list[str] | None:
     """Expand a scope string into a list of project names.
 
     - Empty string → ``None`` (no filter — all projects).
     - Single name → ``[name] + always_include``.
-    - Glob pattern (``services/*``) → matching projects + always_include.
+    - Glob pattern (``services/*``) → matching projects + always_include, never one in
+      *hidden*: a glob names a set of repositories, and another worktree's overlay is a
+      partial copy of one of them (R14). A name given outright is kept.
     - Comma-separated → split + always_include.
 
     Returns ``None`` only when *scope* itself is empty (no filtering requested).
@@ -431,7 +434,7 @@ def expand_scope(
     for part in parts:
         if "*" in part or "?" in part or "[" in part:
             # Glob pattern
-            matched.extend(p for p in all_projects if fnmatch.fnmatch(p, part))
+            matched.extend(p for p in all_projects if fnmatch.fnmatch(p, part) and p not in hidden)
         else:
             matched.append(part)
 
@@ -452,7 +455,12 @@ def expand_scope(
 
 
 async def resolve_view(
-    graph: GraphBackend, project: str, *, vaults: Sequence[str] = (), include_subs: bool = True
+    graph: GraphBackend,
+    project: str,
+    *,
+    vaults: Sequence[str] = (),
+    include_subs: bool = True,
+    cache: MutableMapping[Hashable, tuple[Hashable, View]] | None = None,
 ) -> View:
     """The view a session on *project* reads in, when nobody named a scope.
 
@@ -463,24 +471,65 @@ async def resolve_view(
     ``include_subs=False`` is the explicit-project form: *project* and the vaults only.
 
     Analyses take one project and never its subs, so ``code_projects`` is *project* alone.
+
+    A project indexed as an overlay (``mode = "overlay"``, ADR-0057) gets its overlay view:
+    its own projects, each one's stored ``base_project`` (paired from the Project node, never
+    from the name), the bases' files outside the shadow set, and every other worktree of the
+    same repository -- full or overlay, found by ``main_root`` -- hidden, along with every
+    other overlay anywhere (plan C4). Any other project gets a base view that hides every
+    overlay but its own (plan D2); with no overlay in the graph that view is plain, and every
+    read in it sends today's query. *cache* keeps the last overlay view per scope, keyed by
+    what it was built from, so an unchanged overlay is not re-read on every call.
     """
+    try:
+        project_rows = await graph.get_project_status()
+    except Exception as exc:
+        logger.debug("Could not read Project nodes for the view of {}: {}", project, exc)
+        project_rows = []
+    nodes: dict[str, dict[str, Any]] = {}
+    for row in project_rows:
+        node = row.get("n")
+        if node:
+            props = dict(node.items()) if hasattr(node, "items") else node
+            if name := props.get("name", ""):
+                nodes[name] = props
     scope = [project]
     if include_subs:
-        try:
-            project_rows = await graph.get_project_status()
-        except Exception as exc:
-            logger.debug("Could not resolve monorepo sub-projects for default scope: {}", exc)
-            project_rows = []
-        all_names: list[str] = []
-        for row in project_rows:
-            node = row.get("n")
-            if node:
-                props = dict(node.items()) if hasattr(node, "items") else node
-                name = props.get("name", "")
-                if name:
-                    all_names.append(name)
-        scope = [n for n in all_names if n == project or n.startswith(f"{project}/")] or scope
-    return View.base([*scope, *(n for n in vaults if n not in scope)], code_projects=[project])
+        scope = [n for n in nodes if n == project or n.startswith(f"{project}/")] or scope
+    overlays = {n for n, props in nodes.items() if props.get("mode") == "overlay"}
+    if nodes.get(project, {}).get("mode") != "overlay":
+        return View.base(
+            [*scope, *(n for n in vaults if n not in scope)],
+            code_projects=[project],
+            hidden=sorted(overlays - set(scope)),
+        )
+
+    own = [project, *(n for n in scope if n != project)]
+    repo = nodes[project].get("main_root")
+    worktrees = [n for n, props in nodes.items() if repo and props.get("main_root") == repo]
+    # A sub-project carries no main_root of its own; it sits under its worktree's name.
+    siblings = {n for n in nodes for w in worktrees if n == w or n.startswith(f"{w}/")}
+    hidden = sorted((overlays | siblings) - set(own))
+
+    slot = (project, include_subs, tuple(vaults))
+    stamp = (
+        tuple((n, nodes[n].get("mode"), nodes[n].get("base_project"), nodes[n].get("overlay_generation")) for n in own),
+        tuple(hidden),
+    )
+    if cache is not None and (hit := cache.get(slot)) is not None and hit[0] == stamp:
+        return hit[1]
+
+    twins: dict[str, str] = {}
+    shadow: dict[str, list[str]] = {}
+    for name in own:
+        inputs = await graph.get_view_inputs(name)
+        if inputs and inputs.get("mode") == "overlay" and (base := inputs.get("base_project")):
+            twins[base] = name
+            shadow[base] = inputs["shadow_paths"]
+    view = View.overlay(own=own, twins=twins, shadow_paths=shadow, extra=vaults, hidden=hidden)
+    if cache is not None:
+        cache[slot] = (stamp, view)
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -1354,8 +1403,12 @@ async def _expand_context_inner(
         raise ValueError(msg)
     label_value = label or ""
 
-    # Always fetch the target node
+    # Always fetch the target node. A base uid the view shadows answers as its twin in the
+    # overlay (R5), and every neighbourhood read below is anchored on the twin.
     target_node = await graph.get_entity_by_uid(uid, label_value, view=view)
+    if target_node is None and (twin := view.twin_uid(uid)) is not None:
+        target_node = await graph.get_entity_by_uid(twin, label_value, view=view)
+        uid = twin
     if target_node is None:
         return None
 

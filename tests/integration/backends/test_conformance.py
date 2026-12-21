@@ -197,6 +197,7 @@ _NOT_COMPARED: dict[str, str] = {
     "get_patterns_data": "not yet compared",
     "get_git_signals_data": "not yet compared",
     "get_project_status": "not yet compared",
+    "get_view_inputs": "ADR-0057 overlay state; always None on SQLite, which holds no overlay",
     "get_project_git_hash": "not yet compared",
     "get_project_extraction_key": "not yet compared",
     "get_batch_file_hashes": "not yet compared",
