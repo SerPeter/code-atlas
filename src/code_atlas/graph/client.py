@@ -676,6 +676,23 @@ class QueryTimeoutError(Exception):
         super().__init__(f"Query timed out after {timeout_s}s: {query_prefix}")
 
 
+class VectorDimensionError(ValueError):
+    """Raised instead of sending a query vector whose size is not the index's.
+
+    Not a courtesy check: Memgraph 3.15 does not validate the size, and its distance
+    code reads a short vector past its end. That segfaults the whole server, and a
+    container restart policy turns one bad caller into a crash loop.
+    """
+
+    def __init__(self, got: int, index: str, expected: int) -> None:
+        self.got = got
+        self.expected = expected
+        super().__init__(
+            f"Query vector has {got} dimensions but {index} holds {expected}-dimension vectors. "
+            "The embedding model or [embeddings] dimension this process runs with differs from the graph's."
+        )
+
+
 class EmbeddingsPresentError(RuntimeError):
     """Raised when a schema migration would drop vector indices a graph still needs.
 
@@ -5586,6 +5603,25 @@ class GraphClient:
             logger.debug("Could not fetch vector index info: {}", exc)
             return []
 
+    async def _check_vector_dimension(self, vector: list[float], indices: list[str]) -> None:
+        """Refuse a query vector of the wrong size before Memgraph sees it (see VectorDimensionError).
+
+        Checked against each index's own dimension, not the configured one: a process
+        started with the wrong ``[embeddings] dimension`` agrees with itself, and that is
+        exactly the process that would send the short vector. The recorded dimension is
+        the fallback only when the index listing itself cannot be read.
+        """
+        sizes = {r["index_name"]: r["dimension"] for r in await self.get_vector_index_info()}
+        if not sizes:
+            expected = await self._recorded_dimension()
+            if len(vector) != expected:
+                raise VectorDimensionError(len(vector), "this graph", expected)
+            return
+        for idx in indices:
+            expected = sizes.get(idx)
+            if expected is not None and len(vector) != expected:
+                raise VectorDimensionError(len(vector), idx, expected)
+
     # -- Text (BM25) search helpers -------------------------------------------
 
     async def text_search(
@@ -5693,6 +5729,7 @@ class GraphClient:
                 if label
                 else [f"vec_{lbl.value.lower()}" for lbl in _EMBEDDABLE_LABELS]
             )
+            await self._check_vector_dimension(vector, indices)
             # Unconditional over-fetch. Even with no filter set, several rows can
             # collapse onto one node -- a long entity is in the index once per chunk plus
             # once on itself -- so a page of exactly `limit` rows can yield far fewer.

@@ -30,6 +30,7 @@ from code_atlas.graph.client import (
     _UNVERIFIED_STRATEGIES,
     GraphClient,
     QueryTimeoutError,
+    VectorDimensionError,
     _active_tx_var,
     _call_edge_weight,
     _CallEdgeFacts,
@@ -1578,3 +1579,42 @@ class TestTheGraphSearchOrdering:
         assert "length(CAST(" not in src, "the CAST form belongs to the rejected size() key"
         # Same three terms, same order, in both spellings.
         assert _GRAPH_SEARCH_ORDER.index("coalesce(n.name,'')") < _GRAPH_SEARCH_ORDER.index("n.uid")
+
+
+class TestVectorDimensionGuard:
+    """Memgraph 3.15 segfaults on a query vector shorter than its index (VectorDimensionError)."""
+
+    @staticmethod
+    def _client(tmp_path: Path, sizes: list[dict[str, Any]], recorded: int = 1536) -> Any:
+        client = _client_with_fake_execute(tmp_path)
+        client.get_vector_index_info = AsyncMock(return_value=sizes)
+        client.get_embedding_config = AsyncMock(return_value=("m", recorded))
+        return client
+
+    async def test_a_short_vector_is_never_sent(self, tmp_path):
+        client = self._client(tmp_path, [{"index_name": "vec_callable", "dimension": 1536}])
+        with pytest.raises(VectorDimensionError, match="768 dimensions but vec_callable holds 1536"):
+            await client.vector_search([0.1] * 768, label="Callable")
+        client.execute.assert_not_awaited()
+
+    async def test_the_index_decides_not_the_configured_dimension(self, tmp_path):
+        """A process configured for 768 sends 768 -- agreeing with itself is no check at all."""
+        client = self._client(tmp_path, [{"index_name": "vec_callable", "dimension": 1536}])
+        assert client.dimension == 768
+        with pytest.raises(VectorDimensionError):
+            await client.vector_search([0.1] * 768, label="Callable")
+
+    async def test_the_recorded_dimension_is_the_fallback_when_indices_cannot_be_listed(self, tmp_path):
+        client = self._client(tmp_path, [], recorded=1536)
+        with pytest.raises(VectorDimensionError, match="this graph holds 1536"):
+            await client.vector_search([0.1] * 8)
+        client.execute.assert_not_awaited()
+
+    async def test_a_vector_of_the_right_size_is_sent(self, tmp_path):
+        client = self._client(
+            tmp_path,
+            [{"index_name": "vec_callable", "dimension": 4}, {"index_name": "vec_embedchunk", "dimension": 4}],
+        )
+        client.execute.return_value = []
+        assert await client.vector_search([0.1] * 4, label="Callable") == []
+        assert client.execute.await_count == 2

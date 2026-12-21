@@ -300,6 +300,9 @@ _QUOTED_CALL_RE = re.compile(r"\bCALL\s+_\s*\(", re.IGNORECASE)
 # An allowlist because query modules have side effects without any write keyword:
 # mg.create_module_file puts code on the server, and the functions xml_module.parse and
 # llm.complete read server files and call URLs from a plain RETURN.
+# vector_search.search is deliberately absent: Memgraph 3.15 segfaults on a query vector
+# shorter than the index, and a literal here cannot be checked first. The vector_search
+# tool checks it (VectorDimensionError) and is the way in.
 _READ_PROCEDURES = frozenset(
     {
         "betweenness_centrality.get",
@@ -312,7 +315,6 @@ _READ_PROCEDURES = frozenset(
         "text_search.regex_search",
         "text_search.search",
         "text_search.search_all",
-        "vector_search.search",
         "vector_search.show_index_info",
         "weakly_connected_components.get",
     }
