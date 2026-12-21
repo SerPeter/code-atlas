@@ -1379,30 +1379,36 @@ async def _fetch_community_inputs(
     """
     calls = view_types([RelType.CALLS], view)
     params: dict[str, Any] = {"project": project, "path": path}
-    call_scope = " AND a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path" if path else ""
+    s = None if reads_one_project(project, view) else AnalysisScope(view, project)
+    a_path, b_path = (s.at("a"), s.at("b")) if s else ("a.file_path", "b.file_path")
+    call_scope = f" AND {a_path} STARTS WITH $path AND {b_path} STARTS WITH $path" if path else ""
     # The three CASE sums split each pair's calls by the ADR-0028 evidence states:
     # ambiguous (a guess), no-confidence (never looked up), and the resolved rest.
     # Aggregated here so the map can label a module edge without a second query.
     call_columns = (
-        "RETURN a.file_path AS from_path, b.file_path AS to_path, "
+        f"RETURN {a_path} AS from_path, {b_path} AS to_path, "
         "sum(coalesce(r.weight, 1.0)) AS weight, "
         "count(r) AS calls, "
         "sum(CASE WHEN r.confidence = 'ambiguous' THEN 1 ELSE 0 END) AS ambiguous_calls, "
         "sum(CASE WHEN r.confidence IS NULL AND r.strategy IS NULL THEN 1 ELSE 0 END) AS unlooked_calls"
     )
-    if not reads_one_project(project, view):
-        s = AnalysisScope(view, project)
+    if s is not None:
         scoped = s.params(params)
-        mo_scope = " AND mo.file_path STARTS WITH $path" if path else ""
+        mo_path = s.at("mo")
+        mo_scope = f" AND {mo_path} STARTS WITH $path" if path else ""
+        # Under several checkouts one path is several modules: rows carry their project, and
+        # ``build_module_graph`` keys a module by both.
         modules = await graph.execute(
             f"{s.pre}MATCH (mo:Module {{project_name: cp}}) WHERE mo.file_path IS NOT NULL{mo_scope}{s.node('mo')} "
-            "RETURN mo.uid AS uid, mo.name AS name, mo.qualified_name AS qn, mo.file_path AS file_path",
+            f"RETURN mo.uid AS uid, mo.name AS name, mo.qualified_name AS qn, {mo_path} AS file_path"
+            f"{s.project_of('mo', 'project')}",
             scoped,
         )
         call_edges = await graph.execute(
             f"{s.pre}MATCH (a {{project_name: cp}})-[r:{calls}]->(b) "
             "WHERE b.project_name IN cps AND a.file_path IS NOT NULL AND b.file_path IS NOT NULL "
-            f"AND a.file_path <> b.file_path{call_scope}{s.node('a', 'b')}{s.edge('r')} {call_columns}",
+            f"AND {a_path} <> {b_path}{call_scope}{s.node('a', 'b')}{s.edge('r')} {call_columns}"
+            f"{s.project_of('a', 'from_project')}{s.project_of('b', 'to_project')}",
             scoped,
         )
         return modules, call_edges
@@ -1443,13 +1449,14 @@ async def fetch_entity_graph(
     # shape instead of a scatter of loose names. The map draws it as scaffolding.
     edge_types = (*_DEFAULT_BLAST_EDGE_TYPES, RelType.CONTAINS)
     params: dict[str, Any] = {"project": project}
+    s = None if reads_one_project(project, view) else AnalysisScope(view, project)
     entity_columns = (
         f"RETURN n.uid AS uid, n.qualified_name AS qn, n.name AS name, {primary_label_expr('n')} AS label, "
-        "n.kind AS kind, n.file_path AS file_path, n.line_start AS line_start, n.line_end AS line_end"
+        f"n.kind AS kind, {s.at('n') if s else 'n.file_path'} AS file_path, n.line_start AS line_start, "
+        "n.line_end AS line_end"
     )
     edge_columns = "r.weight AS weight, r.confidence AS confidence, r.strategy AS strategy"
-    if not reads_one_project(project, view):
-        s = AnalysisScope(view, project)
+    if s is not None:
         scoped = s.params(params)
         typed = view_types(edge_types, view)
         entities = await graph.execute(
@@ -1499,6 +1506,7 @@ async def fetch_external_imports(
     if not reads_one_project(project, view):
         s = AnalysisScope(view, project)
         scoped = s.params(params)
+        link_columns = f"RETURN {s.at('s')} AS from_path, x.qualified_name AS to_qn, count(r) AS links"
         packages = await graph.execute(
             f"{s.pre}MATCH (x:ExternalPackage {{project_name: cp}}) WHERE true{s.node('x')} {package_columns}",
             scoped,
@@ -1544,6 +1552,8 @@ async def fetch_doc_modules(
     if not reads_one_project(project, view):
         s = AnalysisScope(view, project)
         scoped = s.params(params)
+        doc_columns = f"RETURN d.uid AS uid, d.qualified_name AS qn, d.name AS name, {s.at('d')} AS file_path"
+        link_columns = f"RETURN {s.at('d')} AS from_path, {s.at('e')} AS to_path, count(r) AS links"
         docs = await graph.execute(
             # `pre_any`, not `pre`: both anchors are a label disjunction (AnalysisScope.pre_any).
             f"{s.pre_any}MATCH (d) WHERE d.project_name IN cps "
@@ -1650,6 +1660,22 @@ class ModuleGraph:
     # one — "unknown is not zero" only works if unknown actually reaches the client.
     evidence: dict[tuple[str, str], str] = field(default_factory=dict)
 
+    def named(self) -> ModuleGraph:
+        """The same graph keyed by what a reader is shown: a module's qualified name, or its
+        uid where two modules share one (a monorepo root and its sub-project, or two
+        checkouts' copies). ``build_module_graph`` keys by uid so those never merge."""
+        modules = self.modules
+        qn = {uid: info.get("qn") or uid for uid, info in modules.items()}
+        shared = Counter(qn.values())
+        name = {uid: qn[uid] if shared[qn[uid]] == 1 else uid for uid in modules}
+        return ModuleGraph(
+            modules={name[uid]: info for uid, info in modules.items()},
+            edges={_undirected_key(name[a], name[b]): w for (a, b), w in self.edges.items()},
+            partition=[[name[uid] for uid in group] for group in self.partition],
+            directed={(name[a], name[b]): w for (a, b), w in self.directed.items()},
+            evidence={(name[a], name[b]): state for (a, b), state in self.evidence.items()},
+        )
+
 
 @dataclass(frozen=True)
 class ArchitecturePairs:
@@ -1721,8 +1747,8 @@ async def fetch_architecture_pairs(
             excluded_guessed_pairs=0,
         )
 
-    module_graph = await build_module_graph(graph, project, "", view=view)
-    paths = {qn: str(info.get("file_path") or "") for qn, info in module_graph.modules.items()}
+    module_graph = (await build_module_graph(graph, project, "", view=view)).named()
+    paths = {name: str(info.get("file_path") or "") for name, info in module_graph.modules.items()}
     pair_ev = {pair: module_graph.evidence.get(pair, "unknown") for pair in module_graph.directed}
 
     excluded_tests = 0
@@ -1769,8 +1795,13 @@ async def build_module_graph(
         patterns = list(test_patterns)
         module_rows = [r for r in module_rows if not matches_test_pattern(r["file_path"] or "", r["name"], patterns)]
 
-    modules_by_qn = {r["qn"]: r for r in module_rows if r["qn"]}
-    qn_by_path = {r["file_path"]: r["qn"] for r in module_rows if r["file_path"] and r["qn"]}
+    # Keyed by uid, never by qualified name: a monorepo's root and sub-project each have their
+    # own `utils`, and every checkout of a union has its own copy. A row names a module by its
+    # path, plus its project when several checkouts are read (AnalysisScope.several).
+    modules = {r["uid"]: r for r in module_rows if r["uid"] and r["qn"]}
+    uid_at = {
+        (r.get("project"), r["file_path"]): r["uid"] for r in module_rows if r["file_path"] and r["uid"] in modules
+    }
 
     # Accumulated in one pass. Both inputs are directed at source — CALLS runs
     # caller->callee, IMPORTS runs importer->imported — so the orientation is there to
@@ -1794,33 +1825,37 @@ async def build_module_graph(
         if evidence_rank[state] > evidence_rank.get(evidence.get(pair, ""), -1):
             evidence[pair] = state
 
+    def _pair(row: dict[str, Any]) -> tuple[str, str] | None:
+        depender = uid_at.get((row.get("from_project"), row["from_path"]))
+        dependency = uid_at.get((row.get("to_project"), row["to_path"]))
+        return None if depender is None or dependency is None or depender == dependency else (depender, dependency)
+
     for row in call_rows:
-        from_qn = qn_by_path.get(row["from_path"])
-        to_qn = qn_by_path.get(row["to_path"])
-        if from_qn is None or to_qn is None or from_qn == to_qn:
+        if (pair := _pair(row)) is None:
             continue
-        _add(from_qn, to_qn, float(row["weight"]))
+        _add(*pair, float(row["weight"]))
         calls = int(row.get("calls") or 0)
         ambiguous = int(row.get("ambiguous_calls") or 0)
         unlooked = int(row.get("unlooked_calls") or 0)
         if calls - ambiguous - unlooked > 0:
-            _claim(from_qn, to_qn, "resolved")
+            _claim(*pair, "resolved")
         elif ambiguous:
-            _claim(from_qn, to_qn, "guessed")
+            _claim(*pair, "guessed")
         elif calls:
-            _claim(from_qn, to_qn, "unknown")
+            _claim(*pair, "unknown")
 
     import_records = await graph.get_module_import_edges(project, path, view=view)
-    import_pairs = _module_imports_from_records(import_records["direct"], import_records["indirect"])
-    for (from_mod, to_mod), count in import_pairs.items():
-        if from_mod == to_mod or from_mod not in modules_by_qn or to_mod not in modules_by_qn:
-            continue
-        _add(from_mod, to_mod, float(count))
-        _claim(from_mod, to_mod, "structural")
+    import_pairs: dict[tuple[str, str], int] = {}
+    for row in [*import_records["direct"], *import_records["indirect"]]:
+        if (pair := _pair(row)) is not None:
+            import_pairs[pair] = import_pairs.get(pair, 0) + 1
+    for pair, count in import_pairs.items():
+        _add(*pair, float(count))
+        _claim(*pair, "structural")
 
-    partition = _detect_module_communities(set(modules_by_qn), edges)
+    partition = _detect_module_communities(set(modules), edges)
     partition.sort(key=lambda group: (-len(group), group[0] if group else ""))
-    return ModuleGraph(modules=modules_by_qn, edges=edges, partition=partition, directed=directed, evidence=evidence)
+    return ModuleGraph(modules=modules, edges=edges, partition=partition, directed=directed, evidence=evidence)
 
 
 async def _analyze_communities(
@@ -1914,7 +1949,7 @@ async def _analyze_communities(
 
     t0 = time.monotonic()
     module_graph = await build_module_graph(graph, project, path, test_patterns=test_patterns, view=view)
-    modules_by_qn, edges, partition = module_graph.modules, module_graph.edges, module_graph.partition
+    modules, edges, partition = module_graph.modules, module_graph.edges, module_graph.partition
 
     sized: list[dict[str, Any]] = [
         {
@@ -1922,13 +1957,13 @@ async def _analyze_communities(
             "size": len(group),
             "members": [
                 {
-                    "uid": modules_by_qn[qn]["uid"],
-                    "name": modules_by_qn[qn]["name"],
-                    "qualified_name": qn,
+                    "uid": uid,
+                    "name": modules[uid]["name"],
+                    "qualified_name": modules[uid]["qn"],
                     "label": "Module",
-                    "file_path": modules_by_qn[qn]["file_path"],
+                    "file_path": modules[uid]["file_path"],
                 }
-                for qn in group
+                for uid in group
             ],
         }
         for idx, group in enumerate(partition)
@@ -1939,7 +1974,7 @@ async def _analyze_communities(
         "analysis": "communities",
         "project": project,
         "granularity": "module",
-        "module_count": len(modules_by_qn),
+        "module_count": len(modules),
         "edge_count": len(edges),
         "modularity": round(_modularity(partition, edges), 4),
         "community_count": len(sized),

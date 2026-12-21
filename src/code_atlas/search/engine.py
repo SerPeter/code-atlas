@@ -25,7 +25,7 @@ from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN
 from code_atlas.telemetry import get_meter, get_metrics, get_tracer
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Hashable, MutableMapping, Sequence
+    from collections.abc import Collection, Hashable, Iterable, MutableMapping, Sequence
     from typing import Protocol
 
     from code_atlas.graph.protocol import GraphBackend
@@ -510,6 +510,19 @@ def _norm_path(path: str) -> str:
     return norm.casefold() if os.name == "nt" else norm
 
 
+def _sub_dir(top_root: str | None, root: str | None) -> str | None:
+    """*root* relative to *top_root*, ``/``-separated and in *root*'s own case; ``""`` for the
+    same directory, ``None`` when either is unknown or *root* is not inside *top_root*."""
+    if not top_root or not root:
+        return None
+    top, own = top_root.replace("\\", "/").rstrip("/"), root.replace("\\", "/").rstrip("/")
+    if _norm_path(own) == _norm_path(top):
+        return ""
+    if not _norm_path(own).startswith(_norm_path(top) + "/"):
+        return None
+    return own[len(top) + 1 :]
+
+
 @lru_cache(maxsize=4096)
 def _legacy_main_root(root_path: str) -> str | None:
     """The main checkout behind a project indexed before ``main_root`` was stamped, from its
@@ -674,14 +687,40 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
     hidden_sorted = sorted(hidden)
     checkouts = list(selected)
 
+    def dirs_of(code: Iterable[str]) -> dict[str, str]:
+        # A sub-project's directory is not stored: it is its root_path below its checkout's top
+        # project's. Every main-side project belongs to main -- or, with no main found (an
+        # overlay whose main root went unrecorded), to its shortest main-side name prefix, as
+        # every sub-project is named ``{top}/{sub}``. Unknown (no top Project node, or no
+        # root_path) leaves the project out.
+        dirs: dict[str, str] = {}
+        for name in code:
+            top = (
+                found.owner(name)
+                or main
+                or min(
+                    (n for n in nodes if (name == n or name.startswith(f"{n}/")) and found.owner(n) is None),
+                    key=len,
+                    default=name,
+                )
+            )
+            if name == top:
+                dirs[name] = ""
+            elif (
+                sub := _sub_dir(nodes.get(top or "", {}).get("root_path"), nodes.get(name, {}).get("root_path"))
+            ) is not None:
+                dirs[name] = sub
+        return dirs
+
     if not overlays:
         # A main checkout, full worktrees, or both: no shadow, every listed copy as stored.
-        code = [project] if not checkout else list(selected)
+        code = list(dict.fromkeys(own))
         return View.base(
             [*dict.fromkeys(own), *(n for n in vaults if n not in own)],
             code_projects=code,
             hidden=hidden_sorted,
             checkouts=checkouts,
+            dirs=dirs_of(code),
         )
 
     overlay_own = [n for top in overlays for n in own_of(top)]
@@ -721,6 +760,7 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
             extra=vaults,
             hidden=hidden_sorted,
             checkouts=checkouts,
+            dirs=dirs_of([*own, *twins]),
         )
     else:
         # A file shows main's version only where some listed checkout left it unchanged: main
@@ -731,19 +771,70 @@ async def resolve_view(  # noqa: PLR0912, PLR0915 -- one branch per checkout kin
         else:
             shadow = set.intersection(*({f"{b}|{p}" for b, ps in paths.items() for p in ps} for paths in shadow_paths))
         bases = found.members(main) if main in selected and main is not None else list(twins)
+        bases = [b for b in bases if b not in own]
         view = View.union(
             own=own,
-            overlays=[own_of(top)[0] for top in overlays],
+            # Every project of every overlay checkout, sub-projects included: each writes its
+            # OVL_ edges under its own name.
+            overlays=[n for top in overlays for n in own_of(top)],
             twins=twins,
             shadow=sorted(shadow),
-            bases=[b for b in bases if b not in own],
+            bases=bases,
             extra=vaults,
             hidden=hidden_sorted,
             checkouts=checkouts,
+            dirs=dirs_of([*own, *bases]),
         )
     if cache is not None:
         cache[slot] = (stamp, view)
     return view
+
+
+def analysis_path(path: str) -> str:
+    """An analysis ``path`` in the form file paths are stored in: ``/``-separated, without a
+    leading ``./``. Still a raw prefix: ``src/a`` matches ``src/ab.py``."""
+    norm = path.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def narrow_for_analysis(view: View, label: str, path: str) -> View | None:
+    """*view* cut to the directory an analysis of *label* at *path* covers (ADR-0057).
+
+    An analysis covers a directory of a checkout: *label*'s directory, narrowed by *path*,
+    which is relative to it. Every code project inside that directory is read -- monorepo
+    sub-projects included -- so ``("tb", "services/auth/x")`` reads what ``("tb/auth", "x")``
+    reads. A project keeps its own files only, so the top project drops out when *path*
+    lies inside a sub-project. ``code_dirs`` comes back relative to *label*'s directory: the
+    prefix a file path is shown with. A project of unknown directory is read only when
+    *label*'s directory is its checkout's root and *path* is empty, with its stored paths.
+
+    ``None`` when *label* is not code of the view's checkouts."""
+    if label not in view.code_projects:
+        return None
+    dirs = view.code_dirs
+    base = dirs.get(label)
+    if base is None:
+        return replace(view, code_projects=(label,), code_dirs={label: ""})
+    rel = analysis_path(path)
+    target = f"{base}/{rel}" if base and rel else base or rel
+    known = {
+        p: d
+        for p in view.code_projects
+        if (d := dirs.get(p)) is not None and (not base or d == base or d.startswith(f"{base}/"))
+    }
+    # The deepest project directory holding the target owns the files there; one inside the
+    # target is read whole.
+    owner = max((d for d in known.values() if not d or target == d or target.startswith(f"{d}/")), key=len)
+    unknown_ok = not base and not rel
+    kept = [
+        p
+        for p in view.code_projects
+        if (p in known and (known[p] == owner or f"{known[p]}/".startswith(target))) or (p not in dirs and unknown_ok)
+    ]
+    cut = len(base) + 1 if base else 0
+    return replace(view, code_projects=tuple(kept), code_dirs={p: known[p][cut:] for p in kept if p in known})
 
 
 def _select_checkouts(names: Sequence[str], repo_checkouts: Sequence[str], main: str | None) -> list[str] | None:

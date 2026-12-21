@@ -653,16 +653,48 @@ class AnalysisScope:
     The projects are UNWOUND, one ``{project_name: cp}`` anchor per project, so every anchor
     keeps its label+project_name index seek; ``cps`` is the same list, for the far end of an
     edge. The view prelude binds ``m`` (the shadow map), so a Module in these texts is ``mo``.
+
+    A read whose projects sit in different directories (``dirs``: a monorepo root with its
+    sub-projects, narrowed by ``narrow_for_analysis``) also binds ``pd``, project -> the prefix
+    its file paths are shown with, and matches and returns every path through ``at``. Without
+    one, every text is the single-directory text.
     """
 
     view: View
     project: str
 
     @property
+    def dirs(self) -> bool:
+        """Some read project's files are shown under a directory prefix."""
+        return any(self.view.code_dirs.get(p) for p in self.view.code_projects)
+
+    @property
+    def several(self) -> bool:
+        """The read spans several checkouts, so neither a path nor a qualified name names one
+        module: rows that are joined in Python carry their project."""
+        return len(self.view.checkouts) > 1
+
+    def at(self, var: str) -> str:
+        """*var*'s file path as the analysis shows it and matches ``$path`` against: relative to
+        the analysed directory. A node outside the read projects keeps its stored path, and a
+        null path stays null."""
+        if not self.dirs:
+            return f"{var}.file_path"
+        return f"(coalesce(pd[{var}.project_name], '') + {var}.file_path)"
+
+    def project_of(self, var: str, column: str) -> str:
+        """``, {var}.project_name AS {column}`` when ``several``; nothing otherwise."""
+        return f", {var}.project_name AS {column}" if self.several else ""
+
+    @property
+    def _bind(self) -> str:
+        return ", $code_dirs AS pd" if self.dirs else ""
+
+    @property
     def pre(self) -> str:
         """Everything before the first MATCH: the prelude, then the anchor's UNWIND."""
         head = f"{_VIEW_PRELUDE}, " if not self.view.is_plain else "WITH "
-        return f"{head}$code_projects AS cps UNWIND cps AS cp "
+        return f"{head}$code_projects AS cps{self._bind} UNWIND cps AS cp "
 
     @property
     def pre_any(self) -> str:
@@ -673,7 +705,7 @@ class AnalysisScope:
         far end of an UNWIND-anchored edge the same Union is one planner choice away, so no
         disjunction sits under an UNWIND at all."""
         head = f"{_VIEW_PRELUDE}, " if not self.view.is_plain else "WITH "
-        return f"{head}$code_projects AS cps "
+        return f"{head}$code_projects AS cps{self._bind} "
 
     @property
     def pre_uid(self) -> str:
@@ -683,7 +715,8 @@ class AnalysisScope:
     @property
     def carry(self) -> str:
         """The bound names a ``WITH`` must pass on for the predicates after it."""
-        return ", cps" if self.view.is_plain else ", m, ps, v, h, cps"
+        names = ", cps" if self.view.is_plain else ", m, ps, v, h, cps"
+        return f"{names}, pd" if self.dirs else names
 
     def node(self, *variables: str) -> str:
         """`` AND`` the node predicate for each of *variables*; nothing in a plain view."""
@@ -699,7 +732,10 @@ class AnalysisScope:
         return "".join(f" AND {_edge_ok(var)}" for var in variables)
 
     def params(self, params: dict[str, Any]) -> dict[str, Any]:
-        return {**params, "code_projects": list(self.view.code_projects) or [self.project], **_view_params(self.view)}
+        scoped = {**params, "code_projects": list(self.view.code_projects) or [self.project], **_view_params(self.view)}
+        if self.dirs:
+            scoped["code_dirs"] = {p: f"{d}/" for p in self.view.code_projects if (d := self.view.code_dirs.get(p))}
+        return scoped
 
 
 def base_type_of(rvar: str, view: View) -> str:
@@ -6534,12 +6570,13 @@ class GraphClient:
         pa = " AND n.file_path STARTS WITH $path" if path else ""
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
-            pa_mo = " AND mo.file_path STARTS WITH $path" if path else ""
-            pa_src = " AND src.file_path STARTS WITH $path" if path else ""
+            pa_n = f" AND {s.at('n')} STARTS WITH $path" if path else ""
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
+            pa_src = f" AND {s.at('src')} STARTS WITH $path" if path else ""
             scoped = s.params(params)
             return {
                 "counts": await self.execute(
-                    f"{s.pre}MATCH (n:{NodeLabel.ENTITY} {{project_name: cp}}) WHERE NOT n:Project{pa}{s.node('n')} "
+                    f"{s.pre}MATCH (n:{NodeLabel.ENTITY} {{project_name: cp}}) WHERE NOT n:Project{pa_n}{s.node('n')} "
                     f"RETURN {primary_label_expr('n')} AS label, n.kind AS kind, count(n) AS cnt ORDER BY cnt DESC",
                     scoped,
                 ),
@@ -6553,7 +6590,7 @@ class GraphClient:
                 "largest_modules": await self.execute(
                     f"{s.pre}MATCH (mo:Module {{project_name: cp}})-[r:{defines}]->(e) "
                     f"WHERE true{pa_mo}{s.node('mo', 'e')}{s.edge('r')} "
-                    "RETURN mo.name AS module, mo.qualified_name AS qn, mo.file_path AS file_path, "
+                    f"RETURN mo.name AS module, mo.qualified_name AS qn, {s.at('mo')} AS file_path, "
                     f"count(e) AS entities ORDER BY entities DESC LIMIT {limit}",
                     scoped,
                 ),
@@ -6641,10 +6678,12 @@ class GraphClient:
             )
         )
         params: dict[str, Any] = {"project": project, "path": path}
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
+        s = None if reads_one_project(project, view) else AnalysisScope(view, project)
+        n_path = s.at("n") if s else "n.file_path"
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
         hub_columns = (
             f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            "n.kind AS kind, n.file_path AS file_path, "
+            f"n.kind AS kind, {n_path} AS file_path, "
             f"count(r) AS in_degree, {sums} "
             f"ORDER BY in_degree DESC LIMIT {limit}"
         )
@@ -6657,11 +6696,10 @@ class GraphClient:
         )
         leaf_columns = (
             f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            f"n.kind AS kind, n.file_path AS file_path LIMIT {limit}"
+            f"n.kind AS kind, {n_path} AS file_path LIMIT {limit}"
         )
-        if not reads_one_project(project, view):
-            s = AnalysisScope(view, project)
-            pa_mo = " AND mo.file_path STARTS WITH $path" if path else ""
+        if s is not None:
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
             scoped = s.params(params)
             return {
                 "hubs": await self.execute(
@@ -6673,7 +6711,7 @@ class GraphClient:
                 "hub_modules": await self.execute(
                     f"{s.pre}MATCH (mo:Module {{project_name: cp}})<-[r:{imports}]-(src) "
                     f"WHERE true{pa_mo}{s.node('mo', 'src')}{s.edge('r')} "
-                    "RETURN mo.name AS name, mo.qualified_name AS qn, mo.file_path AS file_path, "
+                    f"RETURN mo.name AS name, mo.qualified_name AS qn, {s.at('mo')} AS file_path, "
                     f"count(src) AS imported_by ORDER BY imported_by DESC LIMIT {limit}",
                     scoped,
                 ),
@@ -6715,13 +6753,17 @@ class GraphClient:
         imports = view_types([RelType.IMPORTS], view)
         defines = view_types([RelType.DEFINES], view)
         params: dict[str, Any] = {"project": project, "path": path}
-        pa_m1 = " AND m1.file_path STARTS WITH $path" if path else ""
+        s = None if reads_one_project(project, view) else AnalysisScope(view, project)
+        m1_path, m2_path = (s.at("m1"), s.at("m2")) if s else ("m1.file_path", "m2.file_path")
+        pa_m1 = f" AND {m1_path} STARTS WITH $path" if path else ""
+        # Under several checkouts a row names its modules' projects: the module graph keys a
+        # module by project and path (``server.analysis.build_module_graph``).
+        owners = f"{s.project_of('m1', 'from_project')}{s.project_of('m2', 'to_project')}" if s else ""
         columns = (
             "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod, "
-            "m1.file_path AS from_path, m2.file_path AS to_path"
+            f"{m1_path} AS from_path, {m2_path} AS to_path{owners}"
         )
-        if not reads_one_project(project, view):
-            s = AnalysisScope(view, project)
+        if s is not None:
             scoped = s.params(params)
             return {
                 "direct": await self.execute(
@@ -6765,6 +6807,7 @@ class GraphClient:
         sym_columns = "RETURN es.package AS package, es.ecosystem AS ecosystem, count(src) AS cnt"
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
+            pa_src = f" AND {s.at('src')} STARTS WITH $path" if path else ""
             scoped = s.params(params)
             return {
                 "ext_packages": await self.execute(
@@ -6805,13 +6848,14 @@ class GraphClient:
         edge_columns = "RETURN m1.qualified_name AS from_mod, m2.qualified_name AS to_mod"
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
-            pa_mo = " AND mo.file_path STARTS WITH $path" if path else ""
+            pa_mo = f" AND {s.at('mo')} STARTS WITH $path" if path else ""
+            pa_edge = f" AND ({s.at('m1')} STARTS WITH $path OR {s.at('m2')} STARTS WITH $path)" if path else ""
             scoped = s.params(params)
             return {
                 "entities": await self.execute(
                     f"{s.pre}MATCH (mo:Module {{project_name: cp}})-[r:{defines}]->(e) "
                     f"WHERE NOT e:Module{pa_mo}{s.node('mo', 'e')}{s.edge('r')} "
-                    "RETURN mo.qualified_name AS module, mo.file_path AS file_path, count(e) AS entity_count "
+                    f"RETURN mo.qualified_name AS module, {s.at('mo')} AS file_path, count(e) AS entity_count "
                     "ORDER BY entity_count DESC",
                     scoped,
                 ),
@@ -6879,6 +6923,8 @@ class GraphClient:
         )
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
+            pa_n = f" AND {s.at('n')} STARTS WITH $path" if path else ""
             scoped = s.params(params)
             return {
                 "inheritance": await self.execute(
@@ -6889,7 +6935,7 @@ class GraphClient:
                 "enums": await self.execute(
                     f"{s.pre}MATCH (n:TypeDef {{project_name: cp, kind: 'enum'}}) WHERE true{pa_n}{s.node('n')} "
                     f"OPTIONAL MATCH (n)-[d:{defines}]->(val:Value) WHERE true{s.node('val')}{s.edge('d')} "
-                    "RETURN n.name AS name, n.qualified_name AS qn, n.file_path AS file_path, "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
                     f"count(val) AS members ORDER BY name LIMIT {limit}",
                     scoped,
                 ),
@@ -6985,7 +7031,7 @@ class GraphClient:
     async def _dead_code_candidates_for(
         self, label: NodeLabel, project: str, path: str, params: dict[str, Any], *, view: View
     ) -> list[dict[str, Any]]:
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
+        n_path = "n.file_path"
         # "Unused" cannot mean "no CALLS edge". A class is used by being annotated,
         # subclassed or imported, and instantiating it calls its __init__ rather than the
         # class — so a CALLS-only test called 29 of 30 live entities in one package dead,
@@ -7024,6 +7070,7 @@ class GraphClient:
             s = AnalysisScope(view, project)
             params = s.params(params)
             anchor = f"{s.pre}MATCH (n:{label} {{project_name: cp}}) "
+            n_path = s.at("n")
             node_n = s.node("n")
             inbound = (
                 f"AND NOT EXISTS {{ MATCH (n)<-[r:{refs}]-(src) "
@@ -7041,6 +7088,7 @@ class GraphClient:
             registered_by = f"AND NOT EXISTS {{ MATCH (n)-[r:{registered}]->(y) {target_ok}"
             overrides_base = f"AND NOT EXISTS {{ MATCH (n)-[r:{overrides}]->(y) {target_ok}"
             implements_stub = f"AND NOT EXISTS {{ MATCH (n)-[r:{implements}]->(y) {target_ok}"
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
         return await self.execute(
             f"{anchor}"
             f"WHERE n.kind IN $code_kinds "
@@ -7094,25 +7142,28 @@ class GraphClient:
             # were all this one class — 16 of 77 — reachable and reported dead.
             f"{implements_stub}"
             f"RETURN n.name AS name, n.qualified_name AS qn, {primary_label_expr('n')} AS label, "
-            "n.kind AS kind, n.file_path AS file_path, n.line_start AS line_start "
-            "ORDER BY n.file_path, n.line_start",
+            f"n.kind AS kind, {n_path} AS file_path, n.line_start AS line_start "
+            f"ORDER BY {'n.file_path' if n_path == 'n.file_path' else 'file_path'}, n.line_start",
             params,
         )
 
     async def get_complexity_hotspots(self, project: str, path: str, limit: int, *, view: View) -> list[dict[str, Any]]:
         """Top-N Callables by LOC span — ``analyze_repo(analysis="complexity")``."""
         params: dict[str, Any] = {"project": project, "path": path}
-        pa = " AND n.file_path STARTS WITH $path" if path else ""
+        n_path = "n.file_path"
         anchor = "MATCH (n:Callable {project_name: $project}) "
+        node_n = ""
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
             params = s.params(params)
             anchor = f"{s.pre}MATCH (n:Callable {{project_name: cp}}) "
-            pa += s.node("n")
+            n_path = s.at("n")
+            node_n = s.node("n")
+        pa = f" AND {n_path} STARTS WITH $path" if path else ""
         return await self.execute(
             f"{anchor}"
-            f"WHERE n.line_start IS NOT NULL AND n.line_end IS NOT NULL{pa} "
-            "RETURN n.name AS name, n.qualified_name AS qn, n.kind AS kind, n.file_path AS file_path, "
+            f"WHERE n.line_start IS NOT NULL AND n.line_end IS NOT NULL{pa}{node_n} "
+            f"RETURN n.name AS name, n.qualified_name AS qn, n.kind AS kind, {n_path} AS file_path, "
             "n.line_start AS line_start, n.line_end AS line_end, (n.line_end - n.line_start) AS loc_span "
             f"ORDER BY loc_span DESC LIMIT {limit}",
             params,
@@ -7142,11 +7193,12 @@ class GraphClient:
             s = AnalysisScope(view, project)
             scoped = s.params(params)
             source = "CASE WHEN {var}.project_name IN $atlas_bases THEN 'base' END" if view.is_overlay else "null"
-            pa_edge = " AND (a.file_path STARTS WITH $path OR b.file_path STARTS WITH $path)" if path else ""
+            pa = f" AND {s.at('n')} STARTS WITH $path" if path else ""
+            pa_edge = f" AND ({s.at('a')} STARTS WITH $path OR {s.at('b')} STARTS WITH $path)" if path else ""
             return {
                 "hotspots": await self.execute(
                     f"{s.pre}MATCH (n {{project_name: cp}}) WHERE n.git_commit_count IS NOT NULL{pa}{s.node('n')} "
-                    "RETURN n.name AS name, n.qualified_name AS qn, n.file_path AS file_path, "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
                     "n.git_commit_count AS commit_count, n.git_author_count AS author_count, "
                     "n.git_days_since_last_commit AS days_since_last_commit, "
                     f"{source.format(var='n')} AS history_source "
@@ -7156,7 +7208,7 @@ class GraphClient:
                 "bus_factor": await self.execute(
                     f"{s.pre}MATCH (n {{project_name: cp}}) "
                     f"WHERE n.git_commit_count IS NOT NULL AND n.git_author_count <= $max_authors{pa}{s.node('n')} "
-                    "RETURN n.name AS name, n.qualified_name AS qn, n.file_path AS file_path, "
+                    f"RETURN n.name AS name, n.qualified_name AS qn, {s.at('n')} AS file_path, "
                     "n.git_commit_count AS commit_count, n.git_author_count AS author_count, "
                     f"{source.format(var='n')} AS history_source "
                     f"ORDER BY commit_count DESC LIMIT {limit}",
@@ -7167,8 +7219,8 @@ class GraphClient:
                 "co_change": await self.execute(
                     f"{s.pre}MATCH (a {{project_name: cp}})-[r:{co_changes}]->(b) "
                     f"WHERE b.project_name IN cps{pa_edge}{s.node('a', 'b')}{s.edge('r')} "
-                    "RETURN a.qualified_name AS a_qn, a.file_path AS a_path, "
-                    "b.qualified_name AS b_qn, b.file_path AS b_path, r.count AS count, "
+                    f"RETURN a.qualified_name AS a_qn, {s.at('a')} AS a_path, "
+                    f"b.qualified_name AS b_qn, {s.at('b')} AS b_path, r.count AS count, "
                     f"{source.format(var='a')} AS history_source "
                     f"ORDER BY count DESC LIMIT {limit}",
                     scoped,
@@ -7223,6 +7275,7 @@ class GraphClient:
         )
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
             return await self.execute(
                 # `pre_any`, not `pre`: the far end is a label disjunction (AnalysisScope.pre_any).
                 f"{s.pre_any}MATCH (pkg:Package)-[r:{contains}]->(child) WHERE pkg.project_name IN cps "
@@ -7255,6 +7308,7 @@ class GraphClient:
         )
         if not reads_one_project(project, view):
             s = AnalysisScope(view, project)
+            pa = f" AND {s.at('child')} STARTS WITH $path" if path else ""
             return await self.execute(
                 f"{s.pre}MATCH (child:TypeDef {{project_name: cp}})-[r:{inherits}]->(parent) "
                 f"WHERE true{pa}{s.node('child', 'parent')}{s.edge('r')} {columns}",
@@ -7285,7 +7339,7 @@ class GraphClient:
             # The node predicate decides the lookup: a path the worktree changed must find
             # its own module, never the shadowed base one ahead of it in the order.
             modules = await self.execute(
-                f"{s.pre}MATCH (mo:Module {{project_name: cp}}) WHERE mo.file_path STARTS WITH $path{s.node('mo')} "
+                f"{s.pre}MATCH (mo:Module {{project_name: cp}}) WHERE {s.at('mo')} STARTS WITH $path{s.node('mo')} "
                 "RETURN mo.name AS name, mo.qualified_name AS qn, mo.uid AS uid "
                 "ORDER BY mo.qualified_name LIMIT 1",
                 s.params(params),
@@ -7457,27 +7511,31 @@ class GraphClient:
         s = AnalysisScope(view, project)
         scoped = s.params(params)
         rel_type = base_type_of("r", view)
+        # Every path is matched and shown through `at`; with directories a row orders by the
+        # shown path, its `file_path` column.
+        mo_path, e_path, a_path, b_path = s.at("mo"), s.at("e"), s.at("a"), s.at("b")
+        mo_order, e_order = ("file_path", "file_path") if s.dirs else ("mo.file_path", "e.file_path")
         modules = await self.execute(
             f"{s.pre}MATCH (mo:{NodeLabel.MODULE} {{project_name: cp}}) "
-            f"WHERE mo.file_path STARTS WITH $path{s.node('mo')} "
-            "RETURN mo.qualified_name AS qn, mo.name AS name, mo.file_path AS file_path, "
-            "mo.docstring AS docstring ORDER BY mo.file_path LIMIT $limit",
+            f"WHERE {mo_path} STARTS WITH $path{s.node('mo')} "
+            f"RETURN mo.qualified_name AS qn, mo.name AS name, {mo_path} AS file_path, "
+            f"mo.docstring AS docstring ORDER BY {mo_order} LIMIT $limit",
             scoped,
         )
         entities = await self.execute(
             f"{s.pre_any}MATCH (e) WHERE e.project_name IN cps "
             f"AND (e:{NodeLabel.TYPE_DEF} OR e:{NodeLabel.CALLABLE} OR e:{NodeLabel.VALUE}) "
-            f"AND e.file_path STARTS WITH $path{s.node('e')} "
+            f"AND {e_path} STARTS WITH $path{s.node('e')} "
             f"OPTIONAL MATCH (p)-[d:{defines}]->(e) WHERE true{s.node('p')}{s.edge('d')} "
             f"RETURN e.uid AS uid, e.name AS name, e.qualified_name AS qn, {primary_label_expr('e')} AS label, "
             "e.kind AS kind, e.visibility AS vis, e.signature AS sig, e.docstring AS docstring, "
-            "e.line_start AS line_start, e.line_end AS line_end, e.file_path AS file_path, "
-            "p.qualified_name AS parent_qn ORDER BY e.file_path, e.line_start LIMIT $limit",
+            f"e.line_start AS line_start, e.line_end AS line_end, {e_path} AS file_path, "
+            f"p.qualified_name AS parent_qn ORDER BY {e_order}, e.line_start LIMIT $limit",
             scoped,
         )
         internal_edges = await self.execute(
             f"{s.pre}MATCH (a {{project_name: cp}})-[r:{structural}]->(b) "
-            "WHERE b.project_name IN cps AND a.file_path STARTS WITH $path AND b.file_path STARTS WITH $path "
+            f"WHERE b.project_name IN cps AND {a_path} STARTS WITH $path AND {b_path} STARTS WITH $path "
             f"AND a.uid <> b.uid{s.node('a', 'b')}{s.edge('r')} "
             f"RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, {rel_type} AS rel_type, "
             "properties(r) AS props ORDER BY rel_type, from_qn, to_qn LIMIT $edge_limit",
@@ -7485,25 +7543,25 @@ class GraphClient:
         )
         fan_in = await self.execute(
             f"{s.pre}MATCH (a {{project_name: cp}})-[r:{boundary}]->(b) "
-            "WHERE b.project_name IN cps AND b.file_path STARTS WITH $path "
-            f"AND (a.file_path IS NULL OR NOT a.file_path STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
-            "RETURN a.qualified_name AS from_qn, a.name AS from_name, a.file_path AS from_path, "
+            f"WHERE b.project_name IN cps AND {b_path} STARTS WITH $path "
+            f"AND (a.file_path IS NULL OR NOT {a_path} STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
+            f"RETURN a.qualified_name AS from_qn, a.name AS from_name, {a_path} AS from_path, "
             f"{primary_label_expr('a')} AS from_label, b.qualified_name AS to_qn, {rel_type} AS rel_type, "
             "properties(r) AS props ORDER BY rel_type, to_qn, from_qn LIMIT $edge_limit",
             scoped,
         )
         fan_out = await self.execute(
             f"{s.pre}MATCH (a {{project_name: cp}})-[r:{boundary}]->(b) "
-            "WHERE b.project_name IN cps AND a.file_path STARTS WITH $path "
-            f"AND (b.file_path IS NULL OR NOT b.file_path STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
+            f"WHERE b.project_name IN cps AND {a_path} STARTS WITH $path "
+            f"AND (b.file_path IS NULL OR NOT {b_path} STARTS WITH $path){s.node('a', 'b')}{s.edge('r')} "
             "RETURN a.qualified_name AS from_qn, b.qualified_name AS to_qn, b.name AS to_name, "
-            f"b.file_path AS to_path, {primary_label_expr('b')} AS to_label, {rel_type} AS rel_type, "
+            f"{b_path} AS to_path, {primary_label_expr('b')} AS to_label, {rel_type} AS rel_type, "
             "properties(r) AS props ORDER BY rel_type, from_qn, to_qn LIMIT $edge_limit",
             scoped,
         )
         docs = await self.execute(
             f"{s.pre}MATCH (d)-[r:{documents}]->(e {{project_name: cp}}) "
-            f"WHERE e.file_path STARTS WITH $path{s.node('d', 'e')}{s.edge('r')} "
+            f"WHERE {e_path} STARTS WITH $path{s.node('d', 'e')}{s.edge('r')} "
             f"RETURN d.qualified_name AS doc_qn, d.name AS doc_name, {primary_label_expr('d')} AS doc_label, "
             "e.qualified_name AS to_qn, r.link_type AS link_type ORDER BY to_qn, doc_qn LIMIT $limit",
             scoped,

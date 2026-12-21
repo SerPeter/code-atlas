@@ -436,7 +436,8 @@ class TestView:
         )
         assert view.view == "repo@br"
         assert view.projects == ("repo@br", "repo@br/sub", "repo", "repo/sub", "vault")
-        assert view.code_projects == ("repo@br", "repo")
+        # Every own project and every base: an analysis then narrows it to one directory.
+        assert view.code_projects == ("repo@br", "repo@br/sub", "repo", "repo/sub")
         assert view.bases == ("repo", "repo/sub")
         assert dict(view.shadow) == {"repo|a.py": True, "repo/sub|b.py": True}
         assert dict(view.hidden) == {"repo@other": True}

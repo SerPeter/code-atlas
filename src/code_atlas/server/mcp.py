@@ -62,10 +62,12 @@ from code_atlas.search.engine import (
     SearchMode,
     SearchType,
     UnknownCheckoutError,
+    analysis_path,
     expand_context,
     expand_scope,
     filter_raw_records,
     matches_test_pattern,
+    narrow_for_analysis,
     parse_checkout,
     resolve_view,
 )
@@ -1064,6 +1066,14 @@ _CheckoutArg = Annotated[
     ),
 ]
 
+# The tail of every analysis tool's description: whose code it reads, and which part of it.
+_ANALYSIS_SCOPE = (
+    " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
+    "The answer's `checkout` names what it answered for. Under checkout='all' each checkout's copy is counted. "
+    "It covers the project's directory narrowed by `path` (relative to it), monorepo sub-projects inside "
+    "included, and shows file paths relative to that directory; on SQLite, the project's own files only."
+)
+
 
 async def _checkout_view(
     app: AppContext, checkout: str | list[str], project: str = ""
@@ -1100,16 +1110,33 @@ async def _query_view(app: AppContext, checkout: str | list[str], project: str =
     return error or override or await _resolve_view(app, project)
 
 
-async def _analysis_view(app: AppContext, checkout: str | list[str], project: str) -> tuple[str, View] | dict[str, Any]:
-    """The project an analysis tool reports on and the view it reads in, or an error envelope.
+async def _analysis_view(
+    app: AppContext, checkout: str | list[str], project: str, path: str
+) -> tuple[str, View, str] | dict[str, Any]:
+    """The project an analysis tool reports on, the view it reads in and its ``path``, or an
+    error envelope.
 
-    An analysis answers for one project (plan C8): the explicit *project*, else the view's
-    first code project -- the session's own checkout, or the first one ``checkout`` selected
-    -- whose bases ``View.code_projects`` carries beside it."""
-    view = await _query_view(app, checkout, project)
-    if isinstance(view, dict):
-        return view
-    return project or (view.code_projects[0] if view.code_projects else await _served_project(app)), view
+    An analysis covers a directory of a checkout (``narrow_for_analysis``): *project*'s
+    directory -- else the view's first code project's, the session's own checkout or the first
+    one ``checkout`` selected -- narrowed by *path*, sub-projects inside it included. A named
+    project resolves its whole checkout, so a monorepo root covers its sub-projects and a
+    sub-project its twin in an overlay."""
+    override, error = await _checkout_view(app, checkout, project)
+    if error is not None:
+        return error
+    if override is not None:
+        view = override
+    elif project:
+        view = await resolve_view(app.graph, project, include_subs=True, cache=app.view_cache)
+    else:
+        view = await _resolve_view(app)
+    label = project or (view.code_projects[0] if view.code_projects else await _served_project(app))
+    path = analysis_path(path)
+    narrowed = narrow_for_analysis(view, label, path)
+    if narrowed is None:
+        names = ", ".join(view.checkouts) or label
+        return _error(f"{label!r} is not code of checkout {names}", code="INVALID_ARGUMENT")
+    return label, narrowed, path
 
 
 def _label_error(label: str) -> dict[str, Any] | None:
@@ -2665,9 +2692,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         description=(
             "Analyze repository structure, centrality, dependencies, patterns, quality, dead code, "
             "complexity hotspots, communities, git-derived signals, or a whole-module skeleton. "
-            "Returns: {analysis, project, ...analysis-specific keys, query_ms}."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "Returns: {analysis, project, ...analysis-specific keys, query_ms}." + _ANALYSIS_SCOPE
         ),
     )
     async def analyze_repo(
@@ -2733,10 +2758,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 analysis,
@@ -2757,8 +2782,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "`mermaid` (format='mermaid', small graphs — renders as a picture) or `outline` "
             "(format='outline', larger import graphs — community-grouped adjacency, ~5x cheaper "
             "in tokens than Mermaid and far easier to follow at scale). Check `format` before reading."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            + _ANALYSIS_SCOPE
         ),
     )
     async def generate_diagram(
@@ -2791,10 +2815,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         max_nodes = max(1, min(max_nodes, _MAX_LIMIT))
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _generate_diagram(
                 app.graph,
                 type,
@@ -2823,9 +2847,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "entities referenced only through a dispatch table or by reflection have no static edge; "
             "and dynamic dispatch is invisible generally. "
             "Returns: {analysis, project, dead_code_count, dead_code: [{name, qualified_name, label, "
-            "kind, file_path, line_start}], truncated, query_ms}."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "kind, file_path, line_start}], truncated, query_ms}." + _ANALYSIS_SCOPE
         ),
     )
     async def find_dead_code(
@@ -2847,10 +2869,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 "dead_code",
@@ -2870,9 +2892,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "Shortcut for analyze_repo(analysis='complexity'). Top Callables by LOC-span "
             "(line_end - line_start) — a crude proxy, not true cyclomatic complexity. "
             "Returns: {analysis, project, hotspots: [{name, qualified_name, kind, file_path, "
-            "line_start, line_end, loc_span}], query_ms}."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "line_start, line_end, loc_span}], query_ms}." + _ANALYSIS_SCOPE
         ),
     )
     async def find_complexity_hotspots(
@@ -2894,10 +2914,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 "complexity",
@@ -2922,9 +2942,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "< 2 (isolated modules) are dropped as noise; returned largest first. "
             "Returns: {analysis, project, granularity: 'module', module_count, edge_count, "
             "modularity, community_count, communities: [{community_id, size, members: [{uid, name, "
-            "qualified_name, label, file_path}]}], noise_threshold, query_ms}."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "qualified_name, label, file_path}]}], noise_threshold, query_ms}." + _ANALYSIS_SCOPE
         ),
     )
     async def find_communities(
@@ -2955,10 +2973,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 "communities",
@@ -2982,8 +3000,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "Returns: {analysis, project, mined, hotspots: [{name, qualified_name, file_path, commit_count, "
             "author_count, days_since_last_commit}], bus_factor_risks: [{name, qualified_name, file_path, "
             "commit_count, author_count}], co_change_pairs: [{a, a_file_path, b, b_file_path, count}], query_ms}."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            + _ANALYSIS_SCOPE
         ),
     )
     async def find_hotspots(
@@ -3005,10 +3022,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 "git_signals",
@@ -3035,9 +3052,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
             "properties. The outline is self-describing (SCOPE/NAMES/LEGEND header). "
             "Returns: {analysis, project, path, modules, entity_count, internal_edge_count, "
             "fan_in_count, fan_out_count, truncated, outline, query_ms}, or {error, code} with "
-            "'PATH_REQUIRED' when path is empty / 'NOT_FOUND' when nothing is indexed under it."
-            " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "'PATH_REQUIRED' when path is empty / 'NOT_FOUND' when nothing is indexed under it." + _ANALYSIS_SCOPE
         ),
     )
     async def summarize_module(
@@ -3068,10 +3083,10 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
         clamped = _clamp_limit(limit)
         test_patterns = _resolve_test_patterns(app.settings.search, exclude_tests)
         try:
-            resolved = await _analysis_view(app, checkout, project)
+            resolved = await _analysis_view(app, checkout, project, path)
             if isinstance(resolved, dict):
                 return resolved
-            project_name, view = resolved
+            project_name, view, path = resolved
             result = await _analyze_repo(
                 app.graph,
                 "module_summary",

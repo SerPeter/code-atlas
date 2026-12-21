@@ -124,10 +124,12 @@ _CHANNELS = ("graph", "keyword", "semantic")
 
 async def _analysis_view(graph: GraphBackend, project: str) -> View:
     """The view the UI reads *project*'s analyses in: the one a session on it reads in (plan D14),
-    so an overlay worktree's pages show its own checkout, not its physical diff rows."""
-    from code_atlas.search.engine import resolve_view  # noqa: PLC0415
+    so an overlay worktree's pages show its own checkout, not its physical diff rows -- covering
+    *project*'s directory, its monorepo sub-projects included, as an analysis tool does."""
+    from code_atlas.search.engine import narrow_for_analysis, resolve_view  # noqa: PLC0415
 
-    return await resolve_view(graph, project, include_subs=False)
+    view = await resolve_view(graph, project, include_subs=True)
+    return narrow_for_analysis(view, project, "") or view
 
 
 class ProjectNotIndexedError(LookupError):
@@ -1137,6 +1139,7 @@ class MapViewService:
                     test_patterns=self._test_patterns,
                     view=await _analysis_view(self._graph, project),
                 )
+                module_graph = module_graph.named()
             except Exception as exc:  # the map is the landing page; it may not take it down
                 logger.debug("Map unavailable for {}: {}", project, exc)
                 return _empty_map(
@@ -1778,6 +1781,7 @@ class MapViewService:
                 test_patterns=self._test_patterns,
                 view=await _analysis_view(self._graph, self._project),
             )
+            module_graph = module_graph.named()
             partition = [list(group) for group in module_graph.partition]
             for idx, group in enumerate(partition):
                 for qn in group:
@@ -2148,6 +2152,7 @@ class ImpactViewService:
                 test_patterns=self._test_patterns,
                 view=await _analysis_view(self._graph, self._project),
             )
+            module_graph = module_graph.named()
         except Exception as exc:
             logger.debug("Impact unavailable for {}: {}", self._project, exc)
             return _impact_unavailable("The module graph could not be built for this project.")

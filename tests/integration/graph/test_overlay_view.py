@@ -1974,3 +1974,186 @@ class TestMainIgnoresTheFullWorktree:
         # Main's 12 Callables; "all" adds W's two, W2's one and the full worktree's two.
         assert structure["label_counts"]["Callable"] == 12
         assert everything["label_counts"]["Callable"] == 17
+
+
+# -- An analysis covers a directory (PR #58) ------------------------------------------------
+#
+# A second, separate seed: the monorepo ``mr`` with the sub-project ``mr/auth`` at
+# ``services/auth``, and the overlay worktree ``mr@br`` whose sub-project ``mr@br/auth``
+# changed ``auth/service.py``. Both versions of ``authenticate`` call main's ``issue``: main's
+# over CALLS, the worktree's over an OVL_CALLS its sub-project wrote under its own name.
+# Directories are not stored: each comes from the Project's root_path below its checkout's top.
+
+MR, MRA, MW, MWA = "mr", "mr/auth", "mr@br", "mr@br/auth"
+
+_MONO_PROJECTS = [
+    {"uid": MR, "mode": "full", "root_path": "/r/mr"},
+    {"uid": MRA, "mode": "full", "root_path": "/r/mr/services/auth"},
+    {
+        "uid": MW,
+        "mode": "overlay",
+        "base_project": MR,
+        "shadow_paths": [],
+        "main_root": "/r/mr",
+        "root_path": "/r/mr-br",
+    },
+    {
+        "uid": MWA,
+        "mode": "overlay",
+        "base_project": MRA,
+        "shadow_paths": ["auth/service.py"],
+        "root_path": "/r/mr-br/services/auth",
+    },
+]
+
+# Each node: its label, uid, project, file_path and kind.
+_MONO_NODES = [
+    ("Module", "mr:app", MR, "app.py", None),
+    ("Callable", "mr:app.root_fn", MR, "app.py", "function"),
+    ("Module", "mr/auth:auth.service", MRA, "auth/service.py", None),
+    ("Callable", "mr/auth:auth.service.authenticate", MRA, "auth/service.py", "function"),
+    ("Module", "mr/auth:auth.tokens", MRA, "auth/tokens.py", None),
+    ("Callable", "mr/auth:auth.tokens.issue", MRA, "auth/tokens.py", "function"),
+    ("Module", "mr@br/auth:auth.service", MWA, "auth/service.py", None),
+    ("Callable", "mr@br/auth:auth.service.authenticate", MWA, "auth/service.py", "function"),
+]
+
+_MONO_EDGES = [
+    ("DEFINES", "mr:app", "mr:app.root_fn", None),
+    ("DEFINES", "mr/auth:auth.service", "mr/auth:auth.service.authenticate", None),
+    ("DEFINES", "mr/auth:auth.tokens", "mr/auth:auth.tokens.issue", None),
+    ("DEFINES", "mr@br/auth:auth.service", "mr@br/auth:auth.service.authenticate", None),
+    ("CALLS", "mr/auth:auth.service.authenticate", "mr/auth:auth.tokens.issue", None),
+    ("OVL_CALLS", "mr@br/auth:auth.service.authenticate", "mr/auth:auth.tokens.issue", MWA),
+]
+
+
+@pytest.fixture
+async def mono(graph_client: GraphClient) -> GraphClient:
+    await graph_client.ensure_schema()
+    await graph_client.execute_write(
+        "UNWIND $rows AS row CREATE (p:Project:Entity) SET p = row, p.name = row.uid, p.project_name = row.uid",
+        {"rows": _MONO_PROJECTS},
+    )
+    for label, uid, project, file_path, kind in _MONO_NODES:
+        qn = uid.split(":", 1)[1]
+        await graph_client.execute_write(
+            f"CREATE (n:{label}:Entity {{uid: $uid, project_name: $p, file_path: $f, name: $name, "
+            "qualified_name: $qn, kind: $kind, line_start: $line})",
+            # The worktree's copy sits lower in its file: the line tells the two versions apart.
+            {"uid": uid, "p": project, "f": file_path, "name": qn.rsplit(".", 1)[-1], "qn": qn, "kind": kind}
+            | {"line": 7 if project == MWA else 1},
+        )
+    for rel, a, b, view in _MONO_EDGES:
+        props = "{view: $view, retarget: false}" if view else ""
+        await graph_client.execute_write(
+            f"MATCH (a {{uid: $a}}), (b {{uid: $b}}) CREATE (a)-[:{rel} {props}]->(b)", {"a": a, "b": b, "view": view}
+        )
+    return graph_client
+
+
+@pytest.fixture
+def mono_session(mono, event_bus, settings, monkeypatch):
+    """An MCP session serving *project* over the monorepo seed."""
+    from code_atlas.search.embeddings import EmbedClient
+    from code_atlas.search.ratelimit import unpaced
+    from code_atlas.server import mcp
+
+    def make(project: str) -> mcp.AppContext:
+        async def served(_app):
+            return project
+
+        monkeypatch.setattr(mcp, "_served_project", served)
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        return mcp.AppContext(graph=mono, bus=event_bus, settings=settings, embed=embed, limiter=unpaced())
+
+    return make
+
+
+async def _mono_dead(session, **kwargs) -> tuple[str, list[tuple[str, str, int]]]:
+    """The project an answer names, and its dead code as (qualified name, path, line), sorted."""
+    from tests.unit.server.test_mcp import _invoke_tool
+
+    result = await _invoke_tool(session, "find_dead_code", exclude_tests=False, **kwargs)
+    assert "error" not in result, result
+    return result["project"], sorted(
+        (r["qualified_name"], r["file_path"], r["line_start"]) for r in result["dead_code"]
+    )
+
+
+_AUTHENTICATE = "auth.service.authenticate"
+_ROOT_FN = ("app.root_fn", "app.py", 1)
+
+
+class TestAnalysisCoversADirectory:
+    """An analysis covers a directory of a checkout: the named project's, narrowed by ``path``."""
+
+    async def test_a_sub_projects_directory_is_derived_from_its_checkouts_root(self, mono):
+        assert dict((await resolve_view(mono, MR)).code_dirs) == {MR: "", MRA: "services/auth"}
+        lane = await resolve_view(mono, MW)
+        assert dict(lane.code_dirs) == {MW: "", MWA: "services/auth", MR: "", MRA: "services/auth"}
+
+    @pytest.mark.parametrize("project", [MWA, MRA])
+    async def test_a_sub_project_named_beside_a_checkout_reads_that_checkouts_sub_project(self, mono_session, project):
+        """Q1: the sub-project named beside ``checkout`` -- by the worktree's name or main's --
+        reads the worktree's version of it and is labelled with it, never the checkout's root."""
+        project_name, dead = await _mono_dead(mono_session(MR), project=project, checkout=MW)
+        assert project_name == project
+        # The worktree's own authenticate (line 7); main's is shadowed. Its OVL_CALLS keeps issue alive.
+        assert dead == [(_AUTHENTICATE, "auth/service.py", 7)]
+
+    async def test_a_worktree_sub_project_named_alone_reads_its_checkout(self, mono_session):
+        """Named alone it resolves its whole checkout, so the view must still admit the
+        OVL_CALLS the sub-project wrote under its own name, not only the root's."""
+        project_name, dead = await _mono_dead(mono_session(MR), project=MWA)
+        assert project_name == MWA
+        assert dead == [(_AUTHENTICATE, "auth/service.py", 7)]
+        # Main's sub-project, named alone, is main's copy.
+        assert await _mono_dead(mono_session(MR), project=MRA) == (MRA, [(_AUTHENTICATE, "auth/service.py", 1)])
+
+    async def test_the_worktree_root_reads_its_sub_project_under_its_directory(self, mono_session):
+        """The default from a worktree session: the root and its sub-project, the sub-project's
+        file under ``services/auth``, and the sub-project's own OVL_CALLS admitted."""
+        session = mono_session(MW)
+        project_name, dead = await _mono_dead(session)
+        assert project_name == MW
+        assert dead == [_ROOT_FN, (_AUTHENTICATE, "services/auth/auth/service.py", 7)]
+        assert (await _mono_dead(session, path="services/auth"))[1] == dead[1:]
+
+    async def test_all_counts_each_checkouts_copy(self, mono_session):
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        session = mono_session(MR)
+        _project, dead = await _mono_dead(session, checkout="all")
+        assert dead == [
+            _ROOT_FN,
+            (_AUTHENTICATE, "services/auth/auth/service.py", 1),
+            (_AUTHENTICATE, "services/auth/auth/service.py", 7),
+        ]
+        structure = await _invoke_tool(session, "analyze_repo", analysis="structure", checkout="all")
+        assert structure["label_counts"]["Callable"] == 4
+        lane = await _invoke_tool(session, "analyze_repo", analysis="structure", checkout=MW)
+        assert lane["label_counts"]["Callable"] == 3
+        # Communities key a module by uid: the two copies of auth.service are two members.
+        communities = await _invoke_tool(session, "find_communities", checkout="all")
+        assert "error" not in communities, communities
+        members = {
+            m["uid"]: m["file_path"]
+            for c in communities["communities"]
+            for m in c["members"]
+            if m["qualified_name"] == "auth.service"
+        }
+        assert members == {
+            "mr/auth:auth.service": "services/auth/auth/service.py",
+            "mr@br/auth:auth.service": "services/auth/auth/service.py",
+        }
+
+    async def test_a_project_that_is_not_code_of_the_checkout_is_an_invalid_argument(
+        self, mono_session, settings, tmp_path
+    ):
+        from code_atlas.settings import ExtraVaultSettings
+        from tests.unit.server.test_mcp import _invoke_tool
+
+        settings.knowledge.extra_vaults = [ExtraVaultSettings(path=str(tmp_path), project_name="mr-vault")]
+        result = await _invoke_tool(mono_session(MR), "find_dead_code", project="mr-vault", checkout="main")
+        assert result["code"] == "INVALID_ARGUMENT", result
