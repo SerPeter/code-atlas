@@ -1,0 +1,175 @@
+# Reviewed relationship-pattern sites for the overlay static guards (ADR-0057 T9/T14).
+# Read by tests/unit/graph/test_overlay_static.py. Every entry needs a reason, and every
+# entry must still match something: a stale entry fails the test just as a missing one does.
+# Sites are keyed by (file, outermost function, pattern text) -- never by line number.
+
+# --- Untyped relationship patterns -------------------------------------------------------
+# An untyped pattern matches OVL_ edges too. Each one below is either correct that way or
+# has a planned fix (map_untyped U1-U7); when the fix changes the pattern text, the entry
+# goes stale and must be rewritten alongside it.
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient.count_project_data"
+pattern = "(a)-[r]->(b)"
+reason = "Physical preflight: counts exactly what DETACH DELETE removes, OVL_ edges included (plan D7: unchanged, U1)."
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient.gc_orphaned_reference_nodes"
+pattern = "()-[]->(n)"
+reason = "Reference-count GC of the reference-counted labels, global by design. Plan C14 (amending D7) keeps counting OVL_ in-edges for reference/stub labels, so a leaf an overlay still references stays alive rather than vanishing from W (U2)."
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient._batch_delete_entities"
+pattern = "(other)-[r]->(n)"
+reason = "Zombie check: any foreign inbound edge preserves the node. Plan D7 adds NOT type(r) STARTS WITH 'OVL_' so an overlay edge keeps no node alive in either direction (U3, T5)."
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient._batch_delete_entities"
+pattern = "(n)-[out]->()"
+reason = "A preserved node loses every outgoing edge, OVL_ retargets included: its source is gone, so are its calls (U4; decision pending with U5/U6)."
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient._recreate_batch_relationships"
+pattern = "(n {project_name: $p})-[r]->(m)"
+reason = "Per-file rewrite deletes every outgoing edge of re-parsed nodes; this is how B's flush drops stale retargets (ADR Decision 4). DEFINES/DOCUMENTS exemptions must gain their OVL_ twins (U5, G4)."
+
+[[untyped]]
+file = "graph/client.py"
+function = "GraphClient._recreate_file_relationships"
+pattern = "(n {project_name: $p, file_path: $f})-[r]->(m)"
+reason = "Single-file twin of _recreate_batch_relationships; same contract and same pending exemptions (U6, G4)."
+
+[[untyped]]
+file = "server/analysis.py"
+function = "fetch_entity_graph"
+pattern = "(a {project_name: $project})-[r]->(b {project_name: $project})"
+reason = "Constrained by a literal type(r) IN [...] list and both endpoints in one project; every OVL_ edge crosses W/B, so none can match (U7). The web UI is view-aware (plan D14), so when this leaves the ratchet the list becomes view_type_list() and the endpoints the view predicate (G10)."
+
+# --- DETACH DELETE, as a class -----------------------------------------------------------
+# Not a pattern, so it cannot name a type. `functions` is every place that issues one,
+# checked both ways so a new DETACH DELETE is a reviewed decision.
+
+[detach_delete]
+reason = "Removing a node removes every edge on it, OVL_ included: the ADR's 'an overlay edge dies with its base node' mechanism and the complete-GC guarantee for delete_project_data(W)."
+functions = [
+    "GraphClient.delete_project_data",
+    "GraphClient.gc_orphaned_reference_nodes",
+    "GraphClient.resolve_cross_project_imports",
+    "GraphClient.resolve_warehouse_objects",
+    "GraphClient._batch_delete_entities",
+    "GraphClient._migrate_v20_drop_external_nodes",
+    "GraphClient._set_schema_version",
+    "GraphClient._discard_unindexable_vectors",
+]
+
+# --- Physical / global reads (plan C17) --------------------------------------------------
+# GraphBackend query reads that deliberately take no View. Checked both ways against the
+# Protocol's query sections (Search .. get_node cascade); get_package_dependents sits in the
+# resolution section and is listed because C17 names it.
+
+[[physical]]
+method = "get_package_dependents"
+reason = "atlas deps / cross_repo_dependencies answer across projects; a worktree is not a separate dependent (C17)."
+
+[[physical]]
+method = "get_project_dependency_edges"
+reason = "list_projects / atlas status show the database-wide Project DEPENDS_ON graph (C17)."
+
+[[physical]]
+method = "get_label_counts"
+reason = "Database-wide node counts for status output (C17)."
+
+[[physical]]
+method = "get_vector_index_info"
+reason = "Index metadata (SHOW INDEX INFO), no entity rows."
+
+[[physical]]
+method = "get_text_index_info"
+reason = "Index metadata (SHOW INDEX INFO), no entity rows."
+
+[[physical]]
+method = "rebuild_vector_indices"
+reason = "DDL, not a read; listed because it sits in the Protocol's Search section."
+
+# --- Ratchet: view-parameterised but not yet view-aware ----------------------------------
+# Every function with a `view` parameter whose query does not yet come from the view. The
+# view rules (typed patterns via view_types, T14 query form) skip these. Converting a read
+# means deleting its line; PR5 leaves the list empty.
+
+[[not_yet_view_aware]]
+file = "graph/client.py"
+reason = "PR1a threaded the parameter only; the query is unchanged."
+functions = [
+    "GraphClient.batch_call_stats",
+    "GraphClient.compute_blast_radius",
+    "GraphClient.get_callees",
+    "GraphClient.get_callers",
+    "GraphClient.get_centrality_data",
+    "GraphClient.get_complexity_hotspots",
+    "GraphClient.get_dead_code_candidates",
+    "GraphClient.get_defining_parent",
+    "GraphClient.get_dependency_external_counts",
+    "GraphClient.get_diagram_inheritance",
+    "GraphClient.get_diagram_module_detail",
+    "GraphClient.get_diagram_packages",
+    "GraphClient.get_entity_by_uid",
+    "GraphClient.get_git_signals_data",
+    "GraphClient.get_linked_docs",
+    "GraphClient.get_module_import_edges",
+    "GraphClient.get_module_summary",
+    "GraphClient.get_node_exact_matches",
+    "GraphClient.get_node_partial_matches",
+    "GraphClient.get_package_docstring",
+    "GraphClient.get_patterns_data",
+    "GraphClient.get_quality_data",
+    "GraphClient.get_sibling_entities",
+    "GraphClient.get_structure_overview",
+    "GraphClient.graph_search",
+    "GraphClient.node_exists",
+    "GraphClient.text_search",
+    "GraphClient.trace_path_between",
+    "GraphClient.vector_search",
+]
+
+[[not_yet_view_aware]]
+file = "server/analysis.py"
+reason = "PR1a threaded the parameter only; the query is unchanged."
+functions = [
+    "_analyze_centrality",
+    "_analyze_communities",
+    "_analyze_complexity",
+    "_analyze_dead_code",
+    "_analyze_dependencies",
+    "_analyze_git_signals",
+    "_analyze_module_summary",
+    "_analyze_patterns",
+    "_analyze_quality",
+    "_analyze_structure",
+    "_diagram_imports",
+    "_diagram_inheritance",
+    "_diagram_module_detail",
+    "_diagram_packages",
+    "_fetch_community_inputs",
+    "analyze_repo",
+    "blast_radius",
+    "build_module_graph",
+    "fetch_architecture_pairs",
+    "fetch_doc_modules",
+    "fetch_entity_graph",
+    "fetch_external_imports",
+    "fetch_first_hop_external",
+    "generate_diagram",
+    "trace_path",
+]
+
+[[not_yet_view_aware]]
+file = "server/mcp.py"
+reason = "PR1a threaded the parameter only; the query is unchanged."
+functions = [
+    "_enrich_with_calls",
+]
