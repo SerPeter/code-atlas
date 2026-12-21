@@ -895,3 +895,444 @@ async def test_a_configured_scope_narrows_a_monorepo_overlay_in_each_project_s_o
         held = await graph_client.get_project_file_paths(project)
         assert (set(inputs["shadow_paths"]), held) == (shadow, own), project
         assert [p for p in inputs["shadow_paths"] if (root / p).is_file() and p not in held] == [], project
+
+
+# ---------------------------------------------------------------------------
+# Resolving an overlay (plan PR8a)
+# ---------------------------------------------------------------------------
+
+_RES_BASE: dict[str, str | bytes] = {
+    "pyproject.toml": '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["loguru>=0.7"]\n',
+    "lib/__init__.py": "",
+    "lib/base_mod.py": (
+        "class Base:\n"
+        "    def __init__(self):\n"
+        "        self.v = 1\n\n"
+        "    def method(self):\n"
+        "        return 1\n\n\n"
+        "class Other:\n"
+        "    pass\n\n\n"
+        "def helper():\n"
+        "    return 2\n"
+    ),
+    "lib/log.py": (
+        "import os\nfrom typing import TYPE_CHECKING\n\nfrom loguru import logger\n\n\n"
+        "def log():\n    logger.info(os.getenv('PR8A_VAR'))\n"
+    ),
+    "lib/errors.py": "class E(Exception):\n    pass\n",
+    "lib/shadowed.py": "def dup():\n    return 7\n\n\ndef stay():\n    return 8\n",
+    "app.py": "def app():\n    return 0\n",
+    "gopkg/t.go": "package gopkg\n\ntype T struct{}\n",
+    "gopkg/m.go": "package gopkg\n\nfunc (t T) M() {}\n",
+    "gopkg/h.go": "package gopkg\n\nfunc (t T) H() {}\n",
+    "wiki/x.md": "---\nid: x\nkind: note\n---\n\nSee [[y]].\n",
+    "wiki/y.md": "---\nid: y\nkind: note\n---\n\nThe other one.\n",
+    "wiki/gone.md": "---\nid: gone\nkind: note\n---\n\nDeleted in the worktree.\n",
+}
+_RES_LANE: dict[str, str | bytes | None] = {
+    "app.py": (
+        "import os\n"
+        "from typing import TYPE_CHECKING\n\n"
+        "from loguru import logger, pr8a_missing\n\n"
+        "from lib import shadowed\n"
+        "from lib.base_mod import Base, helper\n\n"
+        "if TYPE_CHECKING:\n"
+        "    from lib.base_mod import Other\n\n\n"
+        "class Child(Base):\n"
+        "    pass\n\n\n"
+        "class MyErr(Exception):\n"
+        "    pass\n\n\n"
+        "def run(x: Base) -> int:\n"
+        "    logger.info(os.getenv('PR8A_VAR'))\n"
+        "    Base()\n"
+        "    return helper()\n\n\n"
+        "def again():\n"
+        "    return dup()\n"
+    ),
+    "lib/shadowed.py": "def stay():\n    return 8\n",  # dup() moved out
+    "lib/moved.py": "def dup():\n    return 7\n",
+    "gopkg/m.go": "package gopkg\n\nfunc (t T) M() {}\n\nfunc (t T) N() {\n\tt.H()\n}\n",
+    "wiki/x.md": "---\nid: x\nkind: note\n---\n\nSee [[y]] and [[gone]].\n",
+    "wiki/gone.md": None,
+    "wiki/w.md": "---\nid: w\nkind: note\nsupersedes: [y]\nderived_from: [y]\n---\n\nNewer.\n",
+}
+
+
+@pytest.fixture
+async def resolved(tmp_path: Path, graph_client, event_bus) -> dict[str, Any]:
+    """_RES_BASE indexed in full, and a linked worktree carrying _RES_LANE indexed as its overlay."""
+    repo = make_repo(tmp_path / "proj", _RES_BASE)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "lane edits", _RES_LANE)
+    await graph_client.ensure_schema()
+    world = {
+        "repo": repo,
+        "lane": lane,
+        "base": repo.name,
+        "own": derive_project_name(lane),
+        "base_settings": AtlasSettings(project_root=repo, embeddings=NO_EMBED),
+        "settings": AtlasSettings(project_root=lane, embeddings=NO_EMBED),
+    }
+    await _index(world["base_settings"], graph_client, event_bus)
+    await _index(world["settings"], graph_client, event_bus)
+    assert (await _project(graph_client, world["own"]))["mode"] == "overlay"
+    return world
+
+
+async def _w_edges(graph_client, w: str) -> set[tuple[str, str, str, str | None]]:
+    """Every edge touching W or carrying W's view: (from uid, type, to uid, view)."""
+    rows = await graph_client.execute(
+        "MATCH (a)-[r]->(c) WHERE a.project_name = $w OR c.project_name = $w OR r.view = $w "
+        "RETURN a.uid AS a, type(r) AS t, c.uid AS c, r.view AS view",
+        {"w": w},
+    )
+    return {(r["a"], r["t"], r["c"], r["view"]) for r in rows}
+
+
+async def _edge_props(graph_client, w: str) -> list[tuple[str, str, str, list]]:
+    """The edges of :func:`_w_edges` with their properties, sorted: an idempotence snapshot."""
+    rows = await graph_client.execute(
+        "MATCH (a)-[r]->(c) WHERE a.project_name = $w OR c.project_name = $w OR r.view = $w "
+        "RETURN a.uid AS a, type(r) AS t, c.uid AS c, properties(r) AS props",
+        {"w": w},
+    )
+    return sorted((r["a"], r["t"], r["c"], sorted(r["props"].items())) for r in rows)
+
+
+async def _assert_isolated(graph_client, w: str) -> None:
+    """T3, physical half: no plain-typed edge joins W to another project (its base or
+    `_global`), and every OVL_ edge touching W is of W's own view."""
+    rows = await graph_client.execute(
+        "MATCH (a)-[r]->(c) WHERE (a.project_name = $w OR c.project_name = $w OR r.view = $w) "
+        "AND ((a.project_name <> c.project_name AND NOT type(r) STARTS WITH 'OVL_') "
+        "OR (type(r) STARTS WITH 'OVL_' AND r.view <> $w)) "
+        "RETURN a.uid AS a, type(r) AS t, c.uid AS c, r.view AS view",
+        {"w": w},
+    )
+    assert rows == [], rows
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+class TestOverlayResolution:
+    """An overlay's references into its unchanged base are OVL_<T> {view: W} edges (plan PR8a)."""
+
+    async def test_calls_into_the_base_are_overlay_edges_with_the_calls_facts(self, resolved, graph_client):
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app.run", "OVL_CALLS", f"{b}:lib.base_mod.helper", w) in edges
+        facts = await graph_client.execute(
+            "MATCH ({uid: $a})-[r:OVL_CALLS]->({uid: $c}) RETURN r.confidence AS c, r.strategy AS s, r.weight AS wt",
+            {"a": f"{w}:app.run", "c": f"{b}:lib.base_mod.helper"},
+        )
+        assert len(facts) == 1
+        assert all(v is not None for v in facts[0].values()), facts
+        # A call into W's own copy stays plain.
+        assert (f"{w}:app.again", "CALLS", f"{w}:lib.moved.dup", None) in edges
+        await _assert_isolated(graph_client, w)
+
+    async def test_constructor_and_receiver_calls_resolve_through_the_base(self, resolved, graph_client):
+        """A constructor call of a base class reaches its __init__; a Go method W added to a
+        base type calls, through its receiver, a method defined in an unchanged base file."""
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app.run", "OVL_CALLS", f"{b}:lib.base_mod.Base.__init__", w) in edges
+        assert (f"{w}:gopkg.m.T.N", "OVL_CALLS", f"{b}:gopkg.h.T.H", w) in edges
+
+    async def test_a_function_moved_out_of_a_changed_file_is_not_a_base_candidate(self, resolved, graph_client):
+        """The shadow set is written before the flush resolves: the base's dup() lives in
+        lib/shadowed.py, which W changed in that same flush, so it is no candidate -- no
+        ambiguous fan-out to it, and no OVL_ edge into any node of a shadowed file."""
+        b, w = resolved["base"], resolved["own"]
+        into_shadowed = await graph_client.execute(
+            "MATCH (a)-[r]->(c) WHERE r.view = $w AND c.project_name = $b AND c.file_path IN $shadow "
+            "RETURN a.uid AS a, type(r) AS t, c.uid AS c",
+            {"w": w, "b": b, "shadow": sorted(await _shadow(graph_client, w))},
+        )
+        assert into_shadowed == []
+        calls = await graph_client.execute(
+            "MATCH ({uid: $a})-[r]->(c) WHERE type(r) IN ['CALLS', 'OVL_CALLS'] "
+            "RETURN c.uid AS c, r.confidence AS conf",
+            {"a": f"{w}:app.again"},
+        )
+        assert [r["c"] for r in calls] == [f"{w}:lib.moved.dup"], calls
+
+    async def test_imports(self, resolved, graph_client):
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        for target in ("lib.base_mod.Base", "lib.base_mod.helper"):
+            assert (f"{w}:app", "OVL_IMPORTS", f"{b}:{target}", w) in edges
+        type_only = await _one(
+            graph_client,
+            "MATCH ({uid: $a})-[r:OVL_IMPORTS]->({uid: $c}) RETURN r.type_only AS t",
+            a=f"{w}:app",
+            c=f"{b}:lib.base_mod.Other",
+        )
+        assert type_only is True
+        # A module W shadowed resolves to W's twin, plainly, never to the base's copy.
+        assert (f"{w}:app", "IMPORTS", f"{w}:lib.shadowed", None) in edges
+        assert not any(c == f"{b}:lib.shadowed" for _, _, c, _ in edges)
+        await _assert_isolated(graph_client, w)
+
+    async def test_external_imports_reuse_the_base_stubs(self, resolved, graph_client):
+        """W mints no ExternalPackage, and an ExternalSymbol only for the one name its base
+        never had -- under the base's package, joined to it by OVL_CONTAINS."""
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app", "OVL_IMPORTS", f"{b}:ext/pypi/loguru.logger", w) in edges
+        assert (f"{w}:app", "OVL_IMPORTS", f"{b}:ext/pypi/typing.TYPE_CHECKING", w) in edges
+        packages = await graph_client.execute(
+            "MATCH (n:ExternalPackage {project_name: $w}) RETURN n.uid AS u", {"w": w}
+        )
+        assert packages == []
+        symbols = await graph_client.execute("MATCH (n:ExternalSymbol {project_name: $w}) RETURN n.uid AS u", {"w": w})
+        minted = f"{w}:ext/pypi/loguru.pr8a_missing"
+        assert [r["u"] for r in symbols] == [minted]
+        assert (f"{b}:ext/pypi/loguru", "OVL_CONTAINS", minted, w) in edges
+        assert (f"{w}:app", "IMPORTS", minted, None) in edges
+        await _assert_isolated(graph_client, w)
+
+    async def test_inheritance_and_type_references(self, resolved, graph_client):
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app.Child", "OVL_INHERITS", f"{b}:lib.base_mod.Base", w) in edges
+        # The builtins stub is the base's: W mints none of its own.
+        assert (f"{w}:app.MyErr", "OVL_INHERITS", f"{b}:ext/pypi/builtins.Exception", w) in edges
+        assert (f"{w}:app.run", "OVL_USES_TYPE", f"{b}:lib.base_mod.Base", w) in edges
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_member_added_to_a_base_type_is_defined_by_it(self, resolved, graph_client, event_bus):
+        """Go: W's methods in a changed file, on a type in an unchanged base file, hang off the
+        base TypeDef by OVL_DEFINES. A re-parse of that file by the base keeps them."""
+        b, w, repo = resolved["base"], resolved["own"], resolved["repo"]
+        members = {(f"{b}:gopkg.t.T", "OVL_DEFINES", f"{w}:gopkg.m.T.{m}", w) for m in ("M", "N")}
+        assert members <= await _w_edges(graph_client, w)
+
+        commit(repo, "touch T", {"gopkg/t.go": "package gopkg\n\n// T is a type.\ntype T struct{}\n"})
+        await _index(resolved["base_settings"], graph_client, event_bus)
+
+        assert members <= await _w_edges(graph_client, w)
+
+    async def test_notes_link_supersede_and_derive_from_an_unchanged_base_note(self, resolved, graph_client):
+        b, w = resolved["base"], resolved["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:note:x", "OVL_LINKS_TO", f"{b}:note:y", w) in edges
+        assert (f"{w}:note:w", "OVL_SUPERSEDES", f"{b}:note:y", w) in edges
+        assert (f"{w}:note:w", "OVL_DERIVED_FROM", f"{b}:note:y", w) in edges
+        # A note W deleted has nothing to link to: no edge to either copy.
+        assert not any(c.endswith(":note:gone") for _, _, c, _ in edges), edges
+        await _assert_isolated(graph_client, w)
+
+    async def test_env_reads_and_manifest_dependencies(self, resolved, graph_client):
+        b, w = resolved["base"], resolved["own"]
+        env = await graph_client.execute(
+            "MATCH ({uid: $a})-[r]->(e:EnvVar) RETURN type(r) AS t, e.project_name AS p, r.view AS view",
+            {"a": f"{w}:app.run"},
+        )
+        assert [(r["t"], r["p"], r["view"]) for r in env] == [("OVL_READS_ENV", "_global", w)]
+        deps = await graph_client.execute(
+            "MATCH (:Project {uid: $w})-[r]->(ep:ExternalPackage) RETURN type(r) AS t, ep.uid AS u, "
+            "r.view AS view, r.version AS version",
+            {"w": w},
+        )
+        assert [(r["t"], r["u"], r["view"]) for r in deps] == [("OVL_DEPENDS_ON", f"{b}:ext/pypi/loguru", w)]
+        assert deps[0]["version"]
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_manifest_that_drops_a_package_drops_its_overlay_dependency(
+        self, resolved, graph_client, event_bus
+    ):
+        """The OVL_DEPENDS_ON set is replaced, like the plain one: a package W's manifest no
+        longer names loses its edge, even though the base still holds the package."""
+        b, w = resolved["base"], resolved["own"]
+        manifest = _RES_BASE["pyproject.toml"]
+        assert isinstance(manifest, str)
+        commit(resolved["lane"], "swap dependency", {"pyproject.toml": manifest.replace("loguru>=0.7", "attrs>=23")})
+
+        await _index(resolved["settings"], graph_client, event_bus)
+
+        deps = await graph_client.execute(
+            "MATCH (:Project {uid: $w})-[r]->(ep:ExternalPackage) RETURN type(r) AS t, ep.uid AS u", {"w": w}
+        )
+        assert deps == []
+        assert await _one(graph_client, "MATCH (n {uid: $u}) RETURN count(n) AS n", u=f"{b}:ext/pypi/loguru") == 1
+        await _assert_isolated(graph_client, w)
+
+    async def test_main_deleting_a_called_function_takes_the_overlay_edge_with_it(
+        self, resolved, graph_client, event_bus
+    ):
+        """T5: the base deletes helper(); the node goes -- no zombie kept alive for W -- and so
+        do W's OVL_CALLS and OVL_IMPORTS into it."""
+        b, w, repo = resolved["base"], resolved["own"], resolved["repo"]
+        helper = f"{b}:lib.base_mod.helper"
+        assert (f"{w}:app.run", "OVL_CALLS", helper, w) in await _w_edges(graph_client, w)
+        source = _RES_BASE["lib/base_mod.py"]
+        assert isinstance(source, str)
+        commit(repo, "drop helper", {"lib/base_mod.py": source.split("\n\n\ndef helper")[0] + "\n"})
+
+        await _index(resolved["base_settings"], graph_client, event_bus)
+
+        assert await _one(graph_client, "MATCH (n {uid: $u}) RETURN count(n) AS n", u=helper) == 0
+        assert not any(c == helper for _, _, c, _ in await _w_edges(graph_client, w))
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_second_run_leaves_the_edges_as_they_were(self, resolved, graph_client, event_bus):
+        w = resolved["own"]
+        before = await _edge_props(graph_client, w)
+
+        await _index(resolved["settings"], graph_client, event_bus, full_reindex=True)
+
+        assert await _edge_props(graph_client, w) == before
+        await _assert_isolated(graph_client, w)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="gap: nothing re-resolves W's unchanged files when a path enters the shadow set, so "
+        "their OVL_ edges keep pointing at the base copy the view now hides (also hits a first "
+        "index spanning several flushes)",
+    )
+    async def test_a_base_file_w_starts_changing_later_takes_its_callers_along(self, resolved, graph_client, event_bus):
+        """app.py (unchanged this run) calls the base's helper(); W then edits lib/base_mod.py,
+        keeping helper(). In W's view run() still calls helper() -- now W's twin."""
+        w = resolved["own"]
+        source = _RES_BASE["lib/base_mod.py"]
+        assert isinstance(source, str)
+        commit(resolved["lane"], "touch base_mod", {"lib/base_mod.py": "# edited in W\n" + source})
+
+        await _index(resolved["settings"], graph_client, event_bus)
+
+        assert "lib/base_mod.py" in await _shadow(graph_client, w)
+        assert (f"{w}:app.run", "CALLS", f"{w}:lib.base_mod.helper", None) in await _w_edges(graph_client, w)
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="gap: a revert deletes W's twin through the zombie-preserving delete, so W's own plain "
+        "in-edges keep it alive beside the base copy, and nothing re-points them at the base",
+    )
+    async def test_a_reverted_file_hands_its_importers_back_to_the_base(self, resolved, graph_client, event_bus):
+        b, w = resolved["base"], resolved["own"]
+        commit(resolved["lane"], "revert shadowed", {"lib/shadowed.py": _RES_BASE["lib/shadowed.py"]})
+
+        await _index(resolved["settings"], graph_client, event_bus)
+
+        assert "lib/shadowed.py" not in await _shadow(graph_client, w)
+        assert await graph_client.get_project_file_paths(w) & {"lib/shadowed.py"} == set()
+        assert (f"{w}:app", "OVL_IMPORTS", f"{b}:lib.shadowed", w) in await _w_edges(graph_client, w)
+
+    async def test_the_view_reads_through_the_overlay_edges(self, resolved, graph_client):
+        """End to end: get_context, blast_radius and trace_path from W's run() reach the base's
+        helper() in W's view, over the edge resolution wrote -- nothing seeded."""
+        from code_atlas.search.engine import expand_context
+        from code_atlas.server.analysis import blast_radius, trace_path
+
+        b, w = resolved["base"], resolved["own"]
+        run, helper = f"{w}:app.run", f"{b}:lib.base_mod.helper"
+        view = await resolve_view(graph_client, w)
+
+        ctx = await expand_context(graph_client, run, view=view)
+        assert ctx is not None
+        assert helper in {c.uid for c in ctx.callees}
+        blast = await blast_radius(graph_client, run, direction="callees", max_depth=2, view=view)
+        assert {a["uid"]: a["via"] for a in blast["affected"]}.get(helper) == ["CALLS"]
+        trace = await trace_path(graph_client, run, helper, max_depth=3, view=view)
+        assert trace["found"]
+        assert [(h["from"]["uid"], h["to"]["uid"], h.get("overlay", False)) for h in trace["hops"]] == [
+            (run, helper, True)
+        ]
+        # The base's own view does not see W's edge.
+        base_view = await resolve_view(graph_client, b)
+        blast_b = await blast_radius(graph_client, helper, direction="callers", max_depth=1, view=base_view)
+        assert run not in {a["uid"] for a in blast_b["affected"]}
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_full_worktree_writes_no_overlay_edges(tmp_path, graph_client, event_bus):
+    """A worktree indexed in full (here: extraction settings of its own) holds its own copy of
+    everything and resolves within it: no OVL_ edge, and nothing crossing into the base."""
+    repo = make_repo(tmp_path / "proj", _RES_BASE)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "lane edits", _RES_LANE)
+    write_files(lane, {"atlas.toml": "[index]\nmax_source_chars = 1234\n"})
+    await graph_client.ensure_schema()
+    w = derive_project_name(lane)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(AtlasSettings(project_root=lane, embeddings=NO_EMBED), graph_client, event_bus)
+
+    assert (await _project(graph_client, w))["mode"] == "full"
+    edges = await _w_edges(graph_client, w)
+    assert (f"{w}:app.run", "CALLS", f"{w}:lib.base_mod.helper", None) in edges, "the control"
+    assert [e for e in edges if e[1].startswith("OVL_") or e[3] is not None] == []
+    # A full project reads `_global`'s EnvVars by plain READS_ENV, as it always has; it never
+    # reaches into the base.
+    assert not [e for e in edges if e[0].startswith(f"{repo.name}:") or e[2].startswith(f"{repo.name}:")]
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_class_implementing_a_base_interface_is_an_overlay_edge(tmp_path, graph_client, event_bus):
+    """The IMPLEMENTS name route's base half: W's class implementing an interface declared in
+    an unchanged base file gets OVL_IMPLEMENTS {view}; an interface W declares itself stays
+    plain."""
+    repo = make_repo(tmp_path / "proj", {"ts/i.ts": "export interface I {}\n", "ts/c.ts": "export class C {}\n"})
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(
+        lane,
+        "implement",
+        {"ts/c.ts": "export interface J {}\n\nexport class C implements I, J {}\n"},
+    )
+    await graph_client.ensure_schema()
+    b, w = repo.name, derive_project_name(lane)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(AtlasSettings(project_root=lane, embeddings=NO_EMBED), graph_client, event_bus)
+
+    edges = await _w_edges(graph_client, w)
+    assert (f"{w}:ts.c.C", "OVL_IMPLEMENTS", f"{b}:ts.i.I", w) in edges
+    assert (f"{w}:ts.c.C", "IMPLEMENTS", f"{w}:ts.c.J", None) in edges
+    await _assert_isolated(graph_client, w)
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_sibling_call_in_a_member_w_added_to_a_base_type_resolves_through_its_parent(
+    tmp_path, graph_client, event_bus
+):
+    """Rust: W adds ``n`` to a base type's ``impl`` in another file, and ``n`` calls
+    ``self.h()``. ``h`` exists on two types, so only the caller's parent -- the base TypeDef,
+    known through W's own OVL_DEFINES -- picks T's.
+
+    The member's DEFINES is resolved after the calls of the flush that parsed it, so like a
+    full project's, the first resolution is by name; a reindex's final replay re-resolves it
+    with the parent known. W's overlay runs are delta runs, so the replay is the forced one."""
+    repo = make_repo(
+        tmp_path / "proj",
+        {
+            "rs/t.rs": "pub struct T;\n",
+            "rs/h.rs": "impl T {\n    pub fn h(&self) {}\n}\n",
+            "rs/m.rs": "impl T {\n    pub fn m(&self) {}\n}\n",
+            "rs/u.rs": "pub struct U;\n\nimpl U {\n    pub fn h(&self) {}\n}\n",
+        },
+    )
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(
+        lane,
+        "n",
+        {"rs/m.rs": "impl T {\n    pub fn m(&self) {}\n\n    pub fn n(&self) {\n        self.h();\n    }\n}\n"},
+    )
+    await graph_client.ensure_schema()
+    b, w = repo.name, derive_project_name(lane)
+    settings = AtlasSettings(project_root=lane, embeddings=NO_EMBED)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(settings, graph_client, event_bus)
+    assert (f"{b}:rs.t.T", "OVL_DEFINES", f"{w}:rs.m.T.n", w) in await _w_edges(graph_client, w)
+
+    await _index(settings, graph_client, event_bus, full_reindex=True)
+
+    calls = await graph_client.execute(
+        "MATCH ({uid: $a})-[r]->(c) RETURN type(r) AS t, c.uid AS c, r.strategy AS s, r.view AS view",
+        {"a": f"{w}:rs.m.T.n"},
+    )
+    assert {"t": "OVL_CALLS", "c": f"{b}:rs.h.T.h", "s": "sibling", "view": w} in calls, calls
+    await _assert_isolated(graph_client, w)
