@@ -1336,3 +1336,389 @@ async def test_a_sibling_call_in_a_member_w_added_to_a_base_type_resolves_throug
     )
     assert {"t": "OVL_CALLS", "c": f"{b}:rs.h.T.h", "s": "sibling", "view": w} in calls, calls
     await _assert_isolated(graph_client, w)
+
+
+# ---------------------------------------------------------------------------
+# Resolving an overlay: docs, detectors, conformance (plan PR8b)
+# ---------------------------------------------------------------------------
+
+_REST_BASE: dict[str, str | bytes] = {
+    "lib/__init__.py": "",
+    "lib/core.py": "def compute():\n    return 1\n\n\ndef helper():\n    return 2\n",
+    "lib/proto.py": (
+        "from typing import Protocol\n\n\n"
+        "class Notifier(Protocol):\n    def notify(self) -> None: ...\n\n    def close(self) -> None: ...\n"
+    ),
+    "lib/base.py": "class Base:\n    def run(self):\n        return 1\n",
+    "lib/deps.py": "def get_db():\n    return 1\n",
+    "lib/io.py": "def load():\n    return open('data/x.json')\n",
+    "lib/gone.py": "def gone():\n    return 0\n",
+    "lib/form.py": "class Form:\n    def area(self):\n        return 0\n",
+    "lib/proto2.py": "from typing import Protocol\n\n\nclass Sink(Protocol):\n    def write(self) -> None: ...\n",
+    "app.py": "def app():\n    return 0\n",
+    "wiki/adr/0007-thing.md": "# ADR-0007: Thing\n\nBody.\n",
+    "wiki/y.md": "---\nid: y\nkind: note\n---\n\nThe base note.\n",
+    "wiki/z.md": "---\nid: z\nkind: note\n---\n\nAn older note.\n",
+    "wiki/b.md": "---\nid: b\nkind: note\nanchors: [lib/gone.py]\n---\n\nAbout gone.\n",
+    "docs/guide.md": "# Guide\n\n## Usage\n\nNothing yet.\n",
+    "docs/other.md": "# Other\n\nText.\n",
+}
+# Each line is one PR8b edge out of W's changed files into its unchanged base.
+_REST_LANE: dict[str, str | bytes | None] = {
+    "app.py": (
+        "from lib.core import compute, helper\n"
+        "from lib.deps import get_db\n\n"
+        "__all__ = ['compute']\n\n\n"
+        # Conforms to the base's Protocol (OVL_IMPLEMENTS, class and methods).
+        "class LogNotifier:\n    def notify(self) -> None:\n        pass\n\n"
+        "    def close(self) -> None:\n        pass\n\n\n"
+        # A citation of the base's ADR; a base provider injected; a value reference.
+        "# WHY: see ADR-0007\n"
+        "def app(db=Depends(get_db)):\n"
+        "    return list(map(helper, [1]))\n\n\n"
+        # The base's ResourceFile.
+        "def load2():\n    return open('data/x.json')\n\n\n"
+        # Also defined in the base's unchanged lib/io.py: a doc mention of it is ambiguous.
+        "def load():\n    return 0\n"
+    ),
+    "lib/child.py": "from lib.base import Base\n\n\nclass Child(Base):\n    def run(self):\n        return 2\n",
+    "lib/gone.py": None,
+    "tests/test_core.py": "def test_compute():\n    assert True\n",
+    # Names only the base's hidden copies still define: each must link to nothing.
+    "tests/test_gone.py": "def test_gone():\n    assert True\n",
+    "lib/form.py": None,
+    "lib/circle.py": "from lib.form import Form\n\n\nclass Circle(Form):\n    def area(self):\n        return 2\n",
+    "lib/proto2.py": "class Sink:\n    def write(self) -> None: ...\n",
+    "lib/writer.py": "class FileWriter:\n    def write(self) -> None:\n        pass\n",
+    "wiki/w.md": (
+        "---\nid: w\nkind: note\ncontradicts: [y]\nsupersedes: [z]\nanchors: [lib/core.py, app.py]\n---\n\nNewer.\n"
+    ),
+    "docs/guide.md": "# Guide\n\n## Usage\n\nCall `compute`, or `load`, as docs/other.md says.\n",
+}
+
+
+@pytest.fixture
+async def rest(tmp_path: Path, graph_client, event_bus) -> dict[str, Any]:
+    """_REST_BASE indexed in full, and a linked worktree carrying _REST_LANE indexed as its overlay."""
+    repo = make_repo(tmp_path / "proj", _REST_BASE)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "lane edits", _REST_LANE)
+    await graph_client.ensure_schema()
+    world = {
+        "repo": repo,
+        "lane": lane,
+        "base": repo.name,
+        "own": derive_project_name(lane),
+        "base_settings": AtlasSettings(project_root=repo, embeddings=NO_EMBED),
+        "settings": AtlasSettings(project_root=lane, embeddings=NO_EMBED),
+    }
+    await _index(world["base_settings"], graph_client, event_bus)
+    await _index(world["settings"], graph_client, event_bus)
+    assert (await _project(graph_client, world["own"]))["mode"] == "overlay"
+    return world
+
+
+async def _w_doc_edges(graph_client, w: str) -> set[tuple[str, str, str, str | None, str | None]]:
+    """Every DOCUMENTS / OVL_DOCUMENTS edge touching W: (from, type, to, view, link_type)."""
+    rows = await graph_client.execute(
+        "MATCH (a)-[r:DOCUMENTS|OVL_DOCUMENTS]->(c) "
+        "WHERE a.project_name = $w OR c.project_name = $w OR r.view = $w "
+        "RETURN a.uid AS a, type(r) AS t, c.uid AS c, r.view AS view, r.link_type AS lt",
+        {"w": w},
+    )
+    return {(r["a"], r["t"], r["c"], r["view"], r["lt"]) for r in rows}
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+class TestOverlayResolutionRest:
+    """The remaining resolvers -- conformance, detectors, value references, docs, citations,
+    anchors, resource files, note stamps -- write OVL_<T> {view: W} into the base (plan PR8b)."""
+
+    async def test_a_class_conforming_to_a_base_protocol(self, rest, graph_client):
+        b, w = rest["base"], rest["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app.LogNotifier", "OVL_IMPLEMENTS", f"{b}:lib.proto.Notifier", w) in edges
+        for m in ("notify", "close"):
+            assert (f"{w}:app.LogNotifier.{m}", "OVL_IMPLEMENTS", f"{b}:lib.proto.Notifier.{m}", w) in edges
+        facts = await graph_client.execute(
+            "MATCH ({uid: $a})-[r:OVL_IMPLEMENTS]->({uid: $c}) RETURN r.inferred AS i, r.confidence AS c",
+            {"a": f"{w}:app.LogNotifier", "c": f"{b}:lib.proto.Notifier"},
+        )
+        assert facts == [{"i": True, "c": "inferred"}]
+        await _assert_isolated(graph_client, w)
+
+    async def test_detectors_link_a_test_an_override_and_an_injection_into_the_base(self, rest, graph_client):
+        """TestMapping, the override detector and the DI detector look names up through the
+        base: a W test of a base function, a W override of a base method, and a base provider
+        injected into a W function -- an OVL_ edge with the base node as its *source*."""
+        b, w = rest["base"], rest["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:tests.test_core.test_compute", "OVL_TESTS", f"{b}:lib.core.compute", w) in edges
+        assert (f"{w}:lib.child.Child.run", "OVL_OVERRIDES", f"{b}:lib.base.Base.run", w) in edges
+        assert (f"{b}:lib.deps.get_db", "OVL_INJECTED_INTO", f"{w}:app.app", w) in edges
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_name_only_a_hidden_base_copy_defines_links_nothing(self, rest, graph_client):
+        """The base fallbacks stop at the shadow set: a test of a function in a file W deleted,
+        an override of a method of a class in a file W deleted, and a class matching a Protocol
+        W made a plain class would each reach the base's hidden copy -- in a full copy of W's
+        checkout none of them has a target."""
+        b, w = rest["base"], rest["own"]
+        edges = await _w_edges(graph_client, w)
+
+        # Controls: the referrers exist.
+        assert (f"{w}:lib.circle", "DEFINES", f"{w}:lib.circle.Circle", None) in edges, edges
+        assert (f"{w}:lib.writer", "DEFINES", f"{w}:lib.writer.FileWriter", None) in edges, edges
+        assert (f"{w}:tests.test_gone", "DEFINES", f"{w}:tests.test_gone.test_gone", None) in edges, edges
+        hidden = {
+            f"{b}:lib.gone.gone",
+            f"{b}:lib.form.Form.area",
+            f"{b}:lib.proto2.Sink",
+            f"{b}:lib.proto2.Sink.write",
+        }
+        assert [e for e in edges if e[2] in hidden] == []
+        await _assert_isolated(graph_client, w)
+
+    async def test_value_references_and_a_re_export_through_an_overlay_import(self, rest, graph_client):
+        b, w = rest["base"], rest["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app", "OVL_EXPORTS", f"{b}:lib.core.compute", w) in edges
+        assert (f"{w}:app.app", "OVL_REFERENCES", f"{b}:lib.core.helper", w) in edges
+        facts = await graph_client.execute(
+            "MATCH ({uid: $a})-[r:OVL_REFERENCES]->({uid: $c}) RETURN r.strategy AS s",
+            {"a": f"{w}:app.app", "c": f"{b}:lib.core.helper"},
+        )
+        assert facts == [{"s": "import"}]
+        await _assert_isolated(graph_client, w)
+
+    async def test_doc_links_resolve_over_the_union_and_refuse_its_ambiguity(self, rest, graph_client):
+        """A W doc mentioning a name only the base defines links to it by OVL_DOCUMENTS, and a
+        file it names likewise; a name both W and an unchanged base file define is ambiguous
+        in a full copy of the checkout, so it stays unresolved here too."""
+        b, w = rest["base"], rest["own"]
+        links = {
+            (t, c, view, lt)
+            for a, t, c, view, lt in await _w_doc_edges(graph_client, w)
+            if a.startswith(f"{w}:docs/guide.md")
+        }
+
+        assert ("OVL_DOCUMENTS", f"{b}:lib.core.compute", w, "symbol_mention") in links, links
+        assert ("OVL_DOCUMENTS", f"{b}:docs/other.md", w, "file_ref") in links, links
+        assert not [link for link in links if link[1].endswith((".load", "io.load"))], links
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_citation_of_a_base_document_survives_the_base_re_parsing_it(self, rest, graph_client, event_bus):
+        """D6: the citation runs out of the base's ADR into W's entity. The base's re-parse of
+        that document rewrites the document's out-edges, and must leave the overlay's alone."""
+        b, w, repo = rest["base"], rest["own"], rest["repo"]
+        citation = (f"{b}:wiki/adr/0007-thing.md", "OVL_DOCUMENTS", f"{w}:app.app", w, "citation")
+        assert citation in await _w_doc_edges(graph_client, w)
+        before = (await _raw_hashes(graph_client, b))["wiki/adr/0007-thing.md"]
+
+        commit(repo, "edit the ADR", {"wiki/adr/0007-thing.md": "# ADR-0007: Thing\n\nBody, edited.\n"})
+        await _index(rest["base_settings"], graph_client, event_bus)
+
+        assert (await _raw_hashes(graph_client, b))["wiki/adr/0007-thing.md"] != before, "the control: a re-parse"
+        assert citation in await _w_doc_edges(graph_client, w)
+        await _assert_isolated(graph_client, w)
+
+    async def test_an_anchor_falls_back_to_the_base_outside_the_shadow_set(self, rest, graph_client):
+        """W's note anchors an unchanged file (the base's module, by OVL_DOCUMENTS) and a file
+        W changed (W's own module, plainly) -- never the base's hidden copy of it."""
+        b, w = rest["base"], rest["own"]
+        anchors = {(t, c, view) for a, t, c, view, lt in await _w_doc_edges(graph_client, w) if lt == "anchor"}
+
+        assert ("OVL_DOCUMENTS", f"{b}:lib.core", w) in anchors, anchors
+        assert ("DOCUMENTS", f"{w}:app", None) in anchors, anchors
+        assert not [a for a in anchors if a[1] == f"{b}:app"], anchors
+        has_broken = await _one(graph_client, "MATCH (n {uid: $u}) RETURN n.has_broken_anchors AS h", u=f"{w}:note:w")
+        assert not has_broken
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_resource_file_the_base_references_is_reused(self, rest, graph_client):
+        b, w = rest["base"], rest["own"]
+        edges = await _w_edges(graph_client, w)
+
+        assert (f"{w}:app.load2", "OVL_REFERENCES_FILE", f"{b}:res/data/x.json", w) in edges
+        minted = await graph_client.execute("MATCH (n:ResourceFile {project_name: $w}) RETURN n.uid AS u", {"w": w})
+        assert minted == []
+        await _assert_isolated(graph_client, w)
+
+    async def test_a_stamp_reads_the_overlay_note_s_own_edges_and_never_stamps_the_base(self, rest, graph_client):
+        """The consumer's stamp is called directly: its pending-uid key is broken for every
+        project (a separate bug), so through indexing no note is ever stamped."""
+        b, w = rest["base"], rest["own"]
+        assert (f"{w}:note:w", "OVL_CONTRADICTS", f"{b}:note:y", w) in await _w_edges(graph_client, w)
+
+        await graph_client.stamp_note_relations([f"{w}:note:w", f"{b}:note:y", f"{b}:note:z"])
+
+        rows = await graph_client.execute(
+            "MATCH (n:Note) WHERE n.uid IN $u RETURN n.uid AS uid, n.contradicts_with AS cw, n.superseded_by AS sb",
+            {"u": [f"{w}:note:w", f"{b}:note:y", f"{b}:note:z"]},
+        )
+        stamps = {r["uid"]: (r["cw"] or [], r["sb"]) for r in rows}
+        assert stamps == {f"{w}:note:w": ([f"{b}:note:y"], None), f"{b}:note:y": ([], None), f"{b}:note:z": ([], None)}
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="G5: a base note's superseded_by / contradicts_with across the boundary would be the overlay "
+        "writing the base; Phase 2 computes them at query time in W's view",
+    )
+    async def test_g5_a_base_note_superseded_or_contradicted_in_the_overlay_is_stamped(self, rest, graph_client):
+        b, w = rest["base"], rest["own"]
+        await graph_client.stamp_note_relations([f"{b}:note:y", f"{b}:note:z"])
+        rows = await graph_client.execute(
+            "MATCH (n:Note) WHERE n.uid IN $u RETURN n.uid AS uid, n.contradicts_with AS cw, n.superseded_by AS sb",
+            {"u": [f"{b}:note:y", f"{b}:note:z"]},
+        )
+        stamps = {r["uid"]: (r["cw"], r["sb"]) for r in rows}
+        assert stamps == {f"{b}:note:y": ([f"{w}:note:w"], None), f"{b}:note:z": ([], f"{w}:note:w")}
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="G5: W deleted lib/gone.py, so in W's view the base note b anchors nothing; flagging it would be "
+        "the overlay writing the base -- Phase 2 computes has_broken_anchors at query time",
+    )
+    async def test_g5_a_base_note_anchoring_a_file_the_overlay_deleted_is_broken(self, rest, graph_client):
+        b = rest["base"]
+        assert await _one(graph_client, "MATCH (n {uid: $u}) RETURN n.has_broken_anchors AS h", u=f"{b}:note:b")
+
+    async def test_a_stale_anchor_is_flagged_only_on_the_overlay_s_own_twin(self, rest, graph_client):
+        """invalidate_stale_anchors: an anchor of W's view into W's own twin (the shape PR9's
+        retarget writes; seeded here) goes stale when the twin changes. W's anchor into a base
+        node does not when the base's node changes: W's copy of that file did not."""
+        b, w = rest["base"], rest["own"]
+        await graph_client.execute_write(
+            "MATCH (n {uid: $n}), (e {uid: $e}) "
+            "MERGE (n)-[:OVL_DOCUMENTS {link_type: 'anchor', view: $w, anchor_hash: 'old', stale: false}]->(e)",
+            {"n": f"{b}:note:y", "e": f"{w}:app.app", "w": w},
+        )
+        await graph_client.execute_write("MATCH (e {uid: $e}) SET e.content_hash = 'changed'", {"e": f"{b}:lib.core"})
+
+        assert await graph_client.invalidate_stale_anchors({f"{w}:app.app", f"{b}:lib.core"}) == 1
+
+        rows = await graph_client.execute(
+            "MATCH (a)-[r:OVL_DOCUMENTS {link_type: 'anchor'}]->(c) RETURN a.uid AS a, c.uid AS c, r.stale AS s"
+        )
+        assert {(r["a"], r["c"], r["s"]) for r in rows} == {
+            (f"{b}:note:y", f"{w}:app.app", True),
+            (f"{w}:note:w", f"{b}:lib.core", False),
+        }
+
+    async def test_a_second_run_leaves_the_edges_as_they_were(self, rest, graph_client, event_bus):
+        w = rest["own"]
+        before = await _edge_props(graph_client, w)
+
+        await _index(rest["settings"], graph_client, event_bus, full_reindex=True)
+
+        assert await _edge_props(graph_client, w) == before
+        await _assert_isolated(graph_client, w)
+
+    async def test_the_view_reads_through_the_new_edges(self, rest, graph_client):
+        """End to end: in W's view, W's function's context carries the base ADR citing it,
+        and the base Protocol's blast radius reaches W's conforming class; the base's view
+        sees neither."""
+        from code_atlas.search.engine import expand_context
+        from code_atlas.server.analysis import blast_radius
+
+        b, w = rest["base"], rest["own"]
+        adr, proto, cls = f"{b}:wiki/adr/0007-thing.md", f"{b}:lib.proto.Notifier", f"{w}:app.LogNotifier"
+        view, base_view = await resolve_view(graph_client, w), await resolve_view(graph_client, b)
+
+        ctx = await expand_context(graph_client, f"{w}:app.app", view=view)
+        assert ctx is not None
+        assert adr in {d.uid for d in ctx.docs}
+        blast = await blast_radius(graph_client, proto, direction="callers", max_depth=1, view=view)
+        assert {a["uid"]: a["via"] for a in blast["affected"]}.get(cls) == ["IMPLEMENTS"]
+
+        blast_b = await blast_radius(graph_client, proto, direction="callers", max_depth=1, view=base_view)
+        assert cls not in {a["uid"] for a in blast_b["affected"]}
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_full_worktree_resolves_the_rest_within_its_own_copy(tmp_path, graph_client, event_bus):
+    """The PR8b passes in full mode: every edge stays plain and inside W's own copy."""
+    repo = make_repo(tmp_path / "proj", _REST_BASE)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "lane edits", _REST_LANE)
+    write_files(lane, {"atlas.toml": "[index]\nmax_source_chars = 1234\n"})
+    await graph_client.ensure_schema()
+    w = derive_project_name(lane)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(AtlasSettings(project_root=lane, embeddings=NO_EMBED), graph_client, event_bus)
+
+    assert (await _project(graph_client, w))["mode"] == "full"
+    edges = await _w_edges(graph_client, w)
+    for control in (
+        (f"{w}:app.LogNotifier", "IMPLEMENTS", f"{w}:lib.proto.Notifier", None),
+        (f"{w}:tests.test_core.test_compute", "TESTS", f"{w}:lib.core.compute", None),
+        (f"{w}:lib.child.Child.run", "OVERRIDES", f"{w}:lib.base.Base.run", None),
+        (f"{w}:lib.deps.get_db", "INJECTED_INTO", f"{w}:app.app", None),
+        (f"{w}:app", "EXPORTS", f"{w}:lib.core.compute", None),
+        (f"{w}:wiki/adr/0007-thing.md", "DOCUMENTS", f"{w}:app.app", None),
+        (f"{w}:app.load2", "REFERENCES_FILE", f"{w}:res/data/x.json", None),
+    ):
+        assert control in edges, control
+    assert [e for e in edges if e[1].startswith("OVL_") or e[3] is not None] == []
+    assert not [e for e in edges if e[0].startswith(f"{repo.name}:") or e[2].startswith(f"{repo.name}:")]
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+@pytest.mark.xfail(
+    strict=True,
+    reason="Detectors run in the AST batch, after the upsert but before the flush writes that batch's "
+    "paths into the shadow set, so a base fallback still sees the base's copy of a file the same run "
+    "changed: W's Square.area gets OVL_OVERRIDES to the hidden base Shape.area, which W's next run "
+    "removes again",
+)
+async def test_an_override_of_a_method_w_removed_in_the_same_run_links_nothing(tmp_path, graph_client, event_bus):
+    repo = make_repo(
+        tmp_path / "proj",
+        {"lib/__init__.py": "", "lib/shape.py": "class Shape:\n    def area(self):\n        return 0\n"},
+    )
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(
+        lane,
+        "drop Shape.area, subclass it",
+        {
+            "lib/shape.py": "class Shape:\n    pass\n",
+            "lib/square.py": (
+                "from lib.shape import Shape\n\n\nclass Square(Shape):\n    def area(self):\n        return 1\n"
+            ),
+        },
+    )
+    await graph_client.ensure_schema()
+    b, w = repo.name, derive_project_name(lane)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(AtlasSettings(project_root=lane, embeddings=NO_EMBED), graph_client, event_bus)
+
+    edges = await _w_edges(graph_client, w)
+    assert (f"{w}:lib.square.Square", "INHERITS", f"{w}:lib.shape.Shape", None) in edges, "the control"
+    assert [e for e in edges if e[2] == f"{b}:lib.shape.Shape.area"] == []
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+@pytest.mark.xfail(
+    strict=True,
+    reason="C1: no generic out-edge retarget -- a TypeDef W changed gets no edge to its members in the "
+    "base's unchanged files (Go methods in another file), so in W's view they hang off nothing",
+)
+async def test_a_typedef_w_changed_keeps_its_members_in_unchanged_base_files(tmp_path, graph_client, event_bus):
+    repo = make_repo(
+        tmp_path / "proj",
+        {"gopkg/t.go": "package gopkg\n\ntype T struct{}\n", "gopkg/h.go": "package gopkg\n\nfunc (t T) H() {}\n"},
+    )
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "touch T", {"gopkg/t.go": "package gopkg\n\n// T, in W.\ntype T struct{}\n"})
+    await graph_client.ensure_schema()
+    b, w = repo.name, derive_project_name(lane)
+    settings = AtlasSettings(project_root=lane, embeddings=NO_EMBED)
+    await _index(AtlasSettings(project_root=repo, embeddings=NO_EMBED), graph_client, event_bus)
+    await _index(settings, graph_client, event_bus)
+    commit(lane, "touch T again", {"gopkg/t.go": "package gopkg\n\n// T, in W, again.\ntype T struct{}\n"})
+    await _index(settings, graph_client, event_bus)
+
+    assert (f"{w}:gopkg.t.T", "OVL_DEFINES", f"{b}:gopkg.h.T.H", w) in await _w_edges(graph_client, w)

@@ -17,7 +17,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import batched, groupby
-from operator import attrgetter
+from operator import attrgetter, itemgetter
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, NamedTuple, Self, TypeVar
 
@@ -1252,6 +1252,11 @@ class _AnchorLookup:
     # project → file_path → name → [(uid, content_hash)]
     symbols_by_path: dict[str, dict[str, dict[str, list[tuple[str, str]]]]]
     project_roots: dict[str, str]  # project → root_path (posix, resolved, no trailing slash)
+    # The overlays this writer resolves for (ADR-0057, plan PR8b): overlay -> (base, shadow
+    # set). An overlay's two path tables above already hold its base's unshadowed files.
+    overlays: dict[str, tuple[str, frozenset[str]]] = field(default_factory=dict)
+    # note uid -> its overlay project, for every Note of an overlay in ``overlays``.
+    overlay_notes: dict[str, str] = field(default_factory=dict)
 
 
 def _resolve_anchor_path(project: str, path: str, lookup: _AnchorLookup) -> tuple[str, str] | None:
@@ -1507,6 +1512,9 @@ class _CitationLookup:
 
     by_key: dict[tuple[str, int], list[tuple[int, str]]]
     uid_label: dict[str, str] = field(default_factory=dict)
+    # An overlay's lookup (ADR-0057, plan PR8b): the document uids taken from its base. A
+    # citation of one is written OVL_DOCUMENTS {view}. Empty for a full project.
+    base_uids: frozenset[str] = frozenset()
 
 
 def _pick_citation_target(key: tuple[str, int], lookup: _CitationLookup) -> tuple[str, float] | None:
@@ -3695,6 +3703,9 @@ class GraphClient:
             return
 
         plan = _plan_config_refs(project_name, ref_rels)
+        base_files: set[str] = set()
+        if (ctx := self._overlays.get(project_name)) is not None and plan.file_nodes:
+            base_files = await self._reuse_base_resource_files(ctx, plan)
 
         for label, nodes in (
             (NodeLabel.ENV_VAR, plan.env_nodes),
@@ -3729,6 +3740,19 @@ class GraphClient:
                     {"rels": edges, "v": project_name},
                 )
                 continue
+            into_base = [e for e in edges if e["to_uid"] in base_files]
+            if into_base:
+                # An overlay's reference to a file its base already references: the base's
+                # ResourceFile, reached by the overlay's own OVL_ edge (ADR-0057, plan PR8b).
+                edges = [e for e in edges if e["to_uid"] not in base_files]
+                await self.execute_write(
+                    f"UNWIND $rels AS r "
+                    f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}), (b:{NodeLabel.ENTITY} {{uid: r.to_uid}}) "
+                    f"MERGE (a)-[:{overlay_type(rel_type)} {{view: $v}}]->(b)",
+                    {"rels": into_base, "v": project_name},
+                )
+            if not edges:
+                continue
             await self.execute_write(
                 f"UNWIND $rels AS r "
                 f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}), (b:{NodeLabel.ENTITY} {{uid: r.to_uid}}) "
@@ -3742,6 +3766,27 @@ class GraphClient:
             len(plan.env_nodes),
             len(plan.file_nodes),
         )
+
+    async def _reuse_base_resource_files(self, ctx: OverlayContext, plan: _ConfigRefPlan) -> set[str]:
+        """Point an overlay's file references at its base's ResourceFile where the base has one
+        (ADR-0057, plan PR8b), as ``_reuse_base_stubs`` does for external imports: the overlay
+        mints ``W:res/<path>`` only for a path its base never referenced.
+
+        Its own node, when it already holds one, wins. A ResourceFile is a reference node, so the
+        shadow set never hides it (D4). The reused nodes leave ``plan.file_nodes`` and the plan's
+        edges are re-pointed in place; returns their uids.
+        """
+        in_base = {uid: resource_file_uid(ctx.base, node["file_path"]) for uid, node in plan.file_nodes.items()}
+        rows = await self.execute(
+            f"UNWIND $uids AS u MATCH (n:{NodeLabel.RESOURCE_FILE} {{uid: u}}) RETURN n.uid AS uid",
+            {"uids": sorted({*in_base, *in_base.values()})},
+        )
+        found = {r["uid"] for r in rows}
+        remap = {own: base for own, base in in_base.items() if own not in found and base in found}
+        for own in remap:
+            del plan.file_nodes[own]
+        plan.edges[:] = [(f, remap.get(t, t), rt) for f, t, rt in plan.edges]
+        return set(remap.values())
 
     async def gc_orphaned_reference_nodes(self) -> int:
         """Delete EnvVar/ResourceFile nodes that nothing points at any more.
@@ -3991,6 +4036,7 @@ class GraphClient:
         # existence constraint on project_name, so the predicate is a tautology no
         # committed node can fail, but it lets the planner use the (project_name) index.
         file_by_path: dict[str, dict[str, list[tuple[str, str]]]] = {}
+        note_rows: list[tuple[str, str]] = []  # (uid, project) of every Note
         for label in (NodeLabel.MODULE, NodeLabel.DOC_FILE, NodeLabel.NOTE):
             file_records = await self.execute(
                 f"MATCH (n:{label}) WHERE n.project_name IS NOT NULL "
@@ -3998,6 +4044,8 @@ class GraphClient:
             )
             for r in file_records:
                 file_by_path.setdefault(r["project"], {}).setdefault(r["fp"], []).append((r["uid"], r["hash"] or ""))
+            if label == NodeLabel.NOTE:
+                note_rows = [(r["uid"], r["project"]) for r in file_records]
 
         symbols_by_path: dict[str, dict[str, dict[str, list[tuple[str, str]]]]] = {}
         for label in (NodeLabel.CALLABLE, NodeLabel.TYPE_DEF, NodeLabel.VALUE):
@@ -4016,7 +4064,32 @@ class GraphClient:
         )
         project_roots = {r["project"]: r["root"] for r in project_records if r["root"]}
 
-        return _AnchorLookup(file_by_path=file_by_path, symbols_by_path=symbols_by_path, project_roots=project_roots)
+        overlays: dict[str, tuple[str, frozenset[str]]] = {}
+        overlay_notes: dict[str, str] = {}
+        for project in sorted(self._overlays):
+            # An overlay's anchor reaches every file a full copy of its checkout would hold:
+            # its own, then its base's outside the shadow set (ADR-0057, plan PR8b).
+            if (overlay := await self._overlay_candidates(project)) is None:
+                continue
+            base, shadow = overlay[0].base, frozenset(overlay[1])
+            overlays[project] = (base, shadow)
+            file_by_path[project] = {
+                **{fp: v for fp, v in file_by_path.get(base, {}).items() if fp not in shadow},
+                **file_by_path.get(project, {}),
+            }
+            symbols_by_path[project] = {
+                **{fp: v for fp, v in symbols_by_path.get(base, {}).items() if fp not in shadow},
+                **symbols_by_path.get(project, {}),
+            }
+            overlay_notes.update((uid, project) for uid, owner in note_rows if uid and owner == project)
+
+        return _AnchorLookup(
+            file_by_path=file_by_path,
+            symbols_by_path=symbols_by_path,
+            project_roots=project_roots,
+            overlays=overlays,
+            overlay_notes=overlay_notes,
+        )
 
     async def resolve_anchors(
         self,
@@ -4064,13 +4137,39 @@ class GraphClient:
                 {"uids": list({r.to_name for r in uid_form})},
             )
             hash_by_uid = {r["uid"]: r["hash"] or "" for r in records}
+            translated = await self._overlay_anchor_uids(uid_form, hash_by_uid, lookup) if lookup.overlay_notes else {}
             for rel in uid_form:
-                found = hash_by_uid.get(rel.to_name)
+                to_uid = translated.get((rel.from_qualified_name, rel.to_name), rel.to_name)
+                found = hash_by_uid.get(to_uid)
                 if found is None:
                     raw = rel.properties.get("anchor_raw", rel.to_name)
                     unresolved_by_note.setdefault(rel.from_qualified_name, []).append(raw)
                 else:
-                    resolved.append({"from_uid": rel.from_qualified_name, "to_uid": rel.to_name, "to_hash": found})
+                    resolved.append({"from_uid": rel.from_qualified_name, "to_uid": to_uid, "to_hash": found})
+
+        resolved_count = len(resolved)
+        overlay_resolved = [
+            {**r, "view": view, "base": lookup.overlays[view][0]}
+            for r in resolved
+            if (view := lookup.overlay_notes.get(r["from_uid"])) is not None
+        ]
+        if overlay_resolved:
+            # An overlay note's anchor into its base (ADR-0057, plan PR8b) is the overlay's
+            # OVL_DOCUMENTS; one into its own nodes, or any other project's, stays plain.
+            resolved = [r for r in resolved if r["from_uid"] not in lookup.overlay_notes]
+            for compare, rel, view in (
+                ("=", overlay_type(RelType.DOCUMENTS), ", view: r.view"),
+                ("<>", RelType.DOCUMENTS, ""),
+            ):
+                await self.execute_write(
+                    f"UNWIND $rels AS r "
+                    f"MATCH (a:{NodeLabel.NOTE} {{uid: r.from_uid}}) "
+                    f"MATCH (b:{NodeLabel.ENTITY} {{uid: r.to_uid}}) "
+                    f"WHERE b.project_name {compare} r.base "
+                    f"MERGE (a)-[e:{rel} {{link_type: 'anchor'{view}}}]->(b) "
+                    f"SET e.confidence = 1.0, e.anchor_hash = r.to_hash, e.stale = false",
+                    {"rels": overlay_resolved},
+                )
 
         if resolved:
             await self.execute_write(
@@ -4094,7 +4193,45 @@ class GraphClient:
         )
 
         total_unresolved = sum(len(v) for v in unresolved_by_note.values())
-        logger.debug("Resolved {} anchor edges ({} unresolved)", len(resolved), total_unresolved)
+        logger.debug("Resolved {} anchor edges ({} unresolved)", resolved_count, total_unresolved)
+
+    async def _overlay_anchor_uids(
+        self,
+        uid_form: list[ParsedRelationship],
+        hash_by_uid: dict[str, str],
+        lookup: _AnchorLookup,
+    ) -> dict[tuple[str, str], str]:
+        """``(note uid, anchor uid) -> base uid`` for an overlay note's uid anchor that names a node
+        of its own project only its base holds (ADR-0057, plan PR8b).
+
+        The same translation ``_link_overlay_targets`` makes for a parser's target: ``W:<qn>``
+        exists only when the overlay changed its file, otherwise ``B:<qn>`` outside the shadow
+        set is the node a full copy would hold. Each base node found joins *hash_by_uid*.
+        """
+        wanted: dict[tuple[str, str], tuple[str, str]] = {}
+        for rel in uid_form:
+            project = lookup.overlay_notes.get(rel.from_qualified_name)
+            prefix = f"{project}:"
+            if project is None or rel.to_name in hash_by_uid or not rel.to_name.startswith(prefix):
+                continue
+            base_uid = f"{lookup.overlays[project][0]}:{rel.to_name.removeprefix(prefix)}"
+            wanted[(rel.from_qualified_name, rel.to_name)] = (base_uid, project)
+        if not wanted:
+            return {}
+        rows = await self.execute(
+            f"UNWIND $uids AS uid MATCH (b:{NodeLabel.ENTITY} {{uid: uid}}) "
+            "RETURN b.uid AS uid, b.content_hash AS hash, b.file_path AS fp",
+            {"uids": sorted({base_uid for base_uid, _ in wanted.values()})},
+        )
+        by_uid = {r["uid"]: r for r in rows}
+        out: dict[tuple[str, str], str] = {}
+        for key, (base_uid, project) in wanted.items():
+            row = by_uid.get(base_uid)
+            if row is None or row["fp"] in lookup.overlays[project][1]:
+                continue
+            hash_by_uid[base_uid] = row["hash"] or ""
+            out[key] = base_uid
+        return out
 
     async def invalidate_stale_anchors(self, changed_uids: set[str]) -> int:
         """Mark anchor DOCUMENTS edges stale whose target's content_hash has drifted.
@@ -4126,19 +4263,45 @@ class GraphClient:
                 {"uids": uids[start : start + 500]},
             )
             count += records[0]["cnt"] if records else 0
+            if self._overlays:
+                # An overlay's anchor edge into one of its own nodes (ADR-0057, plan PR8b):
+                # only ever a base note's anchor retargeted onto the overlay's twin, and only
+                # the overlay's own flush changes that twin. An OVL_ anchor into a BASE node
+                # is never flagged here: when the base changes that node, the overlay's copy
+                # of the file did not change -- it becomes a shadowed path whose twin holds
+                # the overlay's content, and the base never writes the overlay's edges.
+                records = await self.execute(
+                    f"UNWIND $uids AS uid "
+                    f"MATCH (n:{NodeLabel.NOTE})-[r:{overlay_type(RelType.DOCUMENTS)} {{link_type: 'anchor'}}]->"
+                    f"(e:{NodeLabel.ENTITY} {{uid: uid}}) "
+                    "WHERE r.view = e.project_name AND r.anchor_hash <> e.content_hash "
+                    "SET r.stale = true "
+                    "RETURN count(r) AS cnt",
+                    {"uids": uids[start : start + 500]},
+                )
+                count += records[0]["cnt"] if records else 0
         if count:
             logger.debug("Marked {} anchor edge(s) stale", count)
         return count
 
     async def build_citation_lookup(self, project_name: str) -> _CitationLookup:
-        """Build *project_name*'s canonical-key → document-node index for citation resolution."""
-        records = await self.execute(
+        """Build *project_name*'s canonical-key → document-node index for citation resolution.
+
+        An overlay's index holds its own documents and its base's outside the shadow set, the
+        documents a full copy would hold (ADR-0057, plan PR8b); the base's are ``base_uids``.
+        """
+        query = (
             f"MATCH (n {{project_name: $p}}) "
             f"WHERE n:{NodeLabel.DOC_FILE} OR n:{NodeLabel.DOC_SECTION} OR n:{NodeLabel.NOTE} "
             f"RETURN {primary_label_expr('n')} AS label, n.uid AS uid, n.name AS name, n.file_path AS fp, "
-            "n.header_level AS lvl",
-            {"p": project_name},
+            "n.header_level AS lvl"
         )
+        records = await self.execute(query, {"p": project_name})
+        base_uids: set[str] = set()
+        if (overlay := await self._overlay_candidates(project_name)) is not None:
+            in_base = [r for r in await self.execute(query, {"p": overlay[0].base}) if r["fp"] not in overlay[1]]
+            records = [*records, *in_base]
+            base_uids = {r["uid"] for r in in_base}
         by_key: dict[tuple[str, int], list[tuple[int, str]]] = {}
         uid_label: dict[str, str] = {}
         for r in records:
@@ -4146,7 +4309,7 @@ class GraphClient:
             uid_label[r["uid"]] = r["label"] or ""
             for key, rank in keys:
                 by_key.setdefault(key, []).append((rank, r["uid"]))
-        return _CitationLookup(by_key=by_key, uid_label=uid_label)
+        return _CitationLookup(by_key=by_key, uid_label=uid_label, base_uids=frozenset(base_uids))
 
     async def stamp_note_relations(self, note_uids: list[str]) -> int:
         """Recompute ``superseded_by``/``contradicts_with`` for notes touched by a batch.
@@ -4200,13 +4363,34 @@ class GraphClient:
         # Clear then stamp, in one statement per property, over the affected set only.
         # REMOVE before SET so a note that lost its last incoming edge ends up clean
         # rather than keeping a stamp nothing points at any more.
+        #
+        # With an overlay registered (ADR-0057, plan PR8b) a note's own OVL_ edges count
+        # too -- those of the view that owns the note, so only an overlay's note ever reads
+        # them: an overlay note contradicting a base note carries the base note in its own
+        # `contradicts_with`. Never the other way round: the targets gathered above follow
+        # plain edges only, so a base note an overlay note supersedes is never stamped -- that
+        # would be the overlay writing the base (G5, deferred to a query-time answer).
+        if self._overlays:
+            newer = (
+                f"OPTIONAL MATCH (newer:{NodeLabel.NOTE})"
+                f"-[s:{RelType.SUPERSEDES}|{overlay_type(RelType.SUPERSEDES)}]->(n) "
+                "WHERE NOT type(s) STARTS WITH 'OVL_' OR s.view = n.project_name "
+            )
+            other = (
+                f"OPTIONAL MATCH (n)-[c:{RelType.CONTRADICTS}|{overlay_type(RelType.CONTRADICTS)}]"
+                f"-(other:{NodeLabel.NOTE}) "
+                "WHERE NOT type(c) STARTS WITH 'OVL_' OR c.view = n.project_name "
+            )
+        else:
+            newer = f"OPTIONAL MATCH (newer:{NodeLabel.NOTE})-[:{RelType.SUPERSEDES}]->(n) "
+            other = f"OPTIONAL MATCH (n)-[:{RelType.CONTRADICTS}]-(other:{NodeLabel.NOTE}) "
         result = await self.execute(
             f"UNWIND $uids AS u "
             f"MATCH (n:{NodeLabel.NOTE} {{uid: u}}) "
             "REMOVE n.superseded_by, n.contradicts_with "
             f"WITH n "
-            f"OPTIONAL MATCH (newer:{NodeLabel.NOTE})-[:{RelType.SUPERSEDES}]->(n) "
-            f"OPTIONAL MATCH (n)-[:{RelType.CONTRADICTS}]-(other:{NodeLabel.NOTE}) "
+            f"{newer}"
+            f"{other}"
             "WITH n, collect(DISTINCT newer.uid) AS newers, collect(DISTINCT other.uid) AS others "
             "SET n.superseded_by = head([x IN newers WHERE x IS NOT NULL]) "
             "SET n.contradicts_with = [x IN others WHERE x IS NOT NULL] "
@@ -4344,6 +4528,26 @@ class GraphClient:
                     }
                 )
 
+        into_base = [r for r in resolved if r["doc_uid"] in lookup.base_uids]
+        if into_base:
+            # A citation of an unchanged base document, from the overlay's own entity: written
+            # out of the base node but owned by the overlay, so a base re-parse of the
+            # document never deletes it (ADR-0057, plan D6/PR8b).
+            resolved = [r for r in resolved if r["doc_uid"] not in lookup.base_uids]
+            await self._write_labelled_edges(
+                into_base,
+                {**lookup.uid_label, **entity_label},
+                lambda a, b: (
+                    f"UNWIND $rels AS r "
+                    f"MATCH (doc{a} {{uid: r.doc_uid}}) "
+                    f"MATCH (entity{b} {{uid: r.entity_uid}}) "
+                    f"MERGE (doc)-[e:{overlay_type(RelType.DOCUMENTS)} {{link_type: 'citation', view: $v}}]->(entity) "
+                    f"SET e.confidence = r.confidence, e.citation = r.citation"
+                ),
+                from_key="doc_uid",
+                to_key="entity_uid",
+                params={"v": project_name},
+            )
         if resolved:
             await self._write_labelled_edges(
                 resolved,
@@ -4541,6 +4745,7 @@ class GraphClient:
             by_type.setdefault((str(r.rel_type), label), []).append(
                 {"from_uid": r.from_qualified_name, "to_name": r.to_name, "project": project_name}
             )
+        overlay = await self._overlay_candidates(project_name)
         for (rel_type, target), params in by_type.items():
             if rel_type == RelType.EXPORTS:
                 # A re-export resolves through the module's own IMPORTS edge, which is
@@ -4552,11 +4757,26 @@ class GraphClient:
                     f"MERGE (m)-[:{RelType.EXPORTS}]->(t)",
                     {"rels": params},
                 )
+                if overlay is not None:
+                    # An overlay's import of a base target is its OVL_IMPORTS, so re-exporting
+                    # that name is an OVL_EXPORTS of its view (ADR-0057, plan PR8b).
+                    await self.execute_write(
+                        f"UNWIND $rels AS r "
+                        f"MATCH (m:{NodeLabel.ENTITY} {{uid: r.from_uid}})"
+                        f"-[:{overlay_type(RelType.IMPORTS)} {{view: $v}}]->(t {{name: r.to_name}}) "
+                        f"MERGE (m)-[:{overlay_type(RelType.EXPORTS)} {{view: $v}}]->(t)",
+                        {"rels": params, "v": project_name},
+                    )
                 continue
-            await self._link_named_callable(rel_type, params, target)
+            await self._link_named_callable(rel_type, params, target, overlay=overlay)
 
     async def _link_named_callable(
-        self, rel_type: str, params: list[dict[str, str]], target: NodeLabel = NodeLabel.CALLABLE
+        self,
+        rel_type: str,
+        params: list[dict[str, str]],
+        target: NodeLabel = NodeLabel.CALLABLE,
+        *,
+        overlay: tuple[OverlayContext, Mapping[str, bool]] | None = None,
     ) -> None:
         """Link a bare name to an entity, in the referrer's file or its import scope.
 
@@ -4569,6 +4789,11 @@ class GraphClient:
         but saying so is what lets a path scorer tell them from an edge that never recorded
         anything. Left bare, these 326 USES_TYPE and 278 REFERENCES edges read to
         ``blast_radius``/``trace_path`` exactly like an unmarked one.
+
+        With *overlay* (an overlay project, ADR-0057 plan PR8b) the import rung also follows the
+        module's ``OVL_IMPORTS {view}`` into its base, to a target outside the shadow set, and
+        writes ``OVL_<rel_type> {view}``. The same-file rung needs nothing: the referrer's file
+        is the overlay's own, so is everything in it.
         """
         for strategy in ("same_file", "import"):
             confidence, weight = _TYPE_REF_FACTS[strategy]
@@ -4612,6 +4837,19 @@ class GraphClient:
                 f"SET e.strategy = '{strategy}', e.confidence = '{confidence}', e.weight = {weight}",
                 {"rels": params},
             )
+            if strategy == "import" and overlay is not None:
+                ovl = overlay_type(rel_type)
+                await self.execute_write(
+                    f"UNWIND $rels AS r "
+                    f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}) "
+                    f"MATCH (m:{NodeLabel.MODULE} {{project_name: r.project, file_path: a.file_path}})"
+                    f"-[:{overlay_type(RelType.IMPORTS)} {{view: $v}}]->(b:{target} {{name: r.to_name}}) "
+                    f"WHERE b.project_name = $b AND NOT b.file_path IN $shadow AND b.uid <> a.uid "
+                    f"AND NOT (a)-[:{rel_type}|{ovl}]->(b) "
+                    f"MERGE (a)-[e:{ovl} {{view: $v}}]->(b) "
+                    f"SET e.strategy = '{strategy}', e.confidence = '{confidence}', e.weight = {weight}",
+                    {"rels": params, "v": params[0]["project"], "b": overlay[0].base, "shadow": list(overlay[1])},
+                )
 
     async def resolve_protocol_conformance(self, project_name: str) -> int:
         """Link a class to every self-declared Protocol whose method set it satisfies.
@@ -4637,7 +4875,11 @@ class GraphClient:
         - `inferred: true` on the edge, so a consumer can tell a structural match from a
           declared one. `_fetch_community_inputs` reads CALLS only, so this stays out of
           the Leiden weight space without needing a decision.
+
+        An overlay project takes :meth:`_resolve_overlay_conformance`.
         """
+        if (overlay := await self._overlay_candidates(project_name)) is not None:
+            return await self._resolve_overlay_conformance(project_name, overlay)
         rows = await self.execute(
             f"MATCH (p:{NodeLabel.TYPE_DEF} {{project_name: $project}})"
             f"-[:{RelType.INHERITS}]->({{name: 'Protocol'}}) "
@@ -4673,6 +4915,74 @@ class GraphClient:
             {"project": project_name},
         )
         return rows[0]["c"] if rows else 0
+
+    async def _resolve_overlay_conformance(
+        self, project_name: str, overlay: tuple[OverlayContext, Mapping[str, bool]]
+    ) -> int:
+        """``resolve_protocol_conformance`` for an overlay (ADR-0057, plan PR8b).
+
+        The Protocols are the overlay's own and its base's outside the shadow set; the classes
+        are the overlay's own only -- an unchanged base class's conformance to a Protocol the
+        overlay changed is the ADR's Phase-2 gap, not this pass's. Every edge read is either
+        plain or an ``OVL_`` edge of this overlay's view. An IMPLEMENTS with an endpoint in the
+        base is ``OVL_IMPLEMENTS {view}``; the rest are plain, with the same facts.
+        """
+        ctx, shadow = overlay
+        params = {"project": project_name, "b": ctx.base, "shadow": list(shadow)}
+        visible = "NOT ({0}.project_name = $b AND {0}.file_path IN $shadow)"
+        inherits = f"{RelType.INHERITS}|{overlay_type(RelType.INHERITS)}"
+        defines = f"{RelType.DEFINES}|{overlay_type(RelType.DEFINES)}"
+        own_view = "(NOT type({0}) STARTS WITH 'OVL_' OR {0}.view = $project)"
+        facts = f"SET e.inferred = true, e.confidence = 'inferred', e.weight = {_INFERRED_IMPLEMENTS_WEIGHT}"
+
+        pairs = await self.execute(
+            f"MATCH (p:{NodeLabel.TYPE_DEF}) WHERE p.project_name IN [$project, $b] AND {visible.format('p')} "
+            f"MATCH (p)-[i:{inherits}]->({{name: 'Protocol'}}) WHERE {own_view.format('i')} "
+            f"MATCH (p)-[d:{defines}]->(pm:{NodeLabel.CALLABLE}) "
+            f"WHERE {own_view.format('d')} AND NOT pm.name STARTS WITH '__' AND {visible.format('pm')} "
+            "WITH p, collect(DISTINCT pm.name) AS pms "
+            "WHERE size(pms) > 0 "
+            f"MATCH (c:{NodeLabel.TYPE_DEF} {{project_name: $project}}) "
+            "WHERE c.kind = 'class' AND c.uid <> p.uid "
+            f"AND NOT (c)-[:{inherits}]->({{name: 'Protocol'}}) "
+            f"MATCH (c)-[:{defines}]->(cm:{NodeLabel.CALLABLE}) "
+            "WITH p, pms, c, collect(DISTINCT cm.name) AS cms "
+            "WHERE all(x IN pms WHERE x IN cms) "
+            "RETURN DISTINCT c.uid AS f, p.uid AS t, p.project_name = $b AS into_base",
+            params,
+        )
+        await self._write_conformance(project_name, pairs, NodeLabel.TYPE_DEF, facts)
+
+        # Method level, derived from the class level exactly as in the full pass -- every
+        # class-level IMPLEMENTS out of the overlay's classes, declared ones included.
+        methods = await self.execute(
+            f"MATCH (c:{NodeLabel.TYPE_DEF} {{project_name: $project}})"
+            f"-[:{RelType.IMPLEMENTS}|{overlay_type(RelType.IMPLEMENTS)}]->(p:{NodeLabel.TYPE_DEF}) "
+            f"WHERE {visible.format('p')} "
+            f"MATCH (p)-[d:{defines}]->(pm:{NodeLabel.CALLABLE}) "
+            f"WHERE {own_view.format('d')} AND {visible.format('pm')} "
+            f"MATCH (c)-[:{defines}]->(cm:{NodeLabel.CALLABLE}) "
+            "WHERE cm.name = pm.name AND NOT pm.name STARTS WITH '__' "
+            "RETURN DISTINCT cm.uid AS f, pm.uid AS t, (cm.project_name = $b OR pm.project_name = $b) AS into_base",
+            params,
+        )
+        await self._write_conformance(project_name, methods, NodeLabel.CALLABLE, facts)
+        return len(pairs)
+
+    async def _write_conformance(
+        self, project_name: str, rows: list[dict[str, Any]], label: NodeLabel, facts: str
+    ) -> None:
+        """Write inferred IMPLEMENTS rows ``{f, t, into_base}``: plain, or ``OVL_IMPLEMENTS {view}``."""
+        for into_base, rel in ((False, f"{RelType.IMPLEMENTS}"), (True, f"{overlay_type(RelType.IMPLEMENTS)}")):
+            group = [{"f": r["f"], "t": r["t"]} for r in rows if bool(r["into_base"]) is into_base]
+            if not group:
+                continue
+            view = " {view: $v}" if into_base else ""
+            await self.execute_write(
+                f"UNWIND $rels AS r MATCH (a:{label} {{uid: r.f}}), (b:{label} {{uid: r.t}}) "
+                f"MERGE (a)-[e:{rel}{view}]->(b) {facts}",
+                {"rels": group, "v": project_name} if into_base else {"rels": group},
+            )
 
     async def resolve_type_refs(  # noqa: PLR0912, PLR0915
         self,
@@ -5515,81 +5825,92 @@ class GraphClient:
         if len(project_names) < 2:
             return 0
 
-        # Build map: package_name → project_name for all projects
-        records = await self.execute(
-            f"MATCH (pkg:{NodeLabel.PACKAGE}) "
-            "WHERE pkg.project_name IN $projects "
-            "RETURN pkg.name AS name, pkg.project_name AS project, pkg.qualified_name AS qn",
-            {"projects": project_names},
-        )
-        pkg_to_project: dict[str, str] = {}
-        for r in records:
-            top_name = r["qn"].split(".")[0] if r["qn"] else r["name"]
-            if top_name not in pkg_to_project:
-                pkg_to_project[top_name] = r["project"]
-
-        if not pkg_to_project:
-            return 0
-
-        # Batch-read stubs and resolve real entities
-        matched_eps, sym_to_real, ep_to_real_pkg = await self._resolve_cross_project_read_phase(
-            project_names, pkg_to_project
-        )
-        if not matched_eps:
-            return 0
-
-        # Writes — per-stub for correctness.
-        #
-        # MERGE, not CREATE. A post-batch resolver has to be idempotent on its own: it
-        # runs on every flush, and the rewired edge points at the real entity, so the
-        # importer's own per-file rewrite is what used to sweep it. ATL-151 made that
-        # rewrite conditional, and an edge nothing deletes plus a CREATE that cannot see
-        # it is one extra parallel edge per re-index, forever. Exactly the shape measured
-        # in resolve_doc_links (DOCUMENTS 213 -> 432 over three no-op runs); the SQLite
-        # port already used INSERT OR IGNORE, so this was also a silent backend divergence.
-        # `src.project_name = $proj` scopes each rewrite to the project whose stub this
-        # is. Without it the statement re-points EVERY module importing that uid, in any
-        # project -- and it was correct only because the uid is `{project}:ext/{name}`, so
-        # no other project's module could be holding an edge to it. That is a property of
-        # the naming convention, not of this query, and ATL-088 proposes to remove it:
-        # under a global `ext/{name}` uid the unscoped form silently re-points sibling
-        # repos' imports onto one project's package. Stated here rather than left resting
-        # on the uid shape, so the resolver stays correct whichever way that lands.
-        rewired = 0
-        for es_uid, (real_uid, proj) in sym_to_real.items():
-            await self.execute_write(
-                f"MATCH (src:{NodeLabel.MODULE} {{project_name: $proj}})-[r:{RelType.IMPORTS}]->"
-                f"(es:{NodeLabel.EXTERNAL_SYMBOL} {{uid: $es_uid}}) "
-                f"MATCH (real:{NodeLabel.ENTITY} {{uid: $real_uid}}) "
-                f"MERGE (src)-[:{RelType.IMPORTS}]->(real) "
-                "DELETE r",
-                {"es_uid": es_uid, "real_uid": real_uid, "proj": proj},
+        if overlays := await self._monorepo_overlays(project_names):
+            sweeps, rewired = await self._rewire_overlay_cross_project_imports(project_names, overlays)
+        else:
+            # Build map: package_name → project_name for all projects
+            records = await self.execute(
+                f"MATCH (pkg:{NodeLabel.PACKAGE}) "
+                "WHERE pkg.project_name IN $projects "
+                "RETURN pkg.name AS name, pkg.project_name AS project, pkg.qualified_name AS qn",
+                {"projects": project_names},
             )
-            rewired += 1
+            pkg_to_project: dict[str, str] = {}
+            for r in records:
+                top_name = r["qn"].split(".")[0] if r["qn"] else r["name"]
+                if top_name not in pkg_to_project:
+                    pkg_to_project[top_name] = r["project"]
 
-        for ep_uid, (real_uid, proj) in ep_to_real_pkg.items():
-            await self.execute_write(
-                f"MATCH (src:{NodeLabel.MODULE} {{project_name: $proj}})-[r:{RelType.IMPORTS}]->"
-                f"(ep:{NodeLabel.EXTERNAL_PACKAGE} {{uid: $ep_uid}}) "
-                f"MATCH (real:{NodeLabel.ENTITY} {{uid: $real_uid}}) "
-                f"MERGE (src)-[:{RelType.IMPORTS}]->(real) "
-                "DELETE r",
-                {"ep_uid": ep_uid, "real_uid": real_uid, "proj": proj},
+            if not pkg_to_project:
+                return 0
+
+            # Batch-read stubs and resolve real entities
+            matched_eps, sym_to_real, ep_to_real_pkg = await self._resolve_cross_project_read_phase(
+                project_names, pkg_to_project
             )
+            if not matched_eps:
+                return 0
 
-        # Delete orphaned stubs
-        for ep in matched_eps:
+            # Writes — per-stub for correctness.
+            #
+            # MERGE, not CREATE. A post-batch resolver has to be idempotent on its own: it
+            # runs on every flush, and the rewired edge points at the real entity, so the
+            # importer's own per-file rewrite is what used to sweep it. ATL-151 made that
+            # rewrite conditional, and an edge nothing deletes plus a CREATE that cannot see
+            # it is one extra parallel edge per re-index, forever. Exactly the shape measured
+            # in resolve_doc_links (DOCUMENTS 213 -> 432 over three no-op runs); the SQLite
+            # port already used INSERT OR IGNORE, so this was also a silent backend divergence.
+            # `src.project_name = $proj` scopes each rewrite to the project whose stub this
+            # is. Without it the statement re-points EVERY module importing that uid, in any
+            # project -- and it was correct only because the uid is `{project}:ext/{name}`, so
+            # no other project's module could be holding an edge to it. That is a property of
+            # the naming convention, not of this query, and ATL-088 proposes to remove it:
+            # under a global `ext/{name}` uid the unscoped form silently re-points sibling
+            # repos' imports onto one project's package. Stated here rather than left resting
+            # on the uid shape, so the resolver stays correct whichever way that lands.
+            rewired = 0
+            for es_uid, (real_uid, proj) in sym_to_real.items():
+                await self.execute_write(
+                    f"MATCH (src:{NodeLabel.MODULE} {{project_name: $proj}})-[r:{RelType.IMPORTS}]->"
+                    f"(es:{NodeLabel.EXTERNAL_SYMBOL} {{uid: $es_uid}}) "
+                    f"MATCH (real:{NodeLabel.ENTITY} {{uid: $real_uid}}) "
+                    f"MERGE (src)-[:{RelType.IMPORTS}]->(real) "
+                    "DELETE r",
+                    {"es_uid": es_uid, "real_uid": real_uid, "proj": proj},
+                )
+                rewired += 1
+
+            for ep_uid, (real_uid, proj) in ep_to_real_pkg.items():
+                await self.execute_write(
+                    f"MATCH (src:{NodeLabel.MODULE} {{project_name: $proj}})-[r:{RelType.IMPORTS}]->"
+                    f"(ep:{NodeLabel.EXTERNAL_PACKAGE} {{uid: $ep_uid}}) "
+                    f"MATCH (real:{NodeLabel.ENTITY} {{uid: $real_uid}}) "
+                    f"MERGE (src)-[:{RelType.IMPORTS}]->(real) "
+                    "DELETE r",
+                    {"ep_uid": ep_uid, "real_uid": real_uid, "proj": proj},
+                )
+            sweeps = [(ep["proj"], ep["name"], ep["uid"]) for ep in matched_eps]
+
+        # Delete orphaned stubs. An OVL_ edge is a reference too (ADR-0057, plan C14): a base
+        # stub an overlay still imports, or a base package an overlay minted a symbol under,
+        # stays alive rather than taking the overlay's edge with it. An overlay sweeps only
+        # its own stubs (``uid`` None: the matched package was its base's).
+        imports = f"{RelType.IMPORTS}|{overlay_type(RelType.IMPORTS)}"
+        contains = f"{RelType.CONTAINS}|{overlay_type(RelType.CONTAINS)}"
+        for proj, pkg, ep_uid in sweeps:
             await self.execute_write(
                 f"MATCH (es:{NodeLabel.EXTERNAL_SYMBOL} {{project_name: $proj, package: $pkg}}) "
-                f"WHERE NOT ()-[:{RelType.IMPORTS}]->(es) "
+                f"WHERE NOT ()-[:{imports}]->(es) "
                 "DETACH DELETE es",
-                {"proj": ep["proj"], "pkg": ep["name"]},
+                {"proj": proj, "pkg": pkg},
             )
+            if ep_uid is None:
+                continue
             await self.execute_write(
                 f"MATCH (ep:{NodeLabel.EXTERNAL_PACKAGE} {{uid: $uid}}) "
-                f"WHERE NOT ()-[:{RelType.IMPORTS}]->(ep) AND NOT (ep)-[:{RelType.CONTAINS}]->() "
+                f"WHERE NOT ()-[:{imports}]->(ep) AND NOT (ep)-[:{contains}]->() "
                 "DETACH DELETE ep",
-                {"uid": ep["uid"]},
+                {"uid": ep_uid},
             )
 
         logger.debug(
@@ -5597,7 +5918,140 @@ class GraphClient:
         )
         return rewired
 
-    async def resolve_warehouse_objects(self, project_names: list[str]) -> int:
+    async def _monorepo_overlays(self, project_names: list[str]) -> dict[str, tuple[str, frozenset[str]]]:
+        """``{overlay: (base, shadow set)}`` for the monorepo projects that are overlays -- a worktree's
+        root and sub-projects, each paired with its base's by path (``Eligibility.base_subs``).
+
+        Empty, at no cost, for a full checkout: the monorepo passes then send what they always did.
+        """
+        out: dict[str, tuple[str, frozenset[str]]] = {}
+        for project in project_names:
+            if project in self._overlays and (overlay := await self._overlay_candidates(project)) is not None:
+                out[project] = (overlay[0].base, frozenset(overlay[1]))
+        return out
+
+    async def _rewire_overlay_cross_project_imports(
+        self, project_names: list[str], overlays: Mapping[str, tuple[str, frozenset[str]]]
+    ) -> tuple[list[tuple[str, str, str | None]], int]:
+        """``resolve_cross_project_imports`` for a worktree's monorepo (ADR-0057, plan PR8b).
+
+        A sub-project's package is its overlay's own Package or, outside the shadow set, its
+        base sub's -- a sibling whose files are unchanged holds no Package of its own. The
+        stubs to rewire are the ones an overlay module imports: its own (plain IMPORTS) and its
+        base's, which it reached by ``OVL_IMPORTS`` of its view. Each resolves to the target
+        sub's own entity first, else to its base sub's outside the shadow set, and the
+        rewired edge is plain IMPORTS to an overlay node and ``OVL_IMPORTS {view}`` to a base
+        node. A sub-project never resolves into its own base: that is not a sibling.
+
+        Returns the orphan sweeps to run, ``(project, package, own package uid | None)`` --
+        never a base stub -- and the number of symbol imports rewired.
+        """
+        owner = {base: project for project, (base, _) in overlays.items()}
+
+        def hidden(project: str, fp: str | None) -> bool:
+            """A base sub's row in a file its overlay shadows."""
+            return project in owner and fp in overlays[owner[project]][1]
+
+        pkg_to_project: dict[str, str] = {}
+        for projects in (project_names, sorted(owner)):
+            for r in await self.execute(
+                f"MATCH (pkg:{NodeLabel.PACKAGE}) "
+                "WHERE pkg.project_name IN $projects "
+                "RETURN pkg.name AS name, pkg.project_name AS project, pkg.qualified_name AS qn, pkg.file_path AS fp",
+                {"projects": projects},
+            ):
+                if hidden(r["project"], r["fp"]):
+                    continue
+                top_name = r["qn"].split(".")[0] if r["qn"] else r["name"]
+                pkg_to_project.setdefault(top_name, owner.get(r["project"], r["project"]))
+        if not pkg_to_project:
+            return [], 0
+
+        ovl_imports = overlay_type(RelType.IMPORTS)
+        stubs: list[dict[str, Any]] = []
+        for label, pkg_key in ((NodeLabel.EXTERNAL_SYMBOL, "s.package"), (NodeLabel.EXTERNAL_PACKAGE, "s.name")):
+            for r in await self.execute(
+                f"MATCH (src:{NodeLabel.MODULE})-[r:{RelType.IMPORTS}|{ovl_imports}]->(s:{label}) "
+                "WHERE src.project_name IN $projects AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = src.project_name) "
+                f"RETURN DISTINCT src.project_name AS proj, type(r) AS rt, s.uid AS uid, s.name AS name, "
+                f"{pkg_key} AS pkg, s.project_name AS owner",
+                {"projects": project_names},
+            ):
+                target = pkg_to_project.get(r["pkg"])
+                if target is not None and target != r["proj"]:
+                    stubs.append({**r, "label": label, "target": target})
+
+        found = await self._overlay_sibling_entities(stubs, overlays)
+        rewired = 0
+        for s in stubs:
+            real = found.get((s["label"].value, s["target"], s["name"]))
+            if real is None:
+                continue
+            real_uid, into_base = real
+            view_filter = "WHERE r.view = $proj " if s["rt"] == ovl_imports else ""
+            rel = f"{ovl_imports} {{view: $proj}}" if into_base else f"{RelType.IMPORTS}"
+            await self.execute_write(
+                f"MATCH (src:{NodeLabel.MODULE} {{project_name: $proj}})-[r:{s['rt']}]->"
+                f"(s:{s['label']} {{uid: $stub_uid}}) {view_filter}"
+                f"MATCH (real:{NodeLabel.ENTITY} {{uid: $real_uid}}) "
+                f"MERGE (src)-[:{rel}]->(real) "
+                "DELETE r",
+                {"stub_uid": s["uid"], "real_uid": real_uid, "proj": s["proj"]},
+            )
+            if s["label"] == NodeLabel.EXTERNAL_SYMBOL:
+                rewired += 1
+
+        # Every package stub of the overlays' own that names a sibling, imported or not (as the
+        # full pass sweeps every matched one), and for a base stub only the overlay's own
+        # symbols under that package name.
+        sweeps: set[tuple[str, str, str | None]] = {(s["proj"], s["pkg"], None) for s in stubs}
+        for r in await self.execute(
+            f"MATCH (ep:{NodeLabel.EXTERNAL_PACKAGE}) "
+            "WHERE ep.project_name IN $projects "
+            "RETURN ep.name AS name, ep.uid AS uid, ep.project_name AS proj",
+            {"projects": project_names},
+        ):
+            if pkg_to_project.get(r["name"]) not in (None, r["proj"]):
+                sweeps.discard((r["proj"], r["name"], None))
+                sweeps.add((r["proj"], r["name"], r["uid"]))
+        return sorted(sweeps, key=lambda t: (t[0], t[1], t[2] or "")), rewired
+
+    async def _overlay_sibling_entities(
+        self, stubs: list[dict[str, Any]], overlays: Mapping[str, tuple[str, frozenset[str]]]
+    ) -> dict[tuple[str, str, str], tuple[str, bool]]:
+        """``(stub label, target sub, name) -> (real uid, in base)`` for the stubs of
+        :meth:`_rewire_overlay_cross_project_imports`: an ExternalSymbol's entity, an
+        ExternalPackage's Package -- the target sub's own first, then its base sub's outside
+        the shadow set. The entity read is the full pass's (``_resolve_cross_project_read_phase``)."""
+        entity = (
+            f"MATCH (n:{NodeLabel.ENTITY} {{project_name: p.project, name: p.name}}) "
+            f"WHERE NOT n:{NodeLabel.EXTERNAL_PACKAGE} AND NOT n:{NodeLabel.EXTERNAL_SYMBOL} "
+            f"AND NOT n:{NodeLabel.RESOURCE_FILE} AND NOT n:{NodeLabel.ENV_VAR} "
+            f"AND NOT n:{NodeLabel.PROJECT} AND NOT n:{NodeLabel.SCHEMA_VERSION} "
+        )
+        package = f"MATCH (n:{NodeLabel.PACKAGE} {{project_name: p.project, name: p.name}}) "
+        found: dict[tuple[str, str, str], tuple[str, bool]] = {}
+        for label, match in ((NodeLabel.EXTERNAL_SYMBOL, entity), (NodeLabel.EXTERNAL_PACKAGE, package)):
+            pairs: list[dict[str, Any]] = []
+            for target, name in sorted({(s["target"], s["name"]) for s in stubs if s["label"] == label}):
+                pairs.append({"project": target, "name": name, "target": target, "in_base": False})
+                if target in overlays:
+                    pairs.append({"project": overlays[target][0], "name": name, "target": target, "in_base": True})
+            if not pairs:
+                continue
+            rows = await self.execute(
+                f"UNWIND $pairs AS p {match}"
+                "RETURN p.target AS target, p.name AS name, p.in_base AS in_base, n.uid AS uid, n.file_path AS fp",
+                {"pairs": pairs},
+            )
+            for r in sorted(rows, key=lambda r: bool(r["in_base"])):  # the overlay's own rows win
+                key = (label.value, r["target"], r["name"])
+                if key in found or (r["in_base"] and r["fp"] in overlays[r["target"]][1]):
+                    continue
+                found[key] = (r["uid"], bool(r["in_base"]))
+        return found
+
+    async def resolve_warehouse_objects(self, project_names: list[str]) -> int:  # noqa: PLR0912
         """Rewire warehouse-object stubs onto the pipeline models that produce them.
 
         A BI table names the warehouse object it loads from, and a dbt model names the
@@ -5627,12 +6081,28 @@ class GraphClient:
         if not project_names:
             return 0
 
-        stubs = await self.execute(
-            f"MATCH (t:{NodeLabel.ENTITY})-[r:{RelType.IMPORTS}]->(es:{NodeLabel.EXTERNAL_SYMBOL}) "
-            "WHERE t.project_name IN $projects AND es.qualified_name STARTS WITH $prefix "
-            "RETURN t.uid AS table_uid, es.uid AS stub_uid, es.qualified_name AS qn",
-            {"projects": project_names, "prefix": _WAREHOUSE_PREFIX},
-        )
+        # A worktree's monorepo (ADR-0057, plan PR8b): its tables reach a base stub by their
+        # OVL_IMPORTS, the producers are its own and its base subs' outside the shadow set,
+        # and a FEEDS from a base model is OVL_FEEDS of the table's project. Empty for a full
+        # checkout, which sends exactly the statements it always did.
+        overlays = await self._monorepo_overlays(project_names)
+        ovl_imports = overlay_type(RelType.IMPORTS)
+        if overlays:
+            stubs = await self.execute(
+                f"MATCH (t:{NodeLabel.ENTITY})-[r:{RelType.IMPORTS}|{ovl_imports}]->(es:{NodeLabel.EXTERNAL_SYMBOL}) "
+                "WHERE t.project_name IN $projects AND es.qualified_name STARTS WITH $prefix "
+                "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = t.project_name) "
+                "RETURN t.uid AS table_uid, es.uid AS stub_uid, es.qualified_name AS qn, "
+                "type(r) AS rt, t.project_name AS view",
+                {"projects": project_names, "prefix": _WAREHOUSE_PREFIX},
+            )
+        else:
+            stubs = await self.execute(
+                f"MATCH (t:{NodeLabel.ENTITY})-[r:{RelType.IMPORTS}]->(es:{NodeLabel.EXTERNAL_SYMBOL}) "
+                "WHERE t.project_name IN $projects AND es.qualified_name STARTS WITH $prefix "
+                "RETURN t.uid AS table_uid, es.uid AS stub_uid, es.qualified_name AS qn",
+                {"projects": project_names, "prefix": _WAREHOUSE_PREFIX},
+            )
         if not stubs:
             return 0
 
@@ -5641,6 +6111,20 @@ class GraphClient:
             "RETURN m.name AS name, m.uid AS uid",
             {"projects": project_names, "kinds": list(_WAREHOUSE_PRODUCER_KINDS)},
         )
+        base_models: set[str] = set()
+        if overlays:
+            owner = {base: project for project, (base, _) in overlays.items()}
+            in_base = [
+                row
+                for row in await self.execute(
+                    f"MATCH (m:{NodeLabel.TYPE_DEF}) WHERE m.project_name IN $projects AND m.kind IN $kinds "
+                    "RETURN m.name AS name, m.uid AS uid, m.project_name AS project, m.file_path AS fp",
+                    {"projects": sorted(owner), "kinds": list(_WAREHOUSE_PRODUCER_KINDS)},
+                )
+                if row["fp"] not in overlays[owner[row["project"]]][1]
+            ]
+            producers = [*producers, *in_base]
+            base_models = {row["uid"] for row in in_base}
         by_name: dict[str, set[str]] = defaultdict(set)
         for row in producers:
             if row["name"]:
@@ -5648,41 +6132,57 @@ class GraphClient:
 
         written = 0
         ambiguous: list[dict[str, str]] = []
+        ambiguous_ovl: list[dict[str, str]] = []
         for stub in stubs:
             obj = stub["qn"][len(_WAREHOUSE_PREFIX) :].strip().lower()
             candidates = by_name.get(obj, set())
+            via_ovl = stub.get("rt") == ovl_imports
             if len(candidates) != 1:
                 if candidates:
-                    ambiguous.append({"stub_uid": stub["stub_uid"], "table_uid": stub["table_uid"]})
+                    (ambiguous_ovl if via_ovl else ambiguous).append(
+                        {"stub_uid": stub["stub_uid"], "table_uid": stub["table_uid"]}
+                    )
                 continue
+            model_uid = next(iter(candidates))
+            feeds = f"{overlay_type(RelType.FEEDS)} {{view: $v}}" if model_uid in base_models else f"{RelType.FEEDS}"
+            imports = f"{ovl_imports} {{view: $v}}" if via_ovl else f"{RelType.IMPORTS}"
+            params = {"model_uid": model_uid, "table_uid": stub["table_uid"], "stub_uid": stub["stub_uid"]}
             # MERGE, not CREATE: this runs on every flush and nothing else sweeps the
             # edge, so a CREATE would add one parallel edge per re-index, forever.
             await self.execute_write(
                 f"MATCH (m:{NodeLabel.ENTITY} {{uid: $model_uid}}), (t:{NodeLabel.ENTITY} {{uid: $table_uid}}) "
-                f"MERGE (m)-[:{RelType.FEEDS}]->(t) "
-                f"WITH t MATCH (t)-[r:{RelType.IMPORTS}]->(es {{uid: $stub_uid}}) DELETE r",
-                {
-                    "model_uid": next(iter(candidates)),
-                    "table_uid": stub["table_uid"],
-                    "stub_uid": stub["stub_uid"],
-                },
+                f"MERGE (m)-[:{feeds}]->(t) "
+                f"WITH t MATCH (t)-[r:{imports}]->(es {{uid: $stub_uid}}) DELETE r",
+                {**params, "v": stub["view"]} if overlays else params,
             )
             written += 1
 
-        if ambiguous:
-            await self.execute_write(
-                f"UNWIND $rows AS row MATCH (t:{NodeLabel.ENTITY} {{uid: row.table_uid}})-[r:{RelType.IMPORTS}]->"
-                f"(es {{uid: row.stub_uid}}) SET r.confidence = 'ambiguous'",
-                {"rows": ambiguous},
-            )
+        for rows, rel in ((ambiguous, RelType.IMPORTS.value), (ambiguous_ovl, ovl_imports)):
+            if rows:
+                await self.execute_write(
+                    f"UNWIND $rows AS row MATCH (t:{NodeLabel.ENTITY} {{uid: row.table_uid}})-[r:{rel}]->"
+                    f"(es {{uid: row.stub_uid}}) SET r.confidence = 'ambiguous'",
+                    {"rows": rows},
+                )
 
         # Only stubs nothing points at any more. A warehouse object read by two tables
-        # where only one resolved must keep its stub for the other.
-        await self.execute_write(
-            f"MATCH (es:{NodeLabel.EXTERNAL_SYMBOL}) WHERE es.qualified_name STARTS WITH $prefix "
-            f"AND NOT ()-[:{RelType.IMPORTS}]->(es) DETACH DELETE es",
-            {"prefix": _WAREHOUSE_PREFIX},
-        )
+        # where only one resolved must keep its stub for the other -- an overlay's table
+        # included: its OVL_IMPORTS is a reference too (plan C14). An overlay sweeps only its
+        # own projects' stubs; it never deletes a base node.
+        imports_any = f"{RelType.IMPORTS}|{ovl_imports}"
+        if overlays:
+            await self.execute_write(
+                f"MATCH (es:{NodeLabel.EXTERNAL_SYMBOL}) WHERE es.project_name IN $projects "
+                "AND es.qualified_name STARTS WITH $prefix "
+                f"AND NOT ()-[:{imports_any}]->(es) DETACH DELETE es",
+                {"projects": project_names, "prefix": _WAREHOUSE_PREFIX},
+            )
+        else:
+            await self.execute_write(
+                f"MATCH (es:{NodeLabel.EXTERNAL_SYMBOL}) WHERE es.qualified_name STARTS WITH $prefix "
+                f"AND NOT ()-[:{imports_any}]->(es) DETACH DELETE es",
+                {"prefix": _WAREHOUSE_PREFIX},
+            )
         logger.debug(
             "Warehouse resolution: {} FEEDS edge(s) written, {} ambiguous, {} stub(s) seen",
             written,
@@ -5701,6 +6201,8 @@ class GraphClient:
         """
         if len(project_names) < 2:
             return 0
+        if overlays := await self._monorepo_overlays(project_names):
+            return await self._overlay_depends_on_edges(project_names, overlays)
 
         # Delete existing DEPENDS_ON edges between these projects. Both endpoints are
         # label-constrained, which is what keeps this disjoint from the Project ->
@@ -5736,6 +6238,58 @@ class GraphClient:
         )
 
         logger.debug("Created {} DEPENDS_ON edge(s) between projects", len(edges))
+        return len(edges)
+
+    async def _overlay_depends_on_edges(
+        self, project_names: list[str], overlays: Mapping[str, tuple[str, frozenset[str]]]
+    ) -> int:
+        """``create_depends_on_edges`` for a worktree's monorepo (ADR-0057, plan PR8b, G7).
+
+        An overlay sub-project imports a sibling either in the sibling's own overlay (plain
+        IMPORTS) or in the sibling's base (its ``OVL_IMPORTS``), so both are read, each of the
+        importer's own view. A dependency on a sibling overlay is plain DEPENDS_ON; one on a
+        base sub's Project is ``OVL_DEPENDS_ON {view: importer}``. A sub-project's imports of
+        its own base are not a dependency. Both sets are replaced, as the full pass replaces
+        its plain one.
+        """
+        owner = {base: project for project, (base, _) in overlays.items()}
+        ovl = overlay_type(RelType.DEPENDS_ON)
+        await self.execute_write(
+            f"MATCH (a:{NodeLabel.PROJECT})-[r:{RelType.DEPENDS_ON}]->(b:{NodeLabel.PROJECT}) "
+            "WHERE a.name IN $projects AND b.name IN $projects "
+            "DELETE r",
+            {"projects": project_names},
+        )
+        await self.execute_write(
+            f"MATCH (a:{NodeLabel.PROJECT})-[r:{ovl}]->(b:{NodeLabel.PROJECT}) "
+            "WHERE a.name IN $projects AND r.view = a.name "
+            "DELETE r",
+            {"projects": project_names},
+        )
+        records = await self.execute(
+            f"MATCH (src)-[r:{RelType.IMPORTS}|{overlay_type(RelType.IMPORTS)}]->(tgt) "
+            "WHERE src.project_name IN $projects AND tgt.project_name IN $targets "
+            "AND src.project_name <> tgt.project_name "
+            "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = src.project_name) "
+            "RETURN DISTINCT src.project_name AS from_proj, tgt.project_name AS to_proj",
+            {"projects": project_names, "targets": sorted({*project_names, *owner})},
+        )
+        edges = [
+            {"from_proj": r["from_proj"], "to_proj": r["to_proj"]}
+            for r in records
+            if owner.get(r["to_proj"], r["to_proj"]) != r["from_proj"]
+        ]
+        for into_base, rel, view in ((False, RelType.DEPENDS_ON.value, ""), (True, ovl, " {view: e.from_proj}")):
+            group = [e for e in edges if (e["to_proj"] in owner) is into_base]
+            if group:
+                await self.execute_write(
+                    f"UNWIND $edges AS e "
+                    f"MATCH (a:{NodeLabel.PROJECT} {{name: e.from_proj}}), "
+                    f"(b:{NodeLabel.PROJECT} {{name: e.to_proj}}) "
+                    f"MERGE (a)-[:{rel}{view}]->(b)",
+                    {"edges": group},
+                )
+        logger.debug("Created {} DEPENDS_ON edge(s) between overlay projects", len(edges))
         return len(edges)
 
     # -- Detector enrichment helpers -------------------------------------------
@@ -5776,6 +6330,10 @@ class GraphClient:
         ``collect(...)[0]`` rather than ``LIMIT 1`` because the LIMIT would apply to the
         whole UNWIND rather than per name. Ambiguity between two same-named entities is
         resolved arbitrarily, exactly as the singular version's LIMIT 1 did.
+
+        For an overlay a name its own rows lack is looked up in its base, outside the shadow
+        set (ADR-0057, plan PR8b); the edge a detector builds on that uid is written
+        ``OVL_<T>`` by ``_create_relationships``.
         """
         if not wanted:
             return {}
@@ -5783,6 +6341,7 @@ class GraphClient:
         for label, name in wanted:
             by_label[label].add(name)
 
+        overlay = await self._overlay_candidates(project_name)
         out: dict[tuple[str, str], str] = {}
         for label, names in by_label.items():
             records = await self.execute(
@@ -5793,6 +6352,15 @@ class GraphClient:
             for rec in records:
                 if rec["uid"]:
                     out[(label, rec["name"])] = rec["uid"]
+            missing = sorted(n for n in names if (label, n) not in out)
+            if overlay is not None and missing:
+                for rec in await self.execute(
+                    f"UNWIND $names AS nm MATCH (n:{label} {{project_name: $p, name: nm}}) "
+                    "RETURN nm AS name, n.uid AS uid, n.file_path AS fp",
+                    {"p": overlay[0].base, "names": missing},
+                ):
+                    if rec["uid"] and rec["fp"] not in overlay[1]:
+                        out.setdefault((label, rec["name"]), rec["uid"])
         return out
 
     async def find_overridden_method(
@@ -5804,6 +6372,10 @@ class GraphClient:
         Returns ``(uid, tags)``; *tags* carries decorator info (e.g.
         ``decorator:abstractmethod``) the detector uses to distinguish
         IMPLEMENTS from OVERRIDES.
+
+        An overlay falls back to its base's unshadowed TypeDefs when its own define none such
+        method (ADR-0057, plan PR8b): their plain members outside the shadow set, and the
+        members the overlay itself added to them by ``OVL_DEFINES`` of its view.
         """
         records = await self.execute(
             "MATCH (base:TypeDef {project_name: $p})-[:DEFINES]->(m:Callable) "
@@ -5811,6 +6383,21 @@ class GraphClient:
             "RETURN m.uid AS uid, m.tags AS tags LIMIT 1",
             {"p": project_name, "bases": bases, "method": method_name},
         )
+        if not records and (overlay := await self._overlay_candidates(project_name)) is not None:
+            ctx, shadow = overlay
+            records = [
+                r
+                for r in await self.execute(
+                    f"MATCH (base:{NodeLabel.TYPE_DEF} {{project_name: $b}})"
+                    f"-[d:{RelType.DEFINES}|{overlay_type(RelType.DEFINES)}]->(m:{NodeLabel.CALLABLE}) "
+                    "WHERE base.name IN $bases AND m.name = $method "
+                    f"AND (type(d) = '{RelType.DEFINES}' OR d.view = $p) "
+                    "RETURN m.uid AS uid, m.tags AS tags, base.file_path AS base_fp, "
+                    "m.file_path AS m_fp, m.project_name = $b AS m_in_base",
+                    {"p": project_name, "b": ctx.base, "bases": bases, "method": method_name},
+                )
+                if r["base_fp"] not in shadow and not (r["m_in_base"] and r["m_fp"] in shadow)
+            ][:1]
         if not records:
             return None
         return records[0]["uid"], records[0].get("tags") or []
@@ -8963,39 +9550,59 @@ class GraphClient:
         written ``OVL_<T> {view}`` -- never a plain edge, which would put an overlay edge into
         the base's own view -- and a target in a shadowed (changed or deleted) file has nothing
         to link to. One read answers both existence questions (ADR-0057, plan PR8a, C27).
+
+        A detector instead names a real uid it looked up through the base (plan PR8b):
+        ``find_entity_uids`` / ``find_overridden_method`` fall back to the base, so a TESTS or
+        OVERRIDES target, or an INJECTED_INTO *source*, can be a base node. Every endpoint not
+        addressed in the overlay's own project is read with the rest, and one whose
+        ``project_name`` is the base's makes the rel ``OVL_<T> {view}`` -- or drops it, when
+        its file is in the shadow set.
         """
         ctx, shadow = overlay
         prefix = f"{project_name}:"
         in_base = {
             r.to_name: f"{ctx.base}:{r.to_name.removeprefix(prefix)}" for r in uid_rels if r.to_name.startswith(prefix)
         }
-        if not in_base:
+        foreign = {u for r in uid_rels for u in (r.from_qualified_name, r.to_name) if not u.startswith(prefix)}
+        if not in_base and not foreign:
             return uid_rels
         rows = await self.execute(
-            f"UNWIND $uids AS u MATCH (n:{NodeLabel.ENTITY} {{uid: u}}) RETURN n.uid AS uid, n.file_path AS fp",
-            {"uids": sorted({*in_base, *in_base.values()})},
+            f"UNWIND $uids AS u MATCH (n:{NodeLabel.ENTITY} {{uid: u}}) "
+            "RETURN n.uid AS uid, n.file_path AS fp, n.project_name AS project",
+            {"uids": sorted({*in_base, *in_base.values(), *foreign})},
         )
         found = {r["uid"]: r["fp"] for r in rows}
+        base_nodes = {r["uid"] for r in rows if r["uid"] in foreign and r["project"] == ctx.base}
         base_uids = {
             base_uid
             for own_uid, base_uid in in_base.items()
             if own_uid not in found and base_uid in found and found[base_uid] not in shadow
         }
-        into_base = [r for r in uid_rels if in_base.get(r.to_name) in base_uids]
-        for rel_type, group in groupby(sorted(into_base, key=attrgetter("rel_type")), key=attrgetter("rel_type")):
+
+        into_base: list[dict[str, Any]] = []
+        rest: list[ParsedRelationship] = []
+        for r in uid_rels:
+            to_uid = in_base[r.to_name] if in_base.get(r.to_name) in base_uids else r.to_name
+            ends = [u for u in (r.from_qualified_name, r.to_name) if u in base_nodes]
+            if any(found[u] in shadow for u in ends):
+                continue  # a base node the overlay changed or deleted: nothing to link
+            if to_uid != r.to_name or ends:
+                into_base.append(
+                    {"t": r.rel_type, "from_uid": r.from_qualified_name, "to_uid": to_uid, "props": r.properties or {}}
+                )
+            else:
+                rest.append(r)
+        for rel_type, group in groupby(sorted(into_base, key=itemgetter("t")), key=itemgetter("t")):
             await self.execute_write(
                 f"UNWIND $rels AS r "
                 f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}), (b:{NodeLabel.ENTITY} {{uid: r.to_uid}}) "
                 f"MERGE (a)-[e:{overlay_type(rel_type)} {{view: $v}}]->(b) SET e += r.props",
                 {
-                    "rels": [
-                        {"from_uid": r.from_qualified_name, "to_uid": in_base[r.to_name], "props": r.properties or {}}
-                        for r in group
-                    ],
+                    "rels": [{k: e[k] for k in ("from_uid", "to_uid", "props")} for e in group],
                     "v": project_name,
                 },
             )
-        return [r for r in uid_rels if in_base.get(r.to_name) not in base_uids]
+        return rest
 
     async def _implement_overlay_bases(
         self,
@@ -9058,6 +9665,9 @@ class GraphClient:
                 symbol_params.append(entry)
 
         created = 0
+        if (overlay := await self._overlay_candidates(project_name)) is not None:
+            created = await self._resolve_overlay_doc_links(project_name, overlay, symbol_params, file_params)
+            symbol_params, file_params = [], []
         if symbol_params:
             records = await self.execute(
                 f"UNWIND $rels AS r "
@@ -9162,6 +9772,85 @@ class GraphClient:
             {"rels": pairs},
         )
         return records[0]["cnt"] if records else 0
+
+    async def _resolve_overlay_doc_links(
+        self,
+        project_name: str,
+        overlay: tuple[OverlayContext, Mapping[str, bool]],
+        symbol_params: list[dict[str, Any]],
+        file_params: list[dict[str, Any]],
+    ) -> int:
+        """``resolve_doc_links`` for an overlay (ADR-0057, plan PR8b).
+
+        The candidates are the overlay's own and its base's outside the shadow set -- exactly
+        the entities a full copy of the checkout would hold -- and the never-multi-link rule
+        counts that union, so a name the overlay and an unchanged base file both define stays
+        unresolved just as it would in a full copy. A link to a base candidate is
+        ``OVL_DOCUMENTS {link_type, confidence, view}``.
+        """
+        ctx, shadow = overlay
+        base_uids: set[str] = set()
+        pairs: list[dict[str, Any]] = []
+
+        async def union(query: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            """*query*'s rows for the overlay, then for its base outside the shadow set."""
+            rows = await self.execute(query, {**params, "p": project_name})
+            in_base = [r for r in await self.execute(query, {**params, "p": ctx.base}) if r["fp"] not in shadow]
+            base_uids.update(r["uid"] for r in in_base)
+            return [*rows, *in_base]
+
+        if symbol_params:
+            by_name: dict[str, list[str]] = {}
+            for r in await union(
+                f"UNWIND $names AS nm MATCH (b:{NodeLabel.ENTITY} {{project_name: $p, name: nm}}) "
+                f"WHERE NOT b:{NodeLabel.NOTE} AND NOT b:{NodeLabel.DOC_SECTION} "
+                "RETURN nm AS name, b.uid AS uid, b.file_path AS fp",
+                {"names": sorted({e["to_name"] for e in symbol_params})},
+            ):
+                by_name.setdefault(r["name"], []).append(r["uid"])
+            for entry in symbol_params:
+                candidates = by_name.get(entry["to_name"], [])
+                if len(candidates) == 1:
+                    pairs.append({**entry, "to_uid": candidates[0]})
+
+        if file_params:
+            paths = await union(
+                f"MATCH (b:{NodeLabel.ENTITY} {{project_name: $p}}) "
+                f"WHERE b.file_path IS NOT NULL "
+                f"AND NOT b:{NodeLabel.NOTE} AND NOT b:{NodeLabel.DOC_SECTION} "
+                f"RETURN b.file_path AS fp, count(b) AS n, collect(b.uid)[0] AS uid",
+                {},
+            )
+            for entry in file_params:
+                matched = [(r["n"], r["uid"]) for r in paths if r["fp"].endswith(entry["to_name"])]
+                if sum(n for n, _ in matched) == 1:
+                    pairs.append({**entry, "to_uid": matched[0][1]})
+
+        created = 0
+        for into_base in (False, True):
+            group = [
+                {k: p[k] for k in ("from_uid", "to_uid", "link_type", "confidence")}
+                for p in pairs
+                if (p["to_uid"] in base_uids) is into_base
+            ]
+            if not group:
+                continue
+            rel = overlay_type(RelType.DOCUMENTS) if into_base else RelType.DOCUMENTS
+            view = ", view: $v" if into_base else ""
+            # The label test sits behind a WITH: Memgraph 3.15 plans `UNWIND .. MATCH (a {uid:
+            # r.x}) WHERE a:A OR a:B` so that it returns one row per distinct `a`, dropping
+            # every further row of a section that links two targets (measured: 1 of 2).
+            records = await self.execute(
+                f"UNWIND $rels AS r "
+                f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}) "
+                f"WITH r, a WHERE a:{NodeLabel.DOC_SECTION} OR a:{NodeLabel.NOTE} "
+                f"MATCH (b:{NodeLabel.ENTITY} {{uid: r.to_uid}}) "
+                f"MERGE (a)-[e:{rel} {{link_type: r.link_type, confidence: r.confidence{view}}}]->(b) "
+                f"RETURN count(e) AS cnt",
+                {"rels": group, "v": project_name},
+            )
+            created += records[0]["cnt"] if records else 0
+        return created
 
     async def _apply_full_schema(self) -> None:
         """Apply all constraints, indices, vector indices, and text indices.
