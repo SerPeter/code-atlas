@@ -107,6 +107,15 @@ _LANE: dict[str, str | bytes | None] = {
 }
 
 
+_NOTE_PATH = "wiki/inbox/n.md"
+
+
+def _note(link: str, *, supersedes: str = "none") -> str:
+    """A vault note linking to *link*. *supersedes* is a frontmatter-only relationship, on a line of
+    its own whatever it names, so changing it moves no line of the note."""
+    return f"---\nid: n\nkind: draft\nsupersedes: [{supersedes}]\n---\n\n# N\n\nSee [[{link}]].\n"
+
+
 @pytest.fixture
 async def world(tmp_path: Path, graph_client, event_bus) -> dict[str, Any]:
     return await _world(tmp_path, graph_client, event_bus, _BASE, _LANE)
@@ -155,6 +164,55 @@ class TestContentEpoch:
 
         assert await _epoch(graph_client, b) == before
         assert not overlay_behind(await graph_client.get_view_inputs(w))
+
+    async def test_a_no_op_base_reindex_with_a_vault_note_moves_no_epoch(self, tmp_path, graph_client, event_bus):
+        """C32 on a base with a vault note: a Note has no FILE_HASH_LABELS node, so no stored
+        rels_hash, and comparing against that None read every re-parse of it as a rels change."""
+        world = await _world(tmp_path, graph_client, event_bus, {**_BASE, _NOTE_PATH: _note("x")}, _LANE)
+        b, w = world["base"], world["own"]
+        rows = await graph_client.execute("MATCH (n:Note {project_name: $b}) RETURN count(n) AS c", {"b": b})
+        assert rows[0]["c"] == 1, "the control: the note is indexed"
+        before = await _epoch(graph_client, b)
+
+        await _index(world["base_settings"], graph_client, event_bus, full_reindex=True)
+
+        assert await _epoch(graph_client, b) == before
+        assert not overlay_behind(await graph_client.get_view_inputs(w))
+
+    async def test_a_note_s_relationship_only_edit_moves_the_epoch(self, tmp_path, graph_client, event_bus):
+        """The other side of the note comparison: ``supersedes`` is consumed into an edge and not
+        into the Note's content, so this edit changes the relationships alone -- and is seen."""
+        old = "---\nid: old\nkind: draft\n---\n\n# Old\n"
+        base = {**_BASE, _NOTE_PATH: _note("x"), "wiki/inbox/old.md": old}
+        world = await _world(tmp_path, graph_client, event_bus, base, _LANE)
+        b = world["base"]
+        before = await _epoch(graph_client, b)
+        commit(world["repo"], "note supersedes another", {_NOTE_PATH: _note("x", supersedes="old")})
+
+        await _index(world["base_settings"], graph_client, event_bus)
+
+        rows = await graph_client.execute(
+            "MATCH (:Note {project_name: $b})-[r:SUPERSEDES]->(:Note) RETURN count(r) AS c", {"b": b}
+        )
+        assert rows[0]["c"] == 1, "the control: the edit wrote an edge"
+        assert await _epoch(graph_client, b) != before
+
+    async def test_an_overlay_holding_a_changed_note_does_not_move_its_epoch_on_a_no_op_run(
+        self, tmp_path, graph_client, event_bus
+    ):
+        """An overlay re-parses a note it holds a copy of on every run (no gate covers a note), and
+        each of those runs moved its own epoch."""
+        world = await _world(
+            tmp_path, graph_client, event_bus, {**_BASE, _NOTE_PATH: _note("x")}, {**_LANE, _NOTE_PATH: _note("y")}
+        )
+        w = world["own"]
+        rows = await graph_client.execute("MATCH (n:Note {project_name: $w}) RETURN count(n) AS c", {"w": w})
+        assert rows[0]["c"] == 1, "the control: the overlay holds its own copy of the note"
+        before = await _epoch(graph_client, w)
+
+        await _index(world["settings"], graph_client, event_bus, full_reindex=True)
+
+        assert await _epoch(graph_client, w) == before
 
     async def test_a_line_shift_alone_moves_the_epoch(self, world, graph_client, event_bus):
         """R7: an edit that only moves an entity is still one a reader of the file sees."""

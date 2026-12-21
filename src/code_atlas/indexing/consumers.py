@@ -2174,6 +2174,20 @@ class ASTConsumer(TierConsumer):
                     # what was WRITTEN, detector rels included -- the pre-detector `rels_unchanged`
                     # never holds for a file with detector rels, so it would move the epoch on
                     # every no-op --full of any project with tests or overrides.
+                    #
+                    # A vault note has no FILE_HASH_LABELS node, so no stored rels_hash: compared
+                    # on that, every parse of one read as a rels change and moved the epoch. Its
+                    # Note carries the raw_hash of the bytes it was last written from instead --
+                    # the same evidence, since a note's relationships come from its bytes alone
+                    # (unless a detector added some this run). Read only when nothing else in
+                    # the group already moved the epoch.
+                    notes = {
+                        fp
+                        for fp, pfd in parsed_files.items()
+                        if stored_rels_hashes.get(fp) is None
+                        and fp not in det_rel_files
+                        and any(e.label is NodeLabel.NOTE for e in pfd.entities)
+                    }
                     observable = observable or any(
                         _observable_upsert(
                             r,
@@ -2182,8 +2196,20 @@ class ASTConsumer(TierConsumer):
                             gated=use_hash_gate,
                         )
                         for fp, r in results.items()
-                        if fp in parsed_files
+                        if fp in parsed_files and fp not in notes
                     )
+                    if notes and not observable:
+                        stored_raw = await self.graph.get_base_raw_hashes(project_name, sorted(notes))
+                        observable = any(
+                            _observable_upsert(
+                                r,
+                                parsed_files[fp],
+                                rels_changed=stored_raw.get(fp) != new_raw_hashes.get(fp),
+                                gated=use_hash_gate,
+                            )
+                            for fp, r in results.items()
+                            if fp in notes
+                        )
 
                     # 5. Accumulate stats + entity refs from per-file results
                     for fp, pfd in parsed_files.items():
