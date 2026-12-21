@@ -6,7 +6,9 @@
 # --- Untyped relationship patterns -------------------------------------------------------
 # An untyped pattern matches OVL_ edges too. Each one below is either correct that way or
 # has a planned fix (map_untyped U1-U7); when the fix changes the pattern text, the entry
-# goes stale and must be rewritten alongside it.
+# goes stale and must be rewritten alongside it. `requires` (one clause or a list) makes
+# an entry an enforced fix rather than a waiver: each clause must appear, whitespace
+# normalised, in the query string the pattern sits in.
 
 [[untyped]]
 file = "graph/client.py"
@@ -24,25 +26,37 @@ reason = "Reference-count GC of the reference-counted labels, global by design. 
 file = "graph/client.py"
 function = "GraphClient._batch_delete_entities"
 pattern = "(other)-[r]->(n)"
-reason = "Zombie check: any foreign inbound edge preserves the node. Plan D7 adds NOT type(r) STARTS WITH 'OVL_' so an overlay edge keeps no node alive in either direction (U3, T5)."
+requires = "AND NOT type(r) STARTS WITH 'OVL_'"
+reason = "Zombie check: a foreign inbound plain edge preserves the node; an overlay edge keeps no node alive in either direction, so neither a base fn a worktree calls nor a worktree twin reached by a retarget survives as a zombie (plan D7, U3, T5)."
 
 [[untyped]]
 file = "graph/client.py"
 function = "GraphClient._batch_delete_entities"
 pattern = "(n)-[out]->()"
-reason = "A preserved node loses every outgoing edge, OVL_ retargets included: its source is gone, so are its calls (U4; decision pending with U5/U6)."
+requires = "WHERE NOT type(out) STARTS WITH 'OVL_' OR out.view = n.project_name"
+reason = "A preserved node loses the outgoing edges its own project owns: every plain one, and an OVL_ one only of its own view. A base deletion never strips a worktree's retarget out of a base caller; the worktree's catch-up does (plan D6, U4)."
 
 [[untyped]]
 file = "graph/client.py"
 function = "GraphClient._recreate_batch_relationships"
 pattern = "(n {project_name: $p})-[r]->(m)"
-reason = "Per-file rewrite deletes every outgoing edge of re-parsed nodes; this is how B's flush drops stale retargets (ADR Decision 4). DEFINES/DOCUMENTS exemptions must gain their OVL_ twins (U5, G4)."
+requires = [
+    "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p)",
+    "type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}']",
+    "type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation'",
+]
+reason = "Per-file rewrite deletes the outgoing edges of re-parsed nodes. An OVL_ edge goes only in the rewrite of the project whose view it is, so a base flush never deletes a worktree's edge (plan D6/C22); the cross-file DEFINES and citation DOCUMENTS carve-outs cover their OVL_ twins (U5, G4)."
 
 [[untyped]]
 file = "graph/client.py"
 function = "GraphClient._recreate_file_relationships"
 pattern = "(n {project_name: $p, file_path: $f})-[r]->(m)"
-reason = "Single-file twin of _recreate_batch_relationships; same contract and same pending exemptions (U6, G4)."
+requires = [
+    "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p)",
+    "type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}']",
+    "type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation'",
+]
+reason = "Single-file twin of _recreate_batch_relationships; same contract, same clauses (U6, G4)."
 
 [[untyped]]
 file = "server/analysis.py"
@@ -65,6 +79,7 @@ functions = [
     "GraphClient._migrate_v20_drop_external_nodes",
     "GraphClient._set_schema_version",
     "GraphClient._discard_unindexable_vectors",
+    "GraphClient.delete_overlay_package",
 ]
 
 # --- Physical / global reads (plan C17) --------------------------------------------------

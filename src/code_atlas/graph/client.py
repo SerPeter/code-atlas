@@ -64,6 +64,7 @@ from code_atlas.schema import (
     generate_text_index_ddl,
     generate_unique_constraint_ddl,
     generate_vector_index_ddl,
+    overlay_type,
     primary_label_expr,
     resource_file_uid,
     view_type_is,
@@ -79,7 +80,7 @@ if TYPE_CHECKING:
 
     from neo4j import AsyncDriver
 
-    from code_atlas.graph.protocol import View
+    from code_atlas.graph.protocol import OverlayContext, View
     from code_atlas.parsing.ast import ParsedEntity, ParsedRelationship
     from code_atlas.parsing.detectors import PropertyEnrichment
     from code_atlas.schema import VectorIndexSpec
@@ -2218,6 +2219,10 @@ class GraphClient:
         self._embeddings_enabled = settings.embeddings.enabled
         self._query_timeout_s = mg.query_timeout_s
         self._write_timeout_s = mg.write_timeout_s
+        # Projects being written as overlays, and what they overlay (ADR-0057, plan D8):
+        # instance state, filled by whoever is writing them -- the orchestrator from its
+        # eligibility verdict, the AST consumer from each batch's read of the Project node.
+        self._overlays: dict[str, OverlayContext] = {}
 
     @property
     def dimension(self) -> int:
@@ -2861,14 +2866,23 @@ class GraphClient:
         self,
         project_name: str,
         packages: list[tuple[str, str, str]],
+        *,
+        shadowed: Collection[str] = (),
     ) -> None:
         """Create/update Package nodes and CONTAINS edges in two batched queries.
 
         Each tuple is ``(qualified_name, name, file_path)``.  Parent UIDs are
         derived from the dotted *qualified_name* prefix; top-level packages
         point to the Project node.
+
+        A project with an overlay context goes through :meth:`_merge_overlay_packages`
+        instead, with *shadowed* the ``__init__.py`` paths whose content differs from its
+        base's.
         """
         if not packages:
+            return
+        if (ctx := self._overlays.get(project_name)) is not None:
+            await self._merge_overlay_packages(project_name, ctx, packages, set(shadowed))
             return
 
         params = []
@@ -2900,6 +2914,146 @@ class GraphClient:
             f"MERGE (parent)-[:{RelType.CONTAINS}]->(child)",
             {"pkgs": params},
         )
+
+    async def _merge_overlay_packages(
+        self,
+        project_name: str,
+        ctx: OverlayContext,
+        packages: list[tuple[str, str, str]],
+        shadowed: set[str],
+    ) -> None:
+        """An overlay's package hierarchy (ADR-0057 Hook B, plan PR7/C1): minted only where it differs.
+
+        - A package is minted in the overlay only where the base lacks its qualified name or
+          its ``__init__.py`` is in *shadowed*; everywhere else the overlay reads the base's.
+        - A minted package whose parent the base holds and the overlay did not mint hangs off
+          the base's parent by ``OVL_CONTAINS {view}``; under a parent it minted, or at the top
+          (its own Project node), by plain CONTAINS, as in a full index.
+        - A minted twin of a base package reaches the base's children it did not replace by
+          ``OVL_CONTAINS {view}`` (plan C1), so they stay under it in the overlay's view.
+
+        The overlay's package-to-package ``OVL_CONTAINS`` edges are rebuilt on every call, so
+        one that no longer applies does not outlive the reason it was written for.
+        """
+        base = ctx.base
+        rows = await self.execute(
+            f"MATCH (p:{NodeLabel.PACKAGE} {{project_name: $b}}) RETURN p.qualified_name AS qn",
+            {"b": base},
+        )
+        base_qns = {r["qn"] for r in rows}
+        own = [(qn, name, fp) for qn, name, fp in packages if qn not in base_qns or fp in shadowed]
+        own_qns = {qn for qn, _, _ in own}
+        minted: list[dict[str, Any]] = []
+        bridges: list[dict[str, str]] = []
+        for qn, name, fp in own:
+            uid = f"{project_name}:{qn}"
+            parent_qn = qn.rsplit(".", 1)[0] if "." in qn else None
+            parent_uid: str | None
+            if parent_qn is not None and parent_qn in base_qns and parent_qn not in own_qns:
+                bridges.append({"from": f"{base}:{parent_qn}", "to": uid})
+                parent_uid = None  # held by the bridge instead
+            else:
+                parent_uid = f"{project_name}:{parent_qn}" if parent_qn else project_name
+            minted.append(
+                {
+                    "uid": uid,
+                    "project_name": project_name,
+                    "name": name,
+                    "qualified_name": qn,
+                    "file_path": fp,
+                    "parent_uid": parent_uid,
+                }
+            )
+
+        twins = [{"base": f"{base}:{qn}", "own": f"{project_name}:{qn}"} for qn in own_qns & base_qns]
+        if twins:
+            children = await self.execute(
+                f"UNWIND $twins AS t MATCH (p:{NodeLabel.PACKAGE} {{uid: t.base}})-[:{RelType.CONTAINS}]->(c) "
+                "RETURN t.own AS own, c.uid AS uid, c.qualified_name AS qn, c.file_path AS fp, labels(c) AS labels",
+                {"twins": twins},
+            )
+            bridges += [
+                {"from": c["own"], "to": c["uid"]}
+                for c in children
+                if {NodeLabel.PACKAGE, NodeLabel.MODULE} & set(c["labels"])
+                and c["qn"] not in own_qns
+                and c["fp"] not in shadowed
+            ]
+
+        if minted:
+            await self.execute_write(
+                f"UNWIND $pkgs AS p "
+                f"MERGE (n:{NodeLabel.PACKAGE}:{NodeLabel.ENTITY} {{uid: p.uid}}) "
+                f"SET n.project_name = p.project_name, n.name = p.name, "
+                f"n.qualified_name = p.qualified_name, n.file_path = p.file_path",
+                {"pkgs": minted},
+            )
+            await self.execute_write(
+                f"UNWIND $pkgs AS p "
+                f"MATCH (parent:{NodeLabel.ENTITY} {{uid: p.parent_uid}}), (child:{NodeLabel.ENTITY} {{uid: p.uid}}) "
+                f"MERGE (parent)-[:{RelType.CONTAINS}]->(child)",
+                {"pkgs": [p for p in minted if p["parent_uid"] is not None]},
+            )
+        ovl_contains = overlay_type(RelType.CONTAINS)
+        own_pkg, any_pkg = f"(:{NodeLabel.PACKAGE} {{project_name: $v}})", f"(:{NodeLabel.PACKAGE})"
+        # Each delete is anchored on the overlay's own packages, so it seeks an index.
+        for pattern in (
+            f"{own_pkg}-[r:{ovl_contains} {{view: $v}}]->{any_pkg}",
+            f"{any_pkg}-[r:{ovl_contains} {{view: $v}}]->{own_pkg}",
+        ):
+            await self.execute_write(f"MATCH {pattern} DELETE r", {"v": project_name})
+        if bridges:
+            await self.execute_write(
+                f"UNWIND $edges AS e "
+                f"MATCH (a:{NodeLabel.ENTITY} {{uid: e.from}}), (b:{NodeLabel.ENTITY} {{uid: e.to}}) "
+                f"MERGE (a)-[:{ovl_contains} {{view: $v}}]->(b)",
+                {"edges": bridges, "v": project_name},
+            )
+
+    async def delete_overlay_package(self, project: str, file_path: str) -> None:
+        """Remove *project*'s Package twin of *file_path*, an ``__init__.py`` reverted to its base's
+        content (ADR-0057, plan PR7). Its overlay is reading the base's package again, so the twin
+        is a duplicate; ``delete_file_entities`` keeps a Package on purpose, which is right for a
+        full project and wrong here. Its ``OVL_CONTAINS`` edges go with it."""
+        await self.execute_write(
+            f"MATCH (n:{NodeLabel.PACKAGE} {{project_name: $p, file_path: $f}}) DETACH DELETE n",
+            {"p": project, "f": file_path},
+        )
+
+    def set_overlay(self, project: str, ctx: OverlayContext | None) -> None:
+        """Register *project* as an overlay written with *ctx*, or with None as not one (plan D8)."""
+        if ctx is None:
+            self._overlays.pop(project, None)
+        else:
+            self._overlays[project] = ctx
+
+    async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]:
+        """*base*'s shadow keys (ADR-0057): ``{file_path: raw_hash}`` from its file-level nodes and
+        notes, for *paths* or -- with None -- for every file it holds, which doubles as its path
+        list. A path the base lacks is absent; one it holds without a ``raw_hash`` yet maps to
+        None, which an overlay reads as "differs".
+
+        One statement per label, the label inline -- see ``_get_batch_file_prop``.
+        """
+        if paths is not None and not paths:
+            return {}
+        out: dict[str, str | None] = {}
+        for label in (*FILE_HASH_LABELS, NodeLabel.NOTE):
+            if paths is None:
+                query = (
+                    f"MATCH (n:{label} {{project_name: $b}}) WHERE n.file_path IS NOT NULL "
+                    "RETURN n.file_path AS fp, n.raw_hash AS raw"
+                )
+            else:
+                query = (
+                    f"UNWIND $fps AS fp MATCH (n:{label} {{project_name: $b, file_path: fp}}) "
+                    "RETURN n.file_path AS fp, n.raw_hash AS raw"
+                )
+            for r in await self.execute(query, {"b": base, "fps": list(paths or ())}):
+                # A later label's null never erases an earlier one's hash (one file, two nodes).
+                if r["raw"] is not None or out.get(r["fp"]) is None:
+                    out[r["fp"]] = r["raw"]
+        return out
 
     async def delete_project_data(self, project_name: str) -> None:
         """Delete all nodes belonging to a project, in batches of :data:`DELETE_BATCH_SIZE`.
@@ -3007,14 +3161,14 @@ class GraphClient:
         """*project*'s overlay state and its base's epochs, in one read -- what an overlay View
         is built from (ADR-0057, plan D10/D11). None when *project* is unknown.
 
-        Keys: ``mode``, ``base_project``, ``shadow_paths`` (a list, never null),
+        Keys: ``mode``, ``mode_reason``, ``base_project``, ``shadow_paths`` (a list, never null),
         ``overlay_generation``, ``base_epoch_seen``, ``base_generation_seen``, and the base's
         ``base_content_epoch`` / ``base_generation`` (null without a base).
         """
         records = await self.execute(
             f"MATCH (w:{NodeLabel.PROJECT} {{uid: $uid}}) "
             f"OPTIONAL MATCH (b:{NodeLabel.PROJECT}) WHERE b.uid = w.base_project "
-            "RETURN w.mode AS mode, w.base_project AS base_project, "
+            "RETURN w.mode AS mode, w.mode_reason AS mode_reason, w.base_project AS base_project, "
             "coalesce(w.shadow_paths, []) AS shadow_paths, w.overlay_generation AS overlay_generation, "
             "w.base_epoch_seen AS base_epoch_seen, w.base_generation_seen AS base_generation_seen, "
             "b.content_epoch AS base_content_epoch, b.base_generation AS base_generation",
@@ -3989,9 +4143,12 @@ class GraphClient:
             # Revoke phase, scoped to the citing files being reparsed. Runs
             # before the MERGE below (and before the early return for an empty
             # payload) so a file whose last citation was deleted still clears.
+            # An OVL_DOCUMENTS citation goes only when it is this project's own
+            # (ADR-0057, plan D6): a base revoke never touches a worktree's citation.
             await self.execute_write(
-                f"MATCH (entity {{project_name: $p}})<-[r:{RelType.DOCUMENTS} {{link_type: 'citation'}}]-() "
-                "WHERE entity.file_path IN $fps DELETE r",
+                f"MATCH (entity {{project_name: $p}})<-[r:{RelType.DOCUMENTS}|OVL_{RelType.DOCUMENTS} "
+                "{link_type: 'citation'}]-() "
+                f"WHERE entity.file_path IN $fps AND (type(r) = '{RelType.DOCUMENTS}' OR r.view = $p) DELETE r",
                 {"p": project_name, "fps": list(file_paths)},
             )
 
@@ -4483,10 +4640,14 @@ class GraphClient:
         # for these members first. The file-scoped rel delete preserves
         # cross-file DEFINES edges (see _recreate_file_relationships), so a
         # stale type edge would otherwise linger next to the new resolution.
+        # An OVL_DEFINES goes only when it is this project's own (ADR-0057, plan D6): a
+        # base re-resolving its member leaves a worktree TypeDef's edge into it alone.
         await self.execute_write(
-            f"UNWIND $uids AS uid MATCH (a)-[r:{RelType.DEFINES}]->(b:{NodeLabel.ENTITY} {{uid: uid}}) "
-            f"WHERE a:{NodeLabel.TYPE_DEF} OR a:{NodeLabel.MODULE} DELETE r",
-            {"uids": sorted({rel.to_name for rel in member_rels})},
+            f"UNWIND $uids AS uid MATCH (a)-[r:{RelType.DEFINES}|OVL_{RelType.DEFINES}]->"
+            f"(b:{NodeLabel.ENTITY} {{uid: uid}}) "
+            f"WHERE (a:{NodeLabel.TYPE_DEF} OR a:{NodeLabel.MODULE}) "
+            f"AND (type(r) = '{RelType.DEFINES}' OR r.view = $p) DELETE r",
+            {"uids": sorted({rel.to_name for rel in member_rels}), "p": project_name},
         )
 
         if type_edges:
@@ -8165,6 +8326,14 @@ class GraphClient:
         file's next parse re-runs ``resolve_citations`` — so an inbound
         citation from some ADR must not keep a genuinely deleted function
         alive as a zombie.
+
+        Overlay edges (``OVL_*``, ADR-0057) keep nothing alive, in either
+        direction: a base function a worktree still calls is deleted, not left
+        as a zombie in main's view, and a worktree twin reached only by a
+        retarget goes too (plan D7). A preserved node loses only the outgoing
+        edges its own project owns -- every plain one, and an ``OVL_`` one only
+        when its ``view`` is that project -- so a base deletion never strips a
+        worktree's retarget out of a base caller (plan D6).
         """
         # Pass 1: read which uids have a foreign inbound edge, across all
         # labels, before any writes — so an earlier label's delete in this
@@ -8188,6 +8357,7 @@ class GraphClient:
                 "MATCH (other)-[r]->(n) WHERE (other.file_path IS NULL OR other.file_path <> n.file_path) "
                 f"AND NOT type(r) = '{RelType.DEFINES}' "
                 f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type IN ['anchor', 'citation']) "
+                "AND NOT type(r) STARTS WITH 'OVL_' "
                 "AND NOT other.uid IN $all_uids "
                 "RETURN DISTINCT uid",
                 {"uids": uids, "all_uids": all_uids},
@@ -8218,7 +8388,8 @@ class GraphClient:
                 continue
             match_n = f"MATCH (n:{label} {{uid: uid}})" if label else f"MATCH (n:{NodeLabel.ENTITY} {{uid: uid}})"
             await self.execute_write(
-                f"UNWIND $uids AS uid {match_n} OPTIONAL MATCH (n)-[out]->() DELETE out",
+                f"UNWIND $uids AS uid {match_n} OPTIONAL MATCH (n)-[out]->() "
+                "WHERE NOT type(out) STARTS WITH 'OVL_' OR out.view = n.project_name DELETE out",
                 {"uids": uids},
             )
 
@@ -8242,13 +8413,18 @@ class GraphClient:
         # which is also what deletes them, in its own file_paths-scoped revoke
         # pass, since they are inbound to the citing file and this query only
         # ever sweeps outbound edges.
+        # Overlay edges (ADR-0057) are rewritten only by the project whose view they are:
+        # a base re-parse never deletes a worktree's edge out of a base node (plan D6), and
+        # a worktree's own rewrite keeps its OVL_ twins of both carve-outs (C22).
         delete_fps = [fp for fp in file_rels if fp not in new_file_paths]
         if delete_fps:
             await self.execute_write(
                 f"MATCH (n {{project_name: $p}})-[r]->(m) "
                 f"WHERE n.file_path IN $fps AND NOT n:{NodeLabel.PACKAGE} AND NOT n:{NodeLabel.PROJECT} "
-                f"AND NOT (type(r) = '{RelType.DEFINES}' AND coalesce(m.file_path, n.file_path) <> n.file_path) "
-                f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type = 'citation') "
+                "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p) "
+                f"AND NOT (type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}'] "
+                "AND coalesce(m.file_path, n.file_path) <> n.file_path) "
+                f"AND NOT (type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation') "
                 f"DELETE r",
                 {"p": project_name, "fps": delete_fps},
             )
@@ -8277,13 +8453,20 @@ class GraphClient:
         ``resolve_citations``'s own ``file_paths``-scoped pass, which is the
         only phase that can see them: they run INTO the citing file's entities,
         and this query only deletes edges running out of them.
+
+        An ``OVL_`` edge is deleted only by the project whose view it is, with the
+        same two carve-outs for its ``OVL_DEFINES``/``OVL_DOCUMENTS`` forms (ADR-0057,
+        plan D6/C22), exactly as ``_recreate_batch_relationships``.
         """
         if not skip_delete:
             await self.execute_write(
                 f"MATCH (n {{project_name: $p, file_path: $f}})-[r]->(m) "
                 f"WHERE NOT n:{NodeLabel.PACKAGE} AND NOT n:{NodeLabel.PROJECT} "
-                f"AND NOT (type(r) = '{RelType.DEFINES}' AND coalesce(m.file_path, $f) <> $f) "
-                f"AND NOT (type(r) = '{RelType.DOCUMENTS}' AND r.link_type = 'citation') DELETE r",
+                "AND (NOT type(r) STARTS WITH 'OVL_' OR r.view = $p) "
+                f"AND NOT (type(r) IN ['{RelType.DEFINES}', 'OVL_{RelType.DEFINES}'] "
+                "AND coalesce(m.file_path, $f) <> $f) "
+                f"AND NOT (type(r) IN ['{RelType.DOCUMENTS}', 'OVL_{RelType.DOCUMENTS}'] AND r.link_type = 'citation') "
+                "DELETE r",
                 {"p": project_name, "f": file_path},
             )
         await self._create_relationships(project_name, relationships)
@@ -8328,6 +8511,8 @@ class GraphClient:
                 f"MERGE (a)-[e:{rel_type}]->(b) SET e += r.props",
                 {"rels": rel_params},
             )
+        if (ctx := self._overlays.get(project_name)) is not None:
+            await self._link_overlay_notes(project_name, ctx, [r for r in uid_rels if r.rel_type == RelType.LINKS_TO])
 
         # Name-matched rels. INHERITS and DOCUMENTS are deliberately absent — see
         # _POST_BATCH_REL_TYPES.
@@ -8346,6 +8531,41 @@ class GraphClient:
                 f"CREATE (a)-[:{name_rel_type}]->(b)",
                 {"rels": params},
             )
+
+    async def _link_overlay_notes(
+        self, project_name: str, ctx: OverlayContext, links: list[ParsedRelationship]
+    ) -> None:
+        """An overlay note's wikilink to a note it left unchanged (ADR-0057, plan C27).
+
+        The parser addresses the target in the overlay's own project (``W:note:y``), and that
+        node exists only when the overlay changed ``y`` too. Otherwise the target is the base's
+        ``B:note:y``, reached by ``OVL_LINKS_TO {view}`` -- never by a plain LINKS_TO, which
+        would put an overlay edge into the base's own view -- and only while ``y``'s file is not
+        in the overlay's shadow set (a note the overlay deleted has nothing to link to). The
+        overlay's own twin, when it exists, already took the plain edge above.
+        """
+        prefix = f"{project_name}:"
+        rels = [
+            {
+                "from_uid": r.from_qualified_name,
+                "own_uid": r.to_name,
+                "base_uid": f"{ctx.base}:{r.to_name.removeprefix(prefix)}",
+                "props": r.properties or {},
+            }
+            for r in links
+            if r.to_name.startswith(prefix)
+        ]
+        if not rels:
+            return
+        inputs = await self.get_view_inputs(project_name)
+        await self.execute_write(
+            f"UNWIND $rels AS r "
+            f"MATCH (a:{NodeLabel.ENTITY} {{uid: r.from_uid}}), (b:{NodeLabel.ENTITY} {{uid: r.base_uid}}) "
+            f"OPTIONAL MATCH (own:{NodeLabel.ENTITY} {{uid: r.own_uid}}) "
+            "WITH a, b, r, own WHERE own IS NULL AND NOT coalesce(b.file_path, '') IN $shadow "
+            f"MERGE (a)-[e:{overlay_type(RelType.LINKS_TO)} {{view: $v}}]->(b) SET e += r.props",
+            {"rels": rels, "v": project_name, "shadow": list((inputs or {}).get("shadow_paths") or [])},
+        )
 
     async def resolve_doc_links(self, project_name: str, doc_rels: list[ParsedRelationship]) -> None:
         """Create DOCUMENTS edges via batched name/path matching.

@@ -37,8 +37,9 @@ from code_atlas.events import (
     Topic,
     hold_indexer_lease,
 )
+from code_atlas.graph.protocol import OverlayContext
 from code_atlas.hooks import main_checkout
-from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, BatchPolicy, EmbedConsumer
+from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, BatchPolicy, EmbedConsumer, _compute_raw_hash
 from code_atlas.indexing.stubs import read_package_stubs
 from code_atlas.parsing.ast import get_language_for_file
 from code_atlas.parsing.languages.python import module_qualified_name
@@ -1891,9 +1892,18 @@ def _parse_dependency_versions(project_root: Path) -> dict[str, str]:
 
 
 async def _create_package_hierarchy(
-    graph: GraphClient, project_name: str, project_root: Path, *, exclude_dirs: list[str] | None = None
+    graph: GraphClient,
+    project_name: str,
+    project_root: Path,
+    *,
+    exclude_dirs: list[str] | None = None,
+    shadowed: Collection[str] | None = None,
 ) -> int:
-    """Create Project + Package nodes and CONTAINS edges. Returns package count."""
+    """Create Project + Package nodes and CONTAINS edges. Returns package count.
+
+    *shadowed* is given for an overlay only (ADR-0057 Hook B): the paths it hides in its base,
+    so its packages are minted only where they differ (``GraphClient.merge_package_batch``).
+    """
     # root_path enables absolute-path anchor resolution for the knowledge vault
     # (a note's anchors: entry can point at a file by absolute path).
     paths = {"root_path": str(project_root.resolve()).replace("\\", "/")}
@@ -1904,7 +1914,10 @@ async def _create_package_hierarchy(
     await graph.merge_project_node(project_name, **paths)
     packages = _detect_packages(project_root, exclude_dirs=exclude_dirs)
     batch = [(qn, qn.rsplit(".", 1)[-1], f"{rel_path}/__init__.py") for qn, rel_path in packages]
-    await graph.merge_package_batch(project_name, batch)
+    if shadowed is None:
+        await graph.merge_package_batch(project_name, batch)
+    else:
+        await graph.merge_package_batch(project_name, batch, shadowed=shadowed)
     return len(packages)
 
 
@@ -2463,6 +2476,183 @@ async def _reconcile_full_deletions(
     return _DeltaDecision("full", decision.files_added, decision.files_modified, stale)
 
 
+@dataclass(frozen=True, slots=True)
+class OverlayDiff:
+    """A checkout's files against its base's (ADR-0057 §3.2), by content and never by git."""
+
+    overlay: frozenset[str]  # differ from the base's copy, or the base has none: stored in the overlay
+    tombstones: frozenset[str]  # the base's files this checkout lacks -- deleted, renamed away, or out of its scope
+    unchanged: frozenset[str]  # equal to the base's copy: read from the base
+
+
+async def classify_overlay(
+    graph: GraphClient, base: str, project_root: Path, files: Collection[str], *, key: str
+) -> OverlayDiff:
+    """Diff *files* (under *project_root*) against *base* by ``raw_hash`` (ADR-0057 §3.2).
+
+    One read of the base -- its every file's ``raw_hash``, which is also its path list -- and
+    one pass over this checkout's bytes, which is I/O only. A rename is a tombstone plus an
+    add, as ``--no-renames`` would show it. A file that cannot be read, or that the base holds
+    without a ``raw_hash`` yet, counts as differing: the AST stage then defers or parses it,
+    which can only store too much, never hide the base's copy behind nothing.
+    """
+    base_raw = await graph.get_base_raw_hashes(base)
+
+    def _hash_files() -> dict[str, str]:
+        hashes: dict[str, str] = {}
+        for fp in files:
+            try:
+                hashes[fp] = _compute_raw_hash((project_root / fp).read_bytes(), key)
+            except OSError:
+                continue
+        return hashes
+
+    own = await asyncio.to_thread(_hash_files)
+    unchanged = {fp for fp, raw in own.items() if base_raw.get(fp) == raw}
+    return OverlayDiff(
+        overlay=frozenset(set(files) - unchanged),
+        tombstones=frozenset(base_raw.keys() - set(files)),
+        unchanged=frozenset(unchanged),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _OverlayPlan:
+    """What an overlay run publishes, and what it recorded before publishing."""
+
+    decision: _DeltaDecision
+    packages: int
+    # The base's epochs this run diffed against, stored as ``base_epoch_seen`` /
+    # ``base_generation_seen`` once the run drains (what ``_base_staleness`` compares).
+    seen: dict[str, Any]
+
+
+async def _prepare_overlay(
+    settings: AtlasSettings,
+    graph: GraphClient,
+    project_name: str,
+    project_root: Path,
+    files: list[str],
+    *,
+    base: str,
+    reason: str,
+    exclude_package_dirs: list[str] | None = None,
+    scope_paths: list[str] | None = None,
+) -> _OverlayPlan:
+    """Diff an overlay checkout against *base*, record its state, and decide what to publish.
+
+    Replaces the delta decision and the package hierarchy for an overlay, and leaves both
+    untouched for every full project (ADR-0057, plan PR7):
+
+    - **What it holds.** The overlay's own copy of a path is held for every path in its shadow
+      set or with its own nodes. A project indexed in full before becomes an overlay by being
+      rebuilt (plan D19): a full copy of every unchanged file would duplicate the base's.
+    - **What is published,** every run, by content: each differing file (the AST stage's gate
+      skips one whose stored copy is current), each held file now equal to the base again (a
+      revert, which the AST stage carries out), and each held file this checkout lost. A file
+      equal to the base and not held is not published at all, which is what keeps a run small.
+    - **The shadow set written now** keeps what is held (the AST stage removes a revert, in its
+      required order) and adds every tombstone. Never a differing file: that enters the set
+      only after the AST stage has upserted its nodes (a duplicate window, never a hole).
+    - **An empty scan** that git does not corroborate publishes and records nothing, exactly as
+      ``_decide_empty_scan_deletion`` refuses to read a transient scan failure as a wipe: here it
+      would hide every base file in the overlay's view.
+    - **A scoped run** (*scope_paths*: --scope or a configured ``[scope] paths``, relative to
+      *project_root*) decides only inside its scope: a base file outside it is not a tombstone
+      and a held file outside it is not lost, or one scoped run would hide most of the base
+      behind nothing. Every caller whose scan is narrowed passes the paths it narrowed by.
+    """
+    graph.set_overlay(project_name, OverlayContext(base))
+    inputs = await graph.get_view_inputs(project_name)
+    held_paths = await graph.get_project_file_paths(project_name) if inputs is not None else set()
+    if inputs is not None and inputs.get("mode") != "overlay" and held_paths:
+        logger.warning(
+            "'{}' was indexed in full; rebuilding it as an overlay on '{}' ({} file(s) held)",
+            project_name,
+            base,
+            len(held_paths),
+        )
+        if scope_paths:
+            logger.warning(
+                "Scoped run on '{}': its full copy is removed but only {} is re-indexed; files outside it "
+                "show base '{}' until an unscoped index run",
+                project_name,
+                ", ".join(scope_paths),
+                base,
+            )
+        await graph.delete_project_data(project_name)
+        inputs, held_paths = None, set()
+    old_shadow = set(inputs["shadow_paths"]) if inputs is not None and inputs.get("mode") == "overlay" else set()
+
+    if not files:
+        tracked = await asyncio.to_thread(_git_tracked_files, project_root)
+        if tracked is None or tracked:
+            logger.warning(
+                "Scan of '{}' found zero indexable files; not reading that as every file of base '{}' "
+                "deleted in '{}' (not corroborated by git)",
+                project_root,
+                base,
+                project_name,
+            )
+            packages = await _create_package_hierarchy(
+                graph, project_name, project_root, exclude_dirs=exclude_package_dirs, shadowed=old_shadow
+            )
+            return _OverlayPlan(_DeltaDecision("delta", set(), set(), set()), packages, {})
+
+    (base_node,) = [r["n"] for r in await graph.get_project_status(base)] or [{}]
+    seen = {"base_epoch_seen": base_node.get("content_epoch"), "base_generation_seen": base_node.get("base_generation")}
+    diff = await classify_overlay(graph, base, project_root, files, key=extraction_key(settings))
+    # A --scope run scanned a subset, so a path outside it proves nothing: not lost by this
+    # checkout (no tombstone, no deletion), and its shadow entry stays as it was.
+    prefixes = [p.replace("\\", "/").rstrip("/") for p in scope_paths or ()]
+
+    def in_run(path: str) -> bool:
+        return not prefixes or _matches_any_prefix(path, prefixes)
+
+    tombstones = {p for p in diff.tombstones if in_run(p)}
+    held = old_shadow | held_paths
+    on_disk = set(files)
+    decision = _DeltaDecision(
+        "delta",
+        files_added=set(diff.overlay - held),
+        files_modified=set(diff.overlay & held) | set(diff.unchanged & held),
+        files_deleted={p for p in held_paths - on_disk if in_run(p)},
+    )
+    shadow = {p for p in old_shadow if p in on_disk or p in held_paths or not in_run(p)} | tombstones
+
+    packages = await _create_package_hierarchy(
+        graph,
+        project_name,
+        project_root,
+        exclude_dirs=exclude_package_dirs,
+        shadowed=diff.overlay | tombstones | {p for p in old_shadow if not in_run(p)},
+    )
+    # After the hierarchy, which creates the Project node this is written on, and before
+    # anything is published: the AST stage reads the mode and the base from it (plan C5).
+    await graph.set_overlay_state(
+        project_name, mode="overlay", mode_reason=reason, base_project=base, shadow_paths=sorted(shadow)
+    )
+    logger.debug(
+        "Overlay '{}' on '{}': {} differing, {} tombstone(s), {} unchanged; publishing {}",
+        project_name,
+        base,
+        len(diff.overlay),
+        len(diff.tombstones),
+        len(diff.unchanged),
+        len(decision.files_added) + len(decision.files_modified) + len(decision.files_deleted),
+    )
+    return _OverlayPlan(decision, packages, seen)
+
+
+def _waiting(eligibility: Eligibility, project_name: str, files: int, started: float) -> IndexResult:
+    """A run that indexes nothing because its base is being rebuilt (plan D12): the checkout
+    stays as it was, and stale, until a run finds the base drained."""
+    logger.info("Not indexing '{}' this run: {}", project_name, eligibility.reason)
+    return IndexResult(
+        files_scanned=files, files_published=0, entities_total=0, duration_s=time.monotonic() - started, mode="wait"
+    )
+
+
 def _record_index_metrics(span: Any, mode: str, files: int, entities: int, duration: float) -> None:
     """Record OTel span attributes and metrics for an indexing run."""
     if span is not None:
@@ -2658,15 +2848,36 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
 
     # 3. Decide overlay vs. full (ADR-0057), then full vs. delta mode
     eligibility = await overlay_eligibility(graph, settings)
-    _require_full(eligibility)
-    if full_reindex or reset:
-        decision = _DeltaDecision("full", set(), set(), set())
+    if eligibility.mode == "wait":
+        return _waiting(eligibility, project_name, len(files), start)
+    overlay: _OverlayPlan | None = None
+    if eligibility.mode == "overlay" and eligibility.base is not None:
+        # An overlay decides by content against its base, and builds its own package
+        # hierarchy (Hook B); steps 3 and 4 below are the full project's.
+        overlay = await _prepare_overlay(
+            settings,
+            graph,
+            project_name,
+            project_root,
+            files,
+            base=eligibility.base,
+            reason=eligibility.reason,
+            # The scan above narrowed by these: --scope, else [scope] paths (FileScope's fallback).
+            scope_paths=settings.scope.paths if scope_paths is None else scope_paths,
+        )
+        decision, pkg_count = overlay.decision, overlay.packages
     else:
-        decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
-    decision = await _reconcile_full_deletions(graph, project_name, files, decision, enabled=full_reindex and not reset)
+        graph.set_overlay(project_name, None)
+        if full_reindex or reset:
+            decision = _DeltaDecision("full", set(), set(), set())
+        else:
+            decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
+        decision = await _reconcile_full_deletions(
+            graph, project_name, files, decision, enabled=full_reindex and not reset
+        )
 
-    # 4. Create Project + Package hierarchy
-    pkg_count = await _create_package_hierarchy(graph, project_name, project_root)
+        # 4. Create Project + Package hierarchy
+        pkg_count = await _create_package_hierarchy(graph, project_name, project_root)
     logger.debug("Created {} package node(s)", pkg_count)
 
     # 5. Sort files for optimal resolution order (deep modules before __init__.py)
@@ -2713,8 +2924,10 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
     if provenance:
         logger.debug("External package provenance for {}: {}", project_name, provenance)
 
-    # 7b. Read the public entrypoints of the external packages that resolve here.
-    await _index_external_stubs(settings, graph, project_name)
+    # 7b. Read the public entrypoints of the external packages that resolve here. Not for an
+    # overlay: its base already holds them, and the stub pass reads every project's packages.
+    if overlay is None:
+        await _index_external_stubs(settings, graph, project_name)
 
     # 8. Update Project metadata
     entity_count = await graph.count_entities(project_name)
@@ -2740,6 +2953,10 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
     # --scope run enumerates a subset only, so it proves nothing about the rest.
     if drained and decision.mode == "full" and not scope_paths:
         metadata["raw_hash_epoch"] = RAW_HASH_EPOCH
+    # The base state a drained overlay run has reconciled against (ADR-0057 §4). Not a --scope
+    # run's: it diffed a subset, so the rest may still be stale against that state.
+    if drained and overlay is not None and not scope_paths:
+        metadata.update(overlay.seen)
     if decision.mode == "delta":
         metadata["delta_files_added"] = len(decision.files_added)
         metadata["delta_files_modified"] = len(decision.files_modified)
@@ -2830,6 +3047,7 @@ class _ProjectPublishResult:
     files_published: int
     mode: str  # "full" | "delta"
     decision: _DeltaDecision
+    overlay: _OverlayPlan | None = None
 
 
 async def publish_project_changes(
@@ -2843,12 +3061,20 @@ async def publish_project_changes(
     full_reindex: bool = False,
     reset: bool = False,
     exclude_package_dirs: list[str] | None = None,
+    overlay_base: str | None = None,
+    overlay_reason: str = "",
+    scope_paths: list[str] | None = None,
 ) -> _ProjectPublishResult:
     """Scan, decide delta/full, create packages, and publish events for one project.
 
     *exclude_package_dirs* (relative POSIX paths) are pruned from the package
     hierarchy walk — used by the monorepo root project so its Package nodes
     never reach into sub-project directories.
+
+    *overlay_base* makes the project an overlay on that base project (ADR-0057), recorded
+    with *overlay_reason*: its decision and packages come from :func:`_prepare_overlay`.
+    *scope_paths* are the prefixes *files* was narrowed by, relative to *project_root*; an
+    overlay decides nothing outside them.
 
     Does NOT create consumers or wait for drain — callers manage the shared pipeline.
     """
@@ -2860,15 +3086,35 @@ async def publish_project_changes(
         logger.debug("Reset: deleting existing data for '{}'", project_name)
         await graph.delete_project_data(project_name)
 
-    # Decide full vs. delta mode
-    if full_reindex or reset:
-        decision = _DeltaDecision("full", set(), set(), set())
+    overlay: _OverlayPlan | None = None
+    if overlay_base is not None:
+        overlay = await _prepare_overlay(
+            settings,
+            graph,
+            project_name,
+            project_root,
+            files,
+            base=overlay_base,
+            reason=overlay_reason,
+            exclude_package_dirs=exclude_package_dirs,
+            scope_paths=scope_paths,
+        )
+        decision, pkg_count = overlay.decision, overlay.packages
     else:
-        decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
-    decision = await _reconcile_full_deletions(graph, project_name, files, decision, enabled=full_reindex and not reset)
+        graph.set_overlay(project_name, None)
+        # Decide full vs. delta mode
+        if full_reindex or reset:
+            decision = _DeltaDecision("full", set(), set(), set())
+        else:
+            decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
+        decision = await _reconcile_full_deletions(
+            graph, project_name, files, decision, enabled=full_reindex and not reset
+        )
 
-    # Create Project + Package hierarchy
-    pkg_count = await _create_package_hierarchy(graph, project_name, project_root, exclude_dirs=exclude_package_dirs)
+        # Create Project + Package hierarchy
+        pkg_count = await _create_package_hierarchy(
+            graph, project_name, project_root, exclude_dirs=exclude_package_dirs
+        )
     logger.debug("'{}': {} package node(s)", project_name, pkg_count)
 
     # Sort files for optimal resolution order
@@ -2891,6 +3137,7 @@ async def publish_project_changes(
         files_published=published,
         mode=decision.mode,
         decision=decision,
+        overlay=overlay,
     )
 
 
@@ -2962,7 +3209,15 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
     eligibility = await overlay_eligibility(
         graph, settings, sub_paths={f"{root_name}/{sp.name}": sp.path for sp in sub_projects}
     )
-    _require_full(eligibility)
+    if eligibility.mode == "wait":
+        return [_waiting(eligibility, root_name, 0, time.monotonic())]
+
+    def overlay_base(name: str) -> str | None:
+        """The base project *name* overlays: the base's root for the root, the paired base sub
+        for a sub-project (by path, never by name -- ``Eligibility.base_subs``)."""
+        if eligibility.mode != "overlay":
+            return None
+        return eligibility.base if name == root_name else eligibility.base_subs.get(name)
 
     # Pre-scan root files to determine if there's a root project (needed for total count)
     root_scope = FileScope(project_root, settings)
@@ -3042,6 +3297,9 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
                 sub_files,
                 full_reindex=full_reindex,
                 reset=reset,
+                overlay_base=overlay_base(prefixed_name),
+                overlay_reason=eligibility.reason,
+                scope_paths=sub_scope_paths,
             )
             publish_results.append(pr)
 
@@ -3067,6 +3325,10 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
                 full_reindex=full_reindex,
                 reset=reset,
                 exclude_package_dirs=all_sub_paths,
+                overlay_base=overlay_base(root_name),
+                overlay_reason=eligibility.reason,
+                # root_scope narrowed by these; the root's paths are the repo's own.
+                scope_paths=settings.scope.paths,
             )
             publish_results.append(root_pr)
 
@@ -3139,6 +3401,8 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
             metadata["extraction_key"] = extraction_key(settings)
         if drained and pr.mode == "full":
             metadata["raw_hash_epoch"] = RAW_HASH_EPOCH
+        if drained and pr.overlay is not None:
+            metadata.update(pr.overlay.seen)
         if pr.mode == "delta":
             metadata["delta_files_added"] = len(pr.decision.files_added)
             metadata["delta_files_modified"] = len(pr.decision.files_modified)
@@ -3900,13 +4164,6 @@ async def _base_lease_holder(base: str, open_bus: OpenBus) -> str | None:
         if isinstance(bus, SqliteEventBus):
             return None
         return await bus.read_indexer_lease()
-
-
-def _require_full(eligibility: Eligibility) -> None:
-    """Storing an overlay, and skipping a run to wait for the base, arrive with the overlay
-    write path (ADR-0057 PR7). Until then the rollout gate keeps any other verdict unreachable."""
-    if eligibility.mode != "full":
-        raise NotImplementedError(f"overlay indexing is not implemented yet ({eligibility.reason})")
 
 
 async def check_worktree_budget(
