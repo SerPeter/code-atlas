@@ -51,6 +51,7 @@ from code_atlas.schema import (
     NoteKind,
     RelType,
     TypeDefKind,
+    base_type,
     build_vector_index_specs,
     env_var_uid,
     external_qualified_name,
@@ -65,6 +66,7 @@ from code_atlas.schema import (
     generate_vector_index_ddl,
     primary_label_expr,
     resource_file_uid,
+    view_type_is,
     view_types,
 )
 from code_atlas.search.engine import matches_test_pattern
@@ -687,18 +689,22 @@ def _format_path_hops(path_nodes: list[Any], path_rels: list[Any]) -> list[dict[
     Includes the CALLS ``confidence``/``strategy`` edge properties (ADR-0014)
     and the ``weight``/``from_test`` properties that amend it, when present on
     the traversed edge — ``weight`` explains why this path won an equal-hop-count
-    tie-break, ``from_test`` shows the hop runs through a test caller.
+    tie-break, ``from_test`` shows the hop runs through a test caller. An overlay
+    edge reports its base type, plus ``overlay: true`` (ADR-0057).
     """
     hops: list[dict[str, Any]] = []
     for i, rel in enumerate(path_rels):
         from_props = dict(path_nodes[i].items()) if hasattr(path_nodes[i], "items") else {}
         to_props = dict(path_nodes[i + 1].items()) if hasattr(path_nodes[i + 1], "items") else {}
         rel_props = dict(rel.items()) if hasattr(rel, "items") else {}
+        rel_type = getattr(rel, "type", None)
         hop: dict[str, Any] = {
             "from": {"uid": from_props.get("uid"), "name": from_props.get("name")},
             "to": {"uid": to_props.get("uid"), "name": to_props.get("name")},
-            "edge_type": getattr(rel, "type", None),
+            "edge_type": base_type(rel_type) if rel_type is not None else None,
         }
+        if rel_type is not None and rel_type != hop["edge_type"]:
+            hop["overlay"] = True
         if "confidence" in rel_props:
             hop["confidence"] = rel_props["confidence"]
         if "strategy" in rel_props:
@@ -6155,7 +6161,7 @@ class GraphClient:
         max_depth: int,
         edge_types: tuple[str, ...],
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> dict[str, Any]:
         """Existence check + shortest-path traversal for ``server.analysis.trace_path``.
 
@@ -6179,10 +6185,18 @@ class GraphClient:
         ``h``, so every path it may consider has exactly ``h`` hops. Weights are
         strictly positive (``_MIN_CALL_WEIGHT``), so the logarithm is defined.
         """
-        params: dict[str, Any] = {"from_uid": from_uid, "to_uid": to_uid}
+        plain = view.is_plain
+        params: dict[str, Any] = {"from_uid": from_uid, "to_uid": to_uid, **_view_params(view)}
+        # An overlay view (ADR-0057 Decision 2): the bound names ahead of the first MATCH, the
+        # node and edge predicates on both endpoints and inside every expansion's filter lambda
+        # -- for *WSHORTEST, the lambda after the cost lambda and its total -- and each type
+        # beside its OVL_ twin. A plain view sends today's text.
+        prelude = "" if plain else f"{_VIEW_PRELUDE} "
+        flt = "" if plain else f" (r, n | {_edge_ok('r')} AND {_node_ok('n')})"
+        a_ok, b_ok = ("", "") if plain else (f"WHERE {_node_ok('a')} ", f"WHERE {_node_ok('b')} ")
         exist_raw = await self.execute(
-            f"OPTIONAL MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}}) "
-            f"OPTIONAL MATCH (b:{NodeLabel.ENTITY} {{uid: $to_uid}}) "
+            f"{prelude}OPTIONAL MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}}) {a_ok}"
+            f"OPTIONAL MATCH (b:{NodeLabel.ENTITY} {{uid: $to_uid}}) {b_ok}"
             "RETURN a IS NOT NULL AS from_exists, b IS NOT NULL AS to_exists",
             params,
         )
@@ -6197,15 +6211,17 @@ class GraphClient:
                 "path_weight": None,
             }
 
-        rel_pattern = "|".join(edge_types)
+        rel_pattern = view_types(edge_types, view)
         weight_expr = f"reduce(w = 1.0, r IN rels | w * coalesce(r.weight, {_DEFAULT_EDGE_WEIGHT}))"
         cost = _WEIGHT_COST_LAMBDA
         if from_uid != to_uid:
+            # `h` is the hidden map in an overlay view, so the hop count is `k` there.
+            hc, carry = ("h", "") if plain else ("k", ", m, h, v")
             query = (
-                f"MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}}), (b:{NodeLabel.ENTITY} {{uid: $to_uid}}) "
-                f"MATCH hop=(a)-[:{rel_pattern} *BFS ..{max_depth}]->(b) "
-                "WITH a, b, size(relationships(hop)) AS h "
-                f"MATCH p=(a)-[:{rel_pattern} *WSHORTEST h {cost} total]->(b) "
+                f"{prelude}MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}}), (b:{NodeLabel.ENTITY} {{uid: $to_uid}}) "
+                f"MATCH hop=(a)-[:{rel_pattern} *BFS ..{max_depth}{flt}]->(b) "
+                f"WITH a, b, size(relationships(hop)) AS {hc}{carry} "
+                f"MATCH p=(a)-[:{rel_pattern} *WSHORTEST {hc} {cost} total{flt}]->(b) "
                 "WITH nodes(p) AS path_nodes, relationships(p) AS rels "
                 f"RETURN path_nodes, rels AS path_rels, size(rels) AS hops, {weight_expr} AS path_weight "
                 "ORDER BY hops, path_weight DESC LIMIT 1"
@@ -6214,22 +6230,26 @@ class GraphClient:
             # A path from a node to itself is a cycle, and neither expansion returns its
             # own start. So: every first hop `a -> x`, the shortest way back from x, and
             # the best-weight return of exactly that length.
+            first_ok = "" if plain else f"WHERE {_edge_ok('first')} AND {_node_ok('x')} "
+            # The aggregation below drops the bound names (a map is no grouping key), so the
+            # tail binds them again -- outside any lambda, once per row.
+            rebind = "" if plain else ", $atlas_shadow_map AS m, $atlas_hidden_map AS h, $atlas_view AS v"
             back = (
-                f"OPTIONAL MATCH ret=(x)-[:{rel_pattern} *BFS ..{max_depth - 1}]->(a) "
+                f"OPTIONAL MATCH ret=(x)-[:{rel_pattern} *BFS ..{max_depth - 1}{flt}]->(a) "
                 "WITH a, first, x, CASE WHEN x = a THEN 0 WHEN ret IS NULL THEN null "
                 "ELSE size(relationships(ret)) END AS rest "
                 if max_depth > 1
                 else "WITH a, first, x, CASE WHEN x = a THEN 0 END AS rest "
             )
             query = (
-                f"MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}})-[first:{rel_pattern}]->(x) "
+                f"{prelude}MATCH (a:{NodeLabel.ENTITY} {{uid: $from_uid}})-[first:{rel_pattern}]->(x) {first_ok}"
                 f"{back}"
                 "WITH a, first, x, rest WHERE rest IS NOT NULL "
                 "WITH a, collect({first: first, x: x, rest: rest}) AS firsts, min(rest) AS shortest "
                 "UNWIND [f IN firsts WHERE f.rest = shortest] AS f "
                 "WITH a, f.first AS first, f.x AS x, f.rest AS rest, "
-                "CASE WHEN f.rest = 0 THEN 1 ELSE f.rest END AS bound "
-                f"OPTIONAL MATCH tail=(x)-[:{rel_pattern} *WSHORTEST bound {cost} total]->(a) "
+                f"CASE WHEN f.rest = 0 THEN 1 ELSE f.rest END AS bound{rebind} "
+                f"OPTIONAL MATCH tail=(x)-[:{rel_pattern} *WSHORTEST bound {cost} total{flt}]->(a) "
                 "WITH a, first, rest, tail WHERE rest = 0 OR tail IS NOT NULL "
                 "WITH CASE WHEN rest = 0 THEN [a, a] ELSE [a] + nodes(tail) END AS path_nodes, "
                 "CASE WHEN rest = 0 THEN [first] ELSE [first] + relationships(tail) END AS rels "
@@ -6264,7 +6284,7 @@ class GraphClient:
         edge_types: tuple[str, ...],
         max_depth: int,
         *,
-        view: View,  # noqa: ARG002
+        view: View,
     ) -> list[dict[str, Any]]:
         """One directional (``"out"``/``"in"``) traversal for ``server.analysis.blast_radius``.
 
@@ -6301,8 +6321,20 @@ class GraphClient:
         product, so the best path, like the shortest, is a simple one. ``tests/integration/graph/
         test_traversal_equivalence.py`` holds the all-paths queries as the reference.
         """
-        rel = "|".join(edge_types)
+        rel = view_types(edge_types, view)
         out = direction_kind == "out"
+        plain = view.is_plain
+        # An overlay view (ADR-0057 Decision 2): each sub-pattern imports the bound names, and
+        # every expansion's filter lambda -- for *WSHORTEST, the one after the cost lambda and
+        # its total -- carries the edge and node predicates. A plain view sends today's text.
+        imports = "start" if plain else "start, m, h, v"
+
+        def lam(body: str = "", args: str = "r, n") -> str:
+            """A filter lambda over *body* (none, when a plain view has none), view-checked."""
+            if plain:
+                return f" ({args} | {body})" if body else ""
+            own = f"({body}) AND " if body else ""
+            return f" ({args} | {own}{_edge_ok('r')} AND {_node_ok('n')})"
 
         def expand(spec: str) -> str:
             return f"-[:{rel} {spec}]->" if out else f"<-[:{rel} {spec}]-"
@@ -6315,43 +6347,50 @@ class GraphClient:
         # coalesce, because an absent confidence means STRUCTURAL (ADR-0028): DEFINES and
         # IMPORTS are facts, not guesses, so a bare edge counts as resolved.
         resolved = "coalesce(r.confidence, 'resolved') = 'resolved'"
+        # The plain view's text has no lambda on these two, and a plain body has no parentheses.
+        reach, typed_body = lam(), f"size(relationships(p)) > 1 OR {view_type_is('r', 't', view)}"
+        closing = "" if plain else f"WHERE {_edge_ok('e')} "
+        direct_ok = "" if plain else f"WHERE {_edge_ok('e')} AND {_node_ok('a')} "
         # A path back to `start` and out again is a path too, and its first hop counts for
         # `via`. A breadth-first expansion never revisits its own start, so those are found
         # separately: the shortest way back through each first-hop type (the reverse
         # expansion below, then the closing edge), plus the target's own min_depth.
         returns = (
-            "CALL { WITH start "
-            f"MATCH q=(start){against(f'*BFS ..{max_depth - 1}')}(y) MATCH (start){first_hop}(y) "
+            f"CALL {{ WITH {imports} "
+            f"MATCH q=(start){against(f'*BFS ..{max_depth - 1}{reach}')}(y) MATCH (start){first_hop}(y) {closing}"
             "RETURN collect([type(e), size(relationships(q)) + 1]) AS returns } "
             if max_depth > 1
             else "WITH *, [] AS returns "
         )
+        prelude = "" if plain else f"{_VIEW_PRELUDE} "
         records = await self.execute(
-            f"MATCH (start:{NodeLabel.ENTITY} {{uid: $uid}}) "
-            "CALL { WITH start "
-            f"MATCH p=(start){expand(f'*BFS ..{max_depth}')}(a) WHERE a <> start "
+            f"{prelude}MATCH (start:{NodeLabel.ENTITY} {{uid: $uid}}) "
+            f"CALL {{ WITH {imports} "
+            f"MATCH p=(start){expand(f'*BFS ..{max_depth}{reach}')}(a) WHERE a <> start "
             "RETURN collect({uid: a.uid, name: a.name, qn: a.qualified_name, "
             f"label: {primary_label_expr('a')}, file_path: a.file_path, kind: a.kind, "
             "min_depth: size(relationships(p))}) AS reached } "
-            "CALL { WITH start "
-            f"MATCH (start){expand(f'*BFS ..{max_depth} (r, n | {resolved})')}(a) "
+            f"CALL {{ WITH {imports} "
+            f"MATCH (start){expand(f'*BFS ..{max_depth}{lam(resolved)}')}(a) "
             "WHERE a <> start RETURN collect(a.uid) AS resolved } "
-            "CALL { WITH start "
-            f"MATCH (start){expand(f'*BFS ..{max_depth} (r, n | NOT coalesce(r.from_test, false))')}(a) "
+            f"CALL {{ WITH {imports} "
+            f"MATCH (start){expand(f'*BFS ..{max_depth}{lam("NOT coalesce(r.from_test, false)")}')}(a) "
             "WHERE a <> start RETURN collect(a.uid) AS production } "
-            "CALL { WITH start "
-            f"MATCH p=(start){expand(f'*WSHORTEST {max_depth} {_WEIGHT_COST_LAMBDA} cost')}(a) WHERE a <> start "
+            f"CALL {{ WITH {imports} "
+            f"MATCH p=(start){expand(f'*WSHORTEST {max_depth} {_WEIGHT_COST_LAMBDA} cost{reach}')}(a) "
+            "WHERE a <> start "
             f"RETURN collect([a.uid, reduce(w = 1.0, r IN relationships(p) | w * {weight})]) AS scores }} "
             # One expansion per edge TYPE, not per first-hop edge: the lambda pins the first
             # relationship's type, so a node is reached iff some path starting with that type
             # reaches it. The cost is bounded by len(edge_types), not by start's degree.
-            "CALL { WITH start UNWIND $types AS t "
-            f"MATCH (start){expand(f'*BFS ..{max_depth} (r, n, p | size(relationships(p)) > 1 OR type(r) = t)')}(a) "
+            f"CALL {{ WITH {imports} UNWIND $types AS t "
+            f"MATCH (start){expand(f'*BFS ..{max_depth}{lam(typed_body, "r, n, p")}')}(a) "
             "WHERE a <> start RETURN collect([a.uid, t]) AS typed } "
-            f"CALL {{ WITH start MATCH (start){first_hop}(a) RETURN collect([a.uid, type(e), e.line]) AS direct }} "
+            f"CALL {{ WITH {imports} MATCH (start){first_hop}(a) {direct_ok}"
+            "RETURN collect([a.uid, type(e), e.line]) AS direct } "
             f"{returns}"
             "RETURN reached, resolved, production, scores, typed, direct, returns",
-            {"uid": uid, "types": list(edge_types)},
+            {"uid": uid, "types": list(edge_types), **_view_params(view)},
         )
         if not records:
             return []
@@ -6363,15 +6402,17 @@ class GraphClient:
         for a_uid, rel_type in record["typed"]:
             via[a_uid].add(rel_type)
         # Only the edges joining `start` and the dependent directly -- see _direct_call_lines.
+        # Overlay edges report their base type, as `typed` does (its `t` is a base type).
         direct_lines: dict[str, list[Any]] = defaultdict(list)
         shortest_return: dict[str, int] = {}
         for a_uid, rel_type, line in record["direct"]:
             if a_uid == uid:
-                shortest_return[rel_type] = 1  # a self-loop is a return of length one
+                shortest_return[base_type(rel_type)] = 1  # a self-loop is a return of length one
             else:
                 direct_lines[a_uid].append(line)
         for rel_type, length in record["returns"]:
-            shortest_return[rel_type] = min(length, shortest_return.get(rel_type, length))
+            plain_type = base_type(rel_type)
+            shortest_return[plain_type] = min(length, shortest_return.get(plain_type, length))
         results: list[dict[str, Any]] = []
         for r in record["reached"]:
             min_depth = r["min_depth"]
