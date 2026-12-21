@@ -23,6 +23,7 @@ from code_atlas.indexing.consumers import (
     EmbedConsumer,
     TierConsumer,
     _compute_file_hash,
+    _compute_raw_hash,
     _next_resolve_gap,
     _rels_hash,
     _retry_key,
@@ -32,6 +33,7 @@ from code_atlas.schema import NodeLabel, RelType
 from code_atlas.settings import AtlasSettings, EmbeddingSettings, IndexSettings
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from pathlib import Path
 
     from code_atlas.events import Event
@@ -68,6 +70,9 @@ class StubGraph:
         self.citation_calls: list[tuple[str, dict[str, list[str]], set[str] | None, bool]] = []
         self.hash_writes: list[tuple[str, dict[str, str]]] = []
         self.rels_hash_writes: list[tuple[str, dict[str, str]]] = []
+        self.raw_hash_writes: list[tuple[str, dict[str, str] | None]] = []
+        self.raw_fill_writes: list[set[str]] = []
+        self.epoch_bumps: list[list[str]] = []
         self.gc_calls: int = 0
         self.embed_chunk_gc_calls: int = 0
         #: uid -> (embed_hash, has_embedding) and uid -> embed_lines, for the embed gate.
@@ -81,8 +86,20 @@ class StubGraph:
     async def get_batch_file_hashes(self, project_name: str, file_paths: list[str]) -> dict[str, str]:
         return {}
 
-    async def set_batch_file_hashes(self, project_name: str, hashes: dict[str, str]) -> None:
+    async def set_batch_file_hashes(
+        self,
+        project_name: str,
+        hashes: dict[str, str],
+        *,
+        raw_hashes: dict[str, str] | None = None,
+        raw_fill_only: Collection[str] = (),
+    ) -> None:
         self.hash_writes.append((project_name, dict(hashes)))
+        self.raw_hash_writes.append((project_name, dict(raw_hashes) if raw_hashes is not None else None))
+        self.raw_fill_writes.append(set(raw_fill_only))
+
+    async def bump_content_epoch(self, projects: list[str]) -> None:
+        self.epoch_bumps.append(list(projects))
 
     async def get_batch_rels_hashes(self, project_name: str, file_paths: list[str]) -> dict[str, str | None]:
         return {}
@@ -1144,6 +1161,104 @@ class TestTheGateKeyCoversExtraction:
             await consumer.process_batch([event], "b1")
 
         assert narrow._pending_file_hashes["proj"]["plain.py"] != wide._pending_file_hashes["proj"]["plain.py"]
+
+
+class TestRawHash:
+    """ADR-0057's shadow key: the bytes with CRLF read as LF, plus the extraction key -- and
+    nothing else, because ``file_hash``'s whitespace folding lets entity lines move unseen."""
+
+    def test_crlf_and_lf_are_the_same_file(self) -> None:
+        assert _compute_raw_hash(b"a = 1\r\nb = 2\r\n", "k") == _compute_raw_hash(b"a = 1\nb = 2\n", "k")
+
+    def test_a_blank_line_is_a_different_file(self) -> None:
+        """It moves every entity below it, which file_hash cannot see."""
+        before, after = b"a = 1\n\ndef f():\n    pass\n", b"a = 1\n\n\ndef f():\n    pass\n"
+        assert _compute_file_hash(before) == _compute_file_hash(after), "the re-parse gate folds blank runs"
+        assert _compute_raw_hash(before, "k") != _compute_raw_hash(after, "k")
+
+    def test_trailing_whitespace_and_a_lone_cr_are_kept(self) -> None:
+        assert _compute_raw_hash(b"a = 1 \n", "k") != _compute_raw_hash(b"a = 1\n", "k")
+        assert _compute_raw_hash(b"a = 1\r", "k") != _compute_raw_hash(b"a = 1\n", "k")
+
+    def test_the_extraction_key_is_part_of_it(self) -> None:
+        assert _compute_raw_hash(b"a = 1\n", "k1") != _compute_raw_hash(b"a = 1\n", "k2")
+
+
+class _GateHitGraph(StubGraph):
+    """Every file's stored file_hash is current, so the hash gate skips it."""
+
+    def __init__(self, stored: dict[str, str]) -> None:
+        super().__init__()
+        self.stored = stored
+
+    async def get_batch_file_hashes(self, project_name: str, file_paths: list[str]) -> dict[str, str]:
+        return {fp: self.stored[fp] for fp in file_paths if fp in self.stored}
+
+
+class TestRawHashAndEpochWrites:
+    """raw_hash rides the withheld file_hash write; content_epoch moves once per flush that
+    changed the project, after its hashes."""
+
+    async def test_raw_hash_is_written_with_the_file_hash_at_the_flush(self, tmp_path: Path) -> None:
+        source = b"def g():\r\n    return 2\r\n"
+        (tmp_path / "plain.py").write_bytes(source)
+        graph = StubGraph()
+        consumer = _reindex_consumer(tmp_path, graph)
+
+        await consumer.process_batch([], "warmup")
+        await consumer.process_batch([_event("plain.py", "proj", str(tmp_path))], "b1")
+        assert graph.raw_hash_writes == [], "withheld like the file hash"
+        await consumer._flush_deferred_resolution()
+
+        expected = _compute_raw_hash(source, consumer._extraction_key)
+        assert graph.raw_hash_writes == [("proj", {"plain.py": expected})]
+        assert graph.raw_fill_writes == [set()], "a parsed file's raw_hash is overwritten"
+        assert graph.epoch_bumps == [["proj"]]
+
+    async def test_a_file_the_gate_skips_is_queued_fill_only_and_moves_no_epoch(self, tmp_path: Path) -> None:
+        """The backfill: an unchanged base file is stamped without a re-parse -- fill-only, so
+        a raw_hash it already has (the bytes its nodes came from) is kept -- and since nothing
+        a reader sees changed, no worktree is told to re-diff."""
+        source = b"def g():\n    return 2\n"
+        (tmp_path / "plain.py").write_bytes(source)
+        probe = _reindex_consumer(tmp_path, StubGraph())
+        graph = _GateHitGraph({"plain.py": _compute_file_hash(source, extraction_key=probe._extraction_key)})
+        consumer = _reindex_consumer(tmp_path, graph)
+
+        await consumer.process_batch([], "warmup")
+        await consumer.process_batch([_event("plain.py", "proj", str(tmp_path))], "b1")
+        await consumer._flush_deferred_resolution()
+
+        assert consumer.stats.files_skipped == 1
+        assert graph.raw_hash_writes == [("proj", {"plain.py": _compute_raw_hash(source, consumer._extraction_key)})]
+        assert graph.raw_fill_writes == [{"plain.py"}]
+        assert graph.epoch_bumps == []
+
+    async def test_a_skipped_file_parsed_later_in_the_same_flush_is_overwritten(self, tmp_path: Path) -> None:
+        source = b"def g():\n    return 2\n"
+        (tmp_path / "plain.py").write_bytes(source)
+        probe = _reindex_consumer(tmp_path, StubGraph())
+        graph = _GateHitGraph({"plain.py": _compute_file_hash(source, extraction_key=probe._extraction_key)})
+        consumer = _reindex_consumer(tmp_path, graph)
+
+        await consumer.process_batch([], "warmup")
+        await consumer.process_batch([_event("plain.py", "proj", str(tmp_path))], "b1")
+        (tmp_path / "plain.py").write_bytes(b"def g():\n    return 3\n")
+        await consumer.process_batch([_event("plain.py", "proj", str(tmp_path))], "b2")
+        await consumer._flush_deferred_resolution()
+
+        assert graph.raw_fill_writes == [set()], "the parse in b2 owns the raw_hash"
+
+    async def test_a_deleted_file_moves_the_epoch(self, tmp_path: Path) -> None:
+        graph = StubGraph()
+        consumer = _reindex_consumer(tmp_path, graph)
+
+        await consumer.process_batch([], "warmup")
+        await consumer.process_batch([_event("gone.py", "proj", str(tmp_path), change_type="deleted")], "b1")
+        await consumer._flush_deferred_resolution()
+        await consumer._flush_deferred_resolution()
+
+        assert graph.epoch_bumps == [["proj"]], "once for the flush that wrote it, not again for an empty one"
 
 
 class TestAdaptiveResolveCadence:

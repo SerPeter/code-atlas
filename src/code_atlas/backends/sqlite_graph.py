@@ -124,7 +124,7 @@ from code_atlas.search.engine import matches_test_pattern
 
 if TYPE_CHECKING:
     import sqlite3
-    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
     from pathlib import Path
     from types import CoroutineType
 
@@ -1712,6 +1712,27 @@ class SqliteGraphClient:
         )
         await conn.commit()
 
+    async def set_overlay_state(
+        self,
+        project: str,
+        *,
+        mode: str,
+        mode_reason: str,
+        base_project: str | None,
+        shadow_paths: Sequence[str] | None = None,
+    ) -> None:
+        """Mirror of ``GraphClient.set_overlay_state`` for what applies here: mode and why.
+
+        No overlay is ever stored on this backend, so *shadow_paths* (and with it
+        ``overlay_generation``) has nothing to describe and is not kept.
+        """
+        del shadow_paths
+        await self.update_project_metadata(project, mode=mode, mode_reason=mode_reason, base_project=base_project)
+
+    async def bump_content_epoch(self, projects: Sequence[str]) -> None:
+        """No-op: ``content_epoch`` exists for worktrees overlaying a base, which this backend never has."""
+        del projects
+
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
         conn = await self._get_conn()
         if project_name:
@@ -1877,7 +1898,17 @@ class SqliteGraphClient:
             return {}
         return await self._get_batch_file_prop(project_name, file_paths, "file_hash")
 
-    async def set_batch_file_hashes(self, project_name: str, file_hashes: dict[str, str]) -> None:
+    async def set_batch_file_hashes(
+        self,
+        project_name: str,
+        file_hashes: dict[str, str],
+        *,
+        raw_hashes: Mapping[str, str] | None = None,
+        raw_fill_only: Collection[str] = (),
+    ) -> None:
+        # raw_hashes is accepted and not stored: it is the ADR-0057 overlay shadow key, and the
+        # embedded backend never holds an overlay (overlay_eligibility answers "full" here).
+        del raw_hashes, raw_fill_only
         if not file_hashes:
             return
         await self._set_batch_file_prop(project_name, file_hashes, "file_hash")

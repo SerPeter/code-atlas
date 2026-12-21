@@ -110,6 +110,8 @@ _NOT_COMPARED: dict[str, str] = {
     "create_contains_edge": "write path",
     "create_depends_on_edges": "write path",
     "update_project_metadata": "write path",
+    "set_overlay_state": "write path (ADR-0057); mode/mode_reason/base_project only on SQLite, which holds no overlay",
+    "bump_content_epoch": "write path (ADR-0057); a no-op on SQLite, which holds no overlay",
     "update_external_package_versions": "write path",
     "apply_property_enrichments": "write path",
     "write_embeddings": "write path; read back by find_embeddings_by_hash",

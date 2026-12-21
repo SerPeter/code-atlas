@@ -12,6 +12,7 @@ import contextlib
 import contextvars
 import re
 import time
+import uuid
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -2486,13 +2487,20 @@ class GraphClient:
         return [self._strip_uid(uid) for uid in old_data]
 
     async def merge_project_node(self, project_name: str, **metadata: Any) -> None:
-        """Create or update a Project node by uid."""
+        """Create or update a Project node by uid.
+
+        ``base_generation`` is stamped only when the node is created (ADR-0057, plan D11): a
+        ``--reset`` deletes the node and so restarts ``content_epoch``, and a worktree that
+        cached what it read at epoch N must not mistake the rebuilt project's epoch N for the
+        old one. A fresh token per creation is what makes the pair unambiguous.
+        """
         uid = project_name
         props = {"uid": uid, "project_name": project_name, "name": project_name, **metadata}
         set_clause = ", ".join(f"n.{k} = ${k}" for k in props)
         await self.execute_write(
-            f"MERGE (n:{NodeLabel.PROJECT}:{NodeLabel.ENTITY} {{uid: $uid}}) SET {set_clause}",
-            props,
+            f"MERGE (n:{NodeLabel.PROJECT}:{NodeLabel.ENTITY} {{uid: $uid}}) "
+            f"ON CREATE SET n.base_generation = $base_generation SET {set_clause}",
+            {**props, "base_generation": uuid.uuid4().hex},
         )
 
     async def _get_batch_file_prop(
@@ -2572,11 +2580,41 @@ class GraphClient:
         self,
         project_name: str,
         file_hashes: dict[str, str],
+        *,
+        raw_hashes: Mapping[str, str] | None = None,
+        raw_fill_only: Collection[str] = (),
     ) -> None:
-        """Write ``file_hash`` on the FILE_HASH_LABELS nodes for each file path."""
+        """Write ``file_hash`` on the FILE_HASH_LABELS nodes for each file path.
+
+        *raw_hashes* (the ADR-0057 shadow key, ``consumers._compute_raw_hash``) is written by
+        the same statement, so a file never carries one hash from this run and the other from
+        an earlier one. It also goes onto ``Note`` nodes, which have no ``file_hash`` -- a note
+        is outside the re-parse gate, but a worktree still has to tell whether it changed.
+
+        *raw_fill_only* are the paths the hash gate skipped: their nodes were extracted from
+        earlier bytes, so a stored ``raw_hash`` -- the hash of those bytes -- is kept, and only
+        a missing one is filled (the backfill).
+        """
         if not file_hashes:
             return
-        await self._set_batch_file_prop(project_name, file_hashes, "file_hash")
+        if raw_hashes is None:
+            await self._set_batch_file_prop(project_name, file_hashes, "file_hash")
+            return
+        fill = set(raw_fill_only)
+        params = [{"fp": fp, "v": v, "r": raw_hashes.get(fp), "k": fp in fill} for fp, v in file_hashes.items()]
+        raw = "n.raw_hash = CASE WHEN item.k THEN coalesce(n.raw_hash, item.r) ELSE item.r END"
+        # Inline label, one statement per label -- see _get_batch_file_prop.
+        for label in FILE_HASH_LABELS:
+            await self.execute_write(
+                f"UNWIND $items AS item "
+                f"MATCH (n:{label} {{project_name: $p, file_path: item.fp}}) "
+                f"SET n.file_hash = item.v, {raw}",
+                {"p": project_name, "items": params},
+            )
+        await self.execute_write(
+            f"UNWIND $items AS item MATCH (n:{NodeLabel.NOTE} {{project_name: $p, file_path: item.fp}}) SET {raw}",
+            {"p": project_name, "items": params},
+        )
 
     async def get_batch_rels_hashes(
         self,
@@ -2714,6 +2752,49 @@ class GraphClient:
         await self.execute_write(
             f"MATCH (n:{NodeLabel.PROJECT} {{uid: $uid}}) SET {set_clause}",
             {"uid": uid, **metadata},
+        )
+
+    async def set_overlay_state(
+        self,
+        project: str,
+        *,
+        mode: str,
+        mode_reason: str,
+        base_project: str | None,
+        shadow_paths: Sequence[str] | None = None,
+    ) -> None:
+        """Record how *project* was indexed (ADR-0057): ``mode``, why, and the base it reads through.
+
+        A ``None`` *base_project* removes the property, so a project rebuilt full stops naming
+        the base it used to overlay. *shadow_paths* left ``None`` keeps the stored set;
+        ``overlay_generation`` advances exactly when a given set differs from the stored one,
+        which is what a reader's view cache keys on. Compared sorted, so the caller's order is
+        not a change.
+        """
+        shadow = sorted(shadow_paths) if shadow_paths is not None else None
+        await self.execute_write(
+            f"MATCH (n:{NodeLabel.PROJECT} {{uid: $uid}}) "
+            "WITH n, ($shadow IS NOT NULL AND coalesce(n.shadow_paths, []) <> $shadow) AS changed "
+            "SET n.mode = $mode, n.mode_reason = $reason, n.base_project = $base, "
+            "n.overlay_generation = CASE WHEN changed THEN coalesce(n.overlay_generation, 0) + 1 "
+            "ELSE n.overlay_generation END, "
+            "n.shadow_paths = CASE WHEN changed THEN $shadow ELSE n.shadow_paths END",
+            {"uid": project, "mode": mode, "reason": mode_reason, "base": base_project, "shadow": shadow},
+        )
+
+    async def bump_content_epoch(self, projects: Sequence[str]) -> None:
+        """Advance ``content_epoch`` once on each of *projects* -- once per AST flush that wrote it.
+
+        The only coupling from a base project to the worktrees overlaying it (ADR-0057 §4): a
+        worktree sees the epoch move and re-diffs against the base's ``raw_hash``. A missing
+        epoch counts as 0.
+        """
+        if not projects:
+            return
+        await self.execute_write(
+            f"UNWIND $projects AS p MATCH (n:{NodeLabel.PROJECT} {{uid: p}}) "
+            "SET n.content_epoch = coalesce(n.content_epoch, 0) + 1",
+            {"projects": list(projects)},
         )
 
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
