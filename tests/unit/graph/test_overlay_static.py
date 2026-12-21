@@ -32,10 +32,11 @@ from code_atlas.settings import AtlasSettings
 SRC = Path(code_atlas.__file__).parent
 ALLOWLIST = tomllib.loads((Path(__file__).parent / "overlay_patterns.toml").read_text(encoding="utf-8"))
 
-# The modules that build Memgraph Cypher by hand. search/guidance.py holds examples for
-# agents, backends/sqlite_graph.py is SQL, and dream.py and indexing/ reach the graph
-# only through GraphBackend methods.
-SCANNED = ("graph/client.py", "server/analysis.py", "server/mcp.py", "hooks.py")
+# The modules that build Memgraph Cypher by hand, plus dream.py, whose reads take a view
+# (plan PR5): it must reach the graph only through GraphBackend methods, and a pattern
+# written there would be found. search/guidance.py holds examples for agents,
+# backends/sqlite_graph.py is SQL, and indexing/ is the write side.
+SCANNED = ("graph/client.py", "server/analysis.py", "server/mcp.py", "hooks.py", "dream.py")
 
 # ---------------------------------------------------------------------------
 # Layer A: the source scan
@@ -408,6 +409,18 @@ class TestViewAwareReads:
     def test_the_ratchet_names_only_existing_view_aware_functions(self):
         stale = RATCHET - view_aware().keys()
         assert not stale, f"[[not_yet_view_aware]] names functions without a view parameter: {sorted(stale)}"
+
+    def test_the_ratchet_is_empty(self):
+        """PR5 converted the last reads: every view-taking read builds its query from the view,
+        and a new one starts that way rather than on the ratchet (plan PR1b, PR5)."""
+        assert "not_yet_view_aware" not in ALLOWLIST, ALLOWLIST.get("not_yet_view_aware")
+        assert not RATCHET
+
+    def test_the_scan_reaches_every_view_taking_module(self):
+        """hooks.py and dream.py are scanned (plan PR5), and the scan finds their functions."""
+        scanned = {rel for rel, _ in view_aware()}
+        assert {"graph/client.py", "server/analysis.py", "server/mcp.py", "dream.py"} <= scanned
+        assert "hooks.py" in SCANNED
 
     def test_typed_patterns_go_through_the_view_helpers(self):
         checked = view_aware().keys() - RATCHET

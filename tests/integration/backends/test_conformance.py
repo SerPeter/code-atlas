@@ -598,7 +598,7 @@ class TestSharedSurfaceAgrees:
     async def test_get_existing_uids(self, both):
         mg, lite = both
         wanted = [f"{PROJECT}:mod.caller", f"{PROJECT}:mod.absent"]
-        assert await mg.get_existing_uids(wanted) == await lite.get_existing_uids(wanted)
+        assert await mg.get_existing_uids(wanted, view=View()) == await lite.get_existing_uids(wanted, view=View())
 
     async def test_node_exists(self, both):
         mg, lite = both

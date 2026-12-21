@@ -453,6 +453,7 @@ class TestKnowledgeHealth:
             "memory_index_issues",
             "broken_anchors",
             "query_ms",
+            "checkout",  # the checkout it answered for (plan C26)
         }
         assert expected_keys == set(result.keys())
 
@@ -602,6 +603,224 @@ class TestValidateCypherExplain:
         result = await _invoke_tool(app_ctx, "validate_cypher", query="MATCH (n) WHEREX n.a = 1 RETURN n LIMIT 10")
         assert result["valid"] is False
         assert any("explain" in i["message"].lower() for i in result["issues"] if i["level"] == "error")
+
+
+@pytest.fixture
+async def session(graph_client, event_bus, settings, monkeypatch):
+    """The seeded worktree world of tests/integration/graph/test_overlay_view.py, and a
+    factory for an AppContext whose session is in a given checkout."""
+    from code_atlas.server import mcp
+    from tests.integration.graph.test_overlay_view import _seed
+
+    await graph_client.ensure_schema()
+    await _seed(graph_client)
+
+    def make(project: str) -> AppContext:
+        async def served(_app):
+            return project
+
+        monkeypatch.setattr(mcp, "_served_project", served)
+        embed = EmbedClient(settings.embeddings, limiter=unpaced())
+        return AppContext(graph=graph_client, bus=event_bus, settings=settings, embed=embed, limiter=unpaced())
+
+    return make
+
+
+class TestCypherInAnOverlayWorld:
+    """cypher_query and validate_cypher in a worktree world (ADR-0057, plan PR5/C12/C20): the
+    physical graph, the view's $atlas_* parameters bound, and the rows the view hides marked."""
+
+    async def test_the_view_parameters_are_bound(self, session):
+        result = await _invoke_tool(
+            session("tb@br"), "cypher_query", query="WITH $atlas_shadow_map AS m, $atlas_hidden_map AS h RETURN m, h"
+        )
+        (row,) = result["results"]
+        assert row["m"] == {"tb|mod.py": True, "tb|pkg/__init__.py": True}
+        assert set(row["h"]) == {"tb@other", "tb@full"}
+        assert result["checkout"] == ["tb@br"]
+
+    async def test_hidden_rows_are_marked_never_dropped(self, session):
+        result = await _invoke_tool(
+            session("tb@br"),
+            "cypher_query",
+            query="MATCH (n:Callable {name: 'target_fn'}) RETURN n ORDER BY n.uid",
+        )
+        marks = {r["n"]["uid"]: r["n"].get("_atlas_hidden") for r in result["results"]}
+        assert marks == {
+            "tb:mod.target_fn": "shadowed",
+            "tb@br:mod.target_fn": None,
+            "tb@full:mod.target_fn": "out_of_view",
+        }
+        assert "aggregates" in result["view_note"].lower()
+
+        edges = await _invoke_tool(
+            session("tb@br"), "cypher_query", query="MATCH ()-[r:OVL_CALLS]->() RETURN r ORDER BY r.view"
+        )
+        assert {(r["r"]["view"], r["r"].get("_atlas_hidden")) for r in edges["results"]} == {
+            ("tb@br", None),
+            ("tb@other", "out_of_view"),
+        }
+
+    async def test_the_schema_info_idiom_answers_for_the_checkout(self, session):
+        from code_atlas.server.mcp import _OVERLAY_SCHEMA
+
+        app = session("tb@br")
+        query = _OVERLAY_SCHEMA["where_idiom"] + " RETURN a.uid AS a, b.uid AS b ORDER BY a, b"
+        assert (await _invoke_tool(app, "validate_cypher", query=query))["valid"] is True
+        result = await _invoke_tool(app, "cypher_query", query=query)
+        pairs = {(r["a"], r["b"]) for r in result["results"]}
+        # The retargets of this overlay, never the sibling's or a shadowed endpoint's.
+        assert ("tb:caller.run", "tb@br:mod.target_fn") in pairs
+        assert ("tb:util.top", "tb@br:mod.helper") in pairs
+        assert not {p for p in pairs if "tb@other" in p[0] or p[1] in ("tb:mod.target_fn", "tb:mod.helper")}
+        assert ("tb:util.top", "tb:util.other") not in pairs  # tb@other's OVL_CALLS
+        example = await _invoke_tool(
+            app, "cypher_query", query=_OVERLAY_SCHEMA["example"].replace("my_function", "target_fn")
+        )
+        assert [r["f.uid"] for r in example["results"]] == ["tb@br:mod.target_fn"]
+
+    async def test_a_base_session_reads_the_rows_it_always_did(self, session):
+        """T3: the base session's answer is the physical rows; the view only marks them."""
+        app = session("tb")
+        query = "MATCH (n:Callable) RETURN n.uid AS uid ORDER BY uid"
+        result = await _invoke_tool(app, "cypher_query", query=query)
+        physical = await app.graph.execute(query + " LIMIT 21")
+        assert [r["uid"] for r in result["results"]] == [r["uid"] for r in physical][: len(result["results"])]
+        assert result["checkout"] == ["tb"]
+        nodes = await _invoke_tool(app, "cypher_query", query="MATCH (n:Callable {name: 'target_fn'}) RETURN n")
+        marks = {r["n"]["uid"]: r["n"].get("_atlas_hidden") for r in nodes["results"]}
+        assert marks == {
+            "tb:mod.target_fn": None,
+            "tb@br:mod.target_fn": "out_of_view",
+            "tb@full:mod.target_fn": "out_of_view",
+        }
+
+    async def test_a_base_session_is_bound_a_view_that_hides_every_worktree(self, session):
+        result = await _invoke_tool(
+            session("tb"),
+            "cypher_query",
+            query="WITH $atlas_shadow_map AS m, $atlas_hidden_map AS h, $atlas_view AS v RETURN m, h, v",
+        )
+        (row,) = result["results"]
+        assert row["m"] == {}
+        assert set(row["h"]) == {"tb@br", "tb@other", "tb@full"}
+        assert row["v"] == {}
+
+    async def test_a_full_worktree_session_marks_main_out_of_view(self, session):
+        """C26: a full worktree answers from its own copy, so main's node is not its own."""
+        result = await _invoke_tool(
+            session("tb@full"), "cypher_query", query="MATCH (n:Callable {name: 'target_fn'}) RETURN n"
+        )
+        marks = {r["n"]["uid"]: r["n"].get("_atlas_hidden") for r in result["results"]}
+        assert marks == {
+            "tb:mod.target_fn": "out_of_view",
+            "tb@br:mod.target_fn": "out_of_view",
+            "tb@full:mod.target_fn": None,
+        }
+        assert result["checkout"] == ["tb@full"]
+
+    async def test_marks_reach_into_paths_and_collections(self, session):
+        """A path's nodes and relationships, and collect()ed nodes, are marked as rows are."""
+        app = session("tb@br")
+        paths = await _invoke_tool(
+            app, "cypher_query", query="MATCH p = (:Callable)-[:OVL_CALLS]->(:Callable {name: 'target_fn'}) RETURN p"
+        )
+        seen = {
+            (r["p"]["nodes"][0]["uid"], r["p"]["relationships"][0].get("_atlas_hidden"), r["p"]["nodes"][1]["uid"])
+            for r in paths["results"]
+        }
+        assert seen == {
+            ("tb:caller.run", None, "tb@br:mod.target_fn"),
+            ("tb@other:caller.run2", "out_of_view", "tb:mod.target_fn"),
+        }
+        nodes = {n["uid"]: n.get("_atlas_hidden") for r in paths["results"] for n in r["p"]["nodes"]}
+        assert nodes["tb@other:caller.run2"] == "out_of_view"
+        assert nodes["tb:mod.target_fn"] == "shadowed"
+
+        collected = await _invoke_tool(
+            app, "cypher_query", query="MATCH (n:Callable {name: 'target_fn'}) RETURN collect(n) AS ns"
+        )
+        (row,) = collected["results"]
+        assert {n["uid"]: n.get("_atlas_hidden") for n in row["ns"]}["tb:mod.target_fn"] == "shadowed"
+
+    async def test_validate_cypher_accepts_an_overlay_type_of_a_valid_type(self, session):
+        """D5, through the tool and its EXPLAIN: OVL_CALLS is valid, OVL_NOPE is not."""
+        app = session("tb@br")
+        ok = await _invoke_tool(app, "validate_cypher", query="MATCH (a)-[:OVL_CALLS]->(b) RETURN a.uid, b.uid LIMIT 5")
+        assert ok == {"valid": True, "issues": []}, ok
+        # The static check reads an unbound `[:TYPE]` only (as for every type, not just OVL_).
+        bad = await _invoke_tool(app, "validate_cypher", query="MATCH (a)-[:OVL_NOPE]->(b) RETURN a.uid")
+        assert bad["valid"] is False
+        assert any("OVL_NOPE" in i["message"] for i in bad["issues"] if i["level"] == "error")
+
+    async def test_a_base_session_answers_as_if_no_worktree_existed(self, session):
+        """T3: main's rows, read from a main session, are the rows -- unmarked -- that the same
+        query returns once every worktree is gone."""
+        app = session("tb")
+        query = (
+            "MATCH (n {project_name: 'tb'})-[r]->(o {project_name: 'tb'}) "
+            "RETURN n, type(r) AS t, o ORDER BY n.uid, t, o.uid"
+        )
+        before = await _invoke_tool(app, "cypher_query", query=query, limit=100)
+        await app.graph.execute_write(
+            "MATCH (n) WHERE n.project_name IN ['tb@br', 'tb@other', 'tb@full'] DETACH DELETE n"
+        )
+        after = await _invoke_tool(app, "cypher_query", query=query, limit=100)
+        assert before["count"] > 0
+        assert before["results"] == after["results"]
+        assert "view_note" not in after  # the view is plain now: today's envelope
+
+
+# Every analysis and traversal tool, plus the search-side ones that already carried staleness,
+# with arguments that answer on the seeded world (plan PR5: server GAP 12, lifecycle gap 7).
+_VIEW_TOOLS = [
+    ("analyze_repo", {"analysis": "structure"}),
+    ("generate_diagram", {"type": "packages"}),
+    ("find_dead_code", {}),
+    ("find_complexity_hotspots", {}),
+    ("find_communities", {}),
+    ("find_hotspots", {}),
+    ("summarize_module", {"path": "mod.py"}),
+    ("trace_path", {"from_uid": "tb:caller.run", "to_uid": "tb@br:mod.target_fn"}),
+    ("blast_radius", {"uid": "tb@br:mod.target_fn"}),
+    ("get_node", {"name": "target_fn"}),
+    ("get_context", {"uid": "tb@br:mod.target_fn"}),
+]
+
+
+class TestBaseStalenessInEveryTool:
+    """An overlay that has not caught up with main says so on every answer read through main
+    (plan D11/D18): ``base_stale`` names the overlay, its base, and both content epochs."""
+
+    @pytest.mark.parametrize(("tool", "kwargs"), _VIEW_TOOLS, ids=[t for t, _ in _VIEW_TOOLS])
+    async def test_an_overlay_behind_its_base_is_reported(self, session, tool, kwargs):
+        app = session("tb@br")
+        in_sync = await _invoke_tool(app, tool, **kwargs)
+        assert "error" not in in_sync, in_sync
+        assert "base_stale" not in in_sync  # the seed has tb@br at main's epoch 3, generation 2
+
+        await app.graph.execute_write("MATCH (p:Project {uid: 'tb'}) SET p.content_epoch = 4")
+        behind = await _invoke_tool(app, tool, **kwargs)
+        assert "error" not in behind, behind
+        assert behind["base_stale"] == [{"checkout": "tb@br", "base": "tb", "seen": 3, "current": 4}]
+        assert behind["checkout"] == ["tb@br"]
+
+    @pytest.mark.parametrize(("tool", "kwargs"), _VIEW_TOOLS[:2], ids=[t for t, _ in _VIEW_TOOLS[:2]])
+    async def test_a_reset_base_counts_as_moved(self, session, tool, kwargs):
+        app = session("tb@br")
+        await app.graph.execute_write("MATCH (p:Project {uid: 'tb'}) SET p.base_generation = 3")
+        result = await _invoke_tool(app, tool, **kwargs)
+        assert result["base_stale"] == [{"checkout": "tb@br", "base": "tb", "seen": 3, "current": 3}]
+
+    async def test_main_is_never_behind_itself(self, session):
+        app = session("tb")
+        await app.graph.execute_write("MATCH (p:Project {uid: 'tb'}) SET p.content_epoch = 4")
+        for tool, kwargs in _VIEW_TOOLS:
+            # main's own uids: the overlay's are out of main's view
+            args = {k: v.replace("tb@br:", "tb:") for k, v in kwargs.items()}
+            result = await _invoke_tool(app, tool, **args)
+            assert "error" not in result, (tool, result)
+            assert "base_stale" not in result, tool
 
 
 # ---------------------------------------------------------------------------

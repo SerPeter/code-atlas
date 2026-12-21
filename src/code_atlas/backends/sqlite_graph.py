@@ -167,6 +167,14 @@ def _name_lookup_filter(label: str, view: View) -> tuple[str, list[Any]]:
     return clause, params
 
 
+def _visible_rows(rows: list[dict[str, Any]], view: View) -> list[dict[str, Any]]:
+    """The dream-mode reads' filter (plan C10): a base view drops the hidden projects' rows in
+    Python, as ``GraphClient`` does. An overlay view is refused, as everywhere on this backend."""
+    if view.is_overlay:
+        _require_base(view)
+    return [r for r in rows if r["project_name"] not in view.hidden] if view.hidden else rows
+
+
 _VEC_LABEL_VALUES: frozenset[str] = frozenset(lbl.value for lbl in _EMBEDDABLE_LABELS)
 _TEXT_LABEL_VALUES: frozenset[str] = frozenset(lbl.value for lbl in _TEXT_SEARCHABLE_LABELS)
 _POST_BATCH_REL_VALUES: frozenset[str] = frozenset(r.value for r in _POST_BATCH_REL_TYPES)
@@ -5476,22 +5484,22 @@ class SqliteGraphClient:
 
     # -- Dream-mode lint queries (dream.py) ------------------------------------
 
-    async def get_existing_uids(self, uids: list[str]) -> set[str]:
+    async def get_existing_uids(self, uids: list[str], *, view: View) -> set[str]:
         if not uids:
             return set()
         conn = await self._get_conn()
-        result: set[str] = set()
+        found: list[dict[str, Any]] = []
         for chunk in _chunks(uids):
             if not chunk:
                 continue
             placeholders = ",".join("?" * len(chunk))
-            cur = await conn.execute(f"SELECT uid FROM nodes WHERE uid IN ({placeholders})", chunk)
+            cur = await conn.execute(f"SELECT uid, project_name FROM nodes WHERE uid IN ({placeholders})", chunk)
             rows = await cur.fetchall()
             await cur.close()
-            result.update(r[0] for r in rows)
-        return result
+            found.extend({"uid": r[0], "project_name": r[1]} for r in rows)
+        return {r["uid"] for r in _visible_rows(found, view)}
 
-    async def get_orphan_notes(self) -> list[dict[str, Any]]:
+    async def get_orphan_notes(self, *, view: View) -> list[dict[str, Any]]:
         conn = await self._get_conn()
         cur = await conn.execute(
             "SELECT uid, name, project_name, file_path FROM nodes n "
@@ -5500,9 +5508,9 @@ class SqliteGraphClient:
         )
         rows = await cur.fetchall()
         await cur.close()
-        return [{"uid": r[0], "name": r[1], "project_name": r[2], "file_path": r[3]} for r in rows]
+        return _visible_rows([{"uid": r[0], "name": r[1], "project_name": r[2], "file_path": r[3]} for r in rows], view)
 
-    async def get_broken_anchor_notes(self) -> list[dict[str, Any]]:
+    async def get_broken_anchor_notes(self, *, view: View) -> list[dict[str, Any]]:
         """``has_broken_anchors`` is never set on this backend (no zombie-node preservation on
         delete — see the module docstring), so this only ever matches via ``unresolved_anchors``.
         """
@@ -5516,7 +5524,7 @@ class SqliteGraphClient:
         )
         rows = await cur.fetchall()
         await cur.close()
-        return [
+        result = [
             {
                 "uid": r[0],
                 "name": r[1],
@@ -5526,18 +5534,19 @@ class SqliteGraphClient:
             }
             for r in rows
         ]
+        return _visible_rows(result, view)
 
-    async def get_inbox_note_paths(self) -> list[str]:
+    async def get_inbox_note_paths(self, *, view: View) -> list[str]:
         conn = await self._get_conn()
         cur = await conn.execute(
-            "SELECT file_path FROM nodes WHERE labels = 'Note' "
+            "SELECT file_path, project_name FROM nodes WHERE labels = 'Note' "
             "AND (kind = 'draft' OR file_path LIKE '%/inbox/%') ORDER BY file_path"
         )
         rows = await cur.fetchall()
         await cur.close()
-        return [r[0] for r in rows]
+        return [r["file_path"] for r in _visible_rows([{"file_path": r[0], "project_name": r[1]} for r in rows], view)]
 
-    async def get_notes_for_dedup(self) -> list[dict[str, Any]]:
+    async def get_notes_for_dedup(self, *, view: View) -> list[dict[str, Any]]:
         conn = await self._get_conn()
         cur = await conn.execute("SELECT uid, project_name, name, embedding FROM nodes WHERE labels = 'Note'")
         rows = await cur.fetchall()
@@ -5546,7 +5555,7 @@ class SqliteGraphClient:
         for uid, project_name, name, blob in rows:
             vector = list(struct.unpack(f"<{len(blob) // 4}f", blob)) if blob else None
             result.append({"uid": uid, "project_name": project_name, "name": name, "embedding": vector})
-        return result
+        return _visible_rows(result, view)
 
     # -- Git signals write path (indexing/git_signals.py) -------------------------
 

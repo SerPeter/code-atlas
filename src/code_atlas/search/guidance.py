@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from typing import TYPE_CHECKING, Any
 
-from code_atlas.schema import NodeLabel, RelType, primary_label_expr
+from code_atlas.schema import NodeLabel, RelType, base_type, primary_label_expr
 from code_atlas.search.engine import analyze_query
 
 if TYPE_CHECKING:
@@ -97,6 +97,13 @@ CYPHER_EXAMPLES: list[dict[str, str]] = [
         "query": (
             "MATCH (caller)-[:CALLS]->(f:Callable {name: $name}) "
             "RETURN caller.name, caller.qualified_name, caller.file_path"
+        ),
+    },
+    {
+        "description": "Callers including a worktree overlay's edges (OVL_ types carry the overlay in r.view)",
+        "query": (
+            "MATCH (caller)-[r:CALLS|OVL_CALLS]->(f:Callable {name: $name}) "
+            "RETURN caller.uid, type(r) AS rel, r.view AS overlay"
         ),
     },
     {
@@ -210,6 +217,13 @@ _USAGE_GUIDE: dict[str, str] = {
         "- `MATCH (a)-[:CALLS]->(b)` — call graph traversal\n"
         "- `MATCH path = (a)-[:INHERITS*]->(b)` — variable-length for hierarchies\n"
         "\n"
+        "**Worktrees:** a linked worktree may be indexed as an *overlay* on its main checkout — its "
+        "project holds only the files it changed, and edges it adds onto main's nodes are typed "
+        "`OVL_<type>` (`OVL_CALLS`, ...) with a `view` property. cypher_query reads the physical graph: "
+        "rows this session's checkout does not see come back marked `_atlas_hidden`, and aggregates count "
+        "every copy. To answer for this checkout only, write `CALLS|OVL_CALLS` and filter with the "
+        "`overlay.where_idiom` from schema_info (the `$atlas_*` parameters are always bound).\n"
+        "\n"
         "LIMIT is auto-appended (default 20, max 100). Write ops are rejected. "
         "Use $params for values — don't interpolate strings into Cypher."
     ),
@@ -222,7 +236,12 @@ _USAGE_GUIDE: dict[str, str] = {
         "Toggle sections with `include_hierarchy`, `include_calls`, `include_docs`. "
         "`call_depth` (1-3) controls CALLS traversal hops.\n"
         "\n"
-        "Workflow: get_node to find -> pick uid from results -> get_context to explore."
+        "Workflow: get_node to find -> pick uid from results -> get_context to explore.\n"
+        "\n"
+        "**Mixed uids in a worktree:** in a session on a worktree indexed as an overlay, results mix "
+        "`{worktree}:...` uids (files it changed) with `{main}:...` uids (files it left alone). Both are "
+        "valid inputs to every tool; a main uid of a file the worktree changed answers as the worktree's "
+        "copy (`translated_from` says so). Every answer's `checkout` names what it answered for."
     ),
     "patterns": (
         "# Pattern-Detected Relationships\n"
@@ -489,7 +508,8 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
 
     for match in _REL_REF_RE.finditer(query):
         rel_raw = _extract_rel_type(match.group(1))
-        if rel_raw and rel_raw not in _REL_NAMES:
+        # A worktree overlay's edge keeps its base type under the OVL_ prefix (ADR-0057).
+        if rel_raw and base_type(rel_raw) not in _REL_NAMES:
             close = get_close_matches(rel_raw, list(_REL_NAMES), n=1, cutoff=0.6)
             suggestion = f" Did you mean '{close[0]}'?" if close else ""
             issues.append(ValidationIssue("error", f"Unknown relationship type '{rel_raw}'.{suggestion}"))
@@ -505,17 +525,20 @@ def validate_cypher_static(query: str) -> list[ValidationIssue]:
 # ---------------------------------------------------------------------------
 
 
-async def validate_cypher_explain(graph: GraphClient, query: str) -> ValidationIssue | None:
+async def validate_cypher_explain(
+    graph: GraphClient, query: str, params: dict[str, Any] | None = None
+) -> ValidationIssue | None:
     """Run EXPLAIN on a query to catch syntax errors the static check misses.
 
     Returns a ValidationIssue on failure, or None if the query is valid.
     Gracefully returns None if the DB is unreachable, and never sends a query
     ``validate_cypher_static`` refuses: parsing alone can crash Memgraph.
+    *params* are the ones ``cypher_query`` would bind (the view's ``$atlas_*``).
     """
     if find_write_operation(query):
         return None
     try:
-        await graph.execute(f"EXPLAIN {query}")
+        await graph.execute(f"EXPLAIN {query}", params)
     except Exception as exc:
         msg = str(exc)
         # Filter out connection errors — those aren't query problems

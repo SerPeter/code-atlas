@@ -35,7 +35,14 @@ from code_atlas import __version__
 from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
-from code_atlas.graph.client import GraphClient, QueryTimeoutError, VectorDimensionError
+from code_atlas.graph.client import (
+    _VIEW_PRELUDE,
+    GraphClient,
+    QueryTimeoutError,
+    VectorDimensionError,
+    _edge_ok,
+    _node_ok,
+)
 from code_atlas.graph.protocol import View
 from code_atlas.hooks import embeddings_known_ok, main_checkout, read_session_cwd, remember_embeddings_ok
 from code_atlas.indexing.daemon import DaemonManager
@@ -48,6 +55,7 @@ from code_atlas.schema import (
     _EXTERNAL_LABELS,
     _MARKER_LABELS,
     _TEXT_SEARCHABLE_LABELS,
+    OVERLAY_PREFIX,
     SCHEMA_VERSION,
     CallableKind,
     NodeLabel,
@@ -569,6 +577,81 @@ def _serialize_node(record: dict[str, Any]) -> dict[str, Any]:
     return {key: _serialize_value(value) for key, value in record.items()}
 
 
+_CYPHER_VIEW_NOTE = (
+    "cypher_query reads the physical graph, every checkout's copy included (ADR-0057). Returned nodes "
+    "and relationships this session's checkout does not see carry _atlas_hidden: 'shadowed' (a main "
+    "node whose file this worktree changed: its own copy replaces it) or 'out_of_view' (another "
+    "worktree's node, or an OVL_ edge of another worktree). Aggregates and scalar columns are physical "
+    "and carry no mark: count() and collect() count every copy. To answer for this checkout only, "
+    "filter with the idiom in schema_info's `overlay` section."
+)
+
+# The WHERE idiom cannot be a function (find_write_operation refuses any dotted call it does
+# not know), so schema_info teaches the text itself -- rendered from the same helpers every
+# overlay-view read uses, in the WITH-bound form only (plan C23).
+_OVERLAY_IDIOM = (
+    f"{_VIEW_PRELUDE} MATCH (a)-[r:CALLS|OVL_CALLS]->(b) WHERE {_node_ok('a')} AND {_node_ok('b')} AND {_edge_ok('r')}"
+)
+_OVERLAY_SCHEMA: dict[str, Any] = {
+    "summary": (
+        "A linked worktree may be indexed as an overlay on its main checkout (ADR-0057): its project "
+        "holds only the files it changed, and every other file is read from main's nodes. An edge the "
+        "overlay adds onto main's nodes keeps its type under the OVL_ prefix (OVL_CALLS, OVL_IMPORTS, "
+        "...; never listed in relationship_types) and carries `view`, the overlay's project name."
+    ),
+    "mixed_uids": (
+        "An overlay session's answers mix '{worktree}:...' uids (files it changed) with '{main}:...' "
+        "uids (files it left alone); both are valid inputs everywhere."
+    ),
+    "physical_reads": (
+        "cypher_query answers from the physical graph: every checkout's copy, marked _atlas_hidden "
+        "('shadowed' or 'out_of_view') where this checkout does not see it. Aggregates are physical."
+    ),
+    "parameters": {
+        "$atlas_shadow_map": "'<main project>|<file_path>' -> true for every main file this checkout replaced",
+        "$atlas_hidden_map": "project -> true for every worktree project this checkout does not see",
+        "$atlas_view": "overlay project -> true for every overlay whose OVL_ edges this checkout admits",
+        "$atlas_projects": "this checkout's search scope",
+    },
+    "where_idiom": _OVERLAY_IDIOM,
+    "example": (
+        f"{_VIEW_PRELUDE} MATCH (caller)-[r:CALLS|OVL_CALLS]->(f:Callable {{name: 'my_function'}}) "
+        f"WHERE {_node_ok('caller')} AND {_node_ok('f')} AND {_edge_ok('r')} RETURN caller.uid, f.uid"
+    ),
+    "notes": (
+        "Bind the parameters with the leading WITH, as shown, before the first MATCH: read inside a "
+        "filter lambda a $parameter is re-evaluated per expanded edge. Carry m, h and v through every "
+        "later WITH. Every name is bound in every session; in one with no worktree indexed the maps are "
+        "empty and the idiom filters nothing."
+    ),
+}
+
+
+def _mark_hidden(value: Any, view: View) -> None:
+    """Mark, in place, every serialized node and relationship in *value* that *view* does not
+    show: ``_atlas_hidden: "shadowed" | "out_of_view"`` (plan PR5). cypher_query answers from the
+    physical graph and never drops a row (plan C12), so this is how an agent tells."""
+    if isinstance(value, list):
+        for item in value:
+            _mark_hidden(item, view)
+        return
+    if not isinstance(value, dict):
+        return
+    if "_labels" in value and isinstance(project := value.get("project_name"), str):
+        if project in view.hidden:
+            value["_atlas_hidden"] = "out_of_view"
+        elif not view.visible(project, value.get("file_path"), value["_labels"]):
+            value["_atlas_hidden"] = "shadowed"
+    elif (
+        isinstance(rel := value.get("_type"), str)
+        and rel.startswith(OVERLAY_PREFIX)
+        and value.get("view") not in view.views
+    ):
+        value["_atlas_hidden"] = "out_of_view"
+    for item in list(value.values()):
+        _mark_hidden(item, view)
+
+
 def _compact_node(record: dict[str, Any], *, detail: str = "summary") -> dict[str, Any]:
     """Extract compact metadata from a node record.
 
@@ -808,7 +891,31 @@ def _describe_staleness(app: AppContext, result: dict[str, Any], info: Staleness
         app.stale_reported = (info.last_indexed_commit, info.current_commit)
 
 
-async def _with_staleness(app: AppContext, result: dict[str, Any], *, scope: str = "") -> dict[str, Any]:
+async def _base_staleness(app: AppContext, view: View) -> list[dict[str, Any]]:
+    """Every overlay of *view* that has not caught up with its base: ``{checkout, base, seen,
+    current}``, the base's content epoch it last reconciled against and the base's epoch now
+    (ADR-0057, plan D11/D18). A reset base counts too: its ``base_generation`` changed. Empty
+    outside an overlay view, and when the read cannot be made within the staleness budget --
+    this is a warning, never a reason to refuse an answer (D18: not stale under ``lock``)."""
+    out: list[dict[str, Any]] = []
+    for name in view.views:
+        try:
+            inputs = await asyncio.wait_for(app.graph.get_view_inputs(name), timeout=_STALENESS_TIMEOUT_S)
+        except Exception as exc:  # a warning that cannot be computed is left out
+            logger.debug("Could not read the base epochs of {}: {}", name, exc)
+            continue
+        if not inputs or not inputs.get("base_project"):
+            continue
+        seen = (inputs.get("base_epoch_seen"), inputs.get("base_generation_seen"))
+        current = (inputs.get("base_content_epoch"), inputs.get("base_generation"))
+        if seen != current:
+            out.append({"checkout": name, "base": inputs["base_project"], "seen": seen[0], "current": current[0]})
+    return out
+
+
+async def _with_staleness(
+    app: AppContext, result: dict[str, Any], *, scope: str = "", view: View | None = None
+) -> dict[str, Any]:
     """Annotate a query result envelope with staleness info.
 
     - ``stale_mode == "ignore"``: return result unchanged.
@@ -824,9 +931,17 @@ async def _with_staleness(app: AppContext, result: dict[str, Any], *, scope: str
     daemon is running and has a non-trivial backlog — lets a caller tell a stale index
     that's actively catching up (e.g. right after MCP startup) apart from one where
     nothing is happening.
+
+    An answer read in an overlay *view* also carries ``base_stale`` when the overlay has not
+    caught up with its base (``_base_staleness``) -- whatever the scope says, since an
+    explicit project is exactly the query the checkout's own staleness check skips.
     """
     stale_mode = app.settings.index.stale_mode
-    if stale_mode == "ignore" or app.staleness is None:
+    if stale_mode == "ignore":
+        return result
+    if view is not None and view.is_overlay and "error" not in result and (behind := await _base_staleness(app, view)):
+        result["base_stale"] = behind
+    if app.staleness is None:
         return result
 
     checker = app.staleness
@@ -1440,7 +1555,8 @@ def _register_node_tools(mcp: MCPServer) -> None:
             "Pass detail='full' to include source code, full docstrings, and caller/callee info. "
             "Use offset to page beyond the first `limit` results."
             " Answers for this session's checkout; pass checkout ('all', or names) to choose others. "
-            "The answer's `checkout` names what it answered for."
+            "The answer's `checkout` names what it answered for. In a worktree overlay, uids mix the "
+            "worktree's (files it changed) and main's (the rest); both are valid inputs."
         ),
     )
     async def get_node(  # noqa: PLR0912 -- one branch per cascade stage, plus the twin
@@ -1551,7 +1667,7 @@ def _register_node_tools(mcp: MCPServer) -> None:
         result = _result(ranked, limit=page_end, query_ms=elapsed, total=total)
         if translated_from:
             result["translated_from"] = translated_from
-        return await _with_staleness(app, _with_checkout(result, view))
+        return await _with_staleness(app, _with_checkout(result, view), view=view)
 
 
 # The degraded-backend note, computed once at startup and merged into every tool's
@@ -1753,6 +1869,9 @@ def _register_query_tools(mcp: MCPServer) -> None:
             "Execute read-only Cypher against the graph. "
             "LIMIT auto-applied; write operations rejected. "
             "Call schema_info first for available labels and relationships. "
+            "Reads the physical graph: with worktrees indexed, nodes and OVL_ edges this checkout does not "
+            "see come back marked _atlas_hidden, and aggregates count every checkout's copy (filter with "
+            "schema_info's `overlay` idiom; $atlas_* parameters are always bound). "
             "Returns: {results: [record, ...], count, truncated, query_ms}."
         ),
     )
@@ -1786,9 +1905,12 @@ def _register_query_tools(mcp: MCPServer) -> None:
         if auto_limited:
             query = query.rstrip().rstrip(";") + f" LIMIT {clamped + 1}"
 
-        t0 = time.monotonic()
+        # The physical graph, always (plan C12): the session's view only supplies the
+        # $atlas_* parameters the schema_info idiom filters with, and marks the rows it hides.
         try:
-            records = await app.graph.execute(query)
+            view = await _resolve_view(app)
+            t0 = time.monotonic()
+            records = await app.graph.execute(query, view.params())
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
         except Exception as exc:
@@ -1800,7 +1922,12 @@ def _register_query_tools(mcp: MCPServer) -> None:
             records = records[:clamped]
 
         serialized = [_serialize_node(r) for r in records]
-        return await _with_staleness(app, _result(serialized, limit=clamped, query_ms=elapsed, total=total))
+        result = _result(serialized, limit=clamped, query_ms=elapsed, total=total)
+        if not view.is_plain:
+            _mark_hidden(serialized, view)
+            result["view_note"] = _CYPHER_VIEW_NOTE
+            _with_checkout(result, view)
+        return await _with_staleness(app, result, view=view)
 
     _register_node_tools(mcp)
 
@@ -1866,7 +1993,7 @@ def _register_query_tools(mcp: MCPServer) -> None:
             "package_context": expanded.package_context,
             "query_ms": round(elapsed, 1),
         }
-        return await _with_staleness(app, _with_checkout(result, view))
+        return await _with_staleness(app, _with_checkout(result, view), view=view)
 
 
 def _register_search_tools(mcp: MCPServer) -> None:
@@ -1940,6 +2067,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
             app,
             _with_checkout(_result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), view),
             scope=resolved_scope,
+            view=view,
         )
 
     @mcp.tool(
@@ -2047,6 +2175,7 @@ def _register_search_tools(mcp: MCPServer) -> None:
             app,
             _with_checkout(_result(compacted, limit=page_end, query_ms=elapsed, has_more=has_more), view),
             scope=resolved_scope,
+            view=view,
         )
 
 
@@ -2302,6 +2431,7 @@ def _register_hybrid_tool(mcp: MCPServer) -> None:
             app,
             _with_checkout(_result(serialized, limit=page_end, query_ms=elapsed, has_more=has_more), view),
             scope=scope,
+            view=view,
         )
 
 
@@ -2424,7 +2554,9 @@ def _register_info_tools(mcp: MCPServer) -> None:
             "properties, and Cypher examples. "
             "Returns: {node_labels, relationship_types, relationship_summary, "
             "kind_discriminators, common_properties, text_searchable_labels, "
-            "vector_searchable_labels, cypher_examples, uid_format, schema_version}."
+            "vector_searchable_labels, cypher_examples, uid_format, overlay, schema_version}. "
+            "`overlay` explains worktree overlays: OVL_ edge types, mixed uids, and the WHERE idiom "
+            "that answers a Cypher query for this checkout only."
         ),
     )
     async def schema_info() -> dict[str, Any]:
@@ -2471,6 +2603,7 @@ def _register_info_tools(mcp: MCPServer) -> None:
             ),
             "cypher_examples": list(CYPHER_EXAMPLES),
             "uid_format": "{project_name}:{qualified_name}",
+            "overlay": _OVERLAY_SCHEMA,
             "schema_version": SCHEMA_VERSION,
         }
 
@@ -2530,7 +2663,11 @@ def _register_knowledge_tools(mcp: MCPServer) -> None:
             return _error(str(exc), code="INDEX_REQUIRED")
         t0 = time.monotonic()
 
-        project_name = _bound_project(app)
+        # The served project, as every other query tool: it is the one the session's view and
+        # the vault's note uids are named after, also while a fresh worktree is answered from
+        # the launch checkout.
+        view = await _resolve_view(app)
+        project_name = await _served_project(app)
         vault_roots = [
             VaultRoot(path=app.settings.project_root / app.settings.knowledge.vault_path, project_name=project_name)
         ]
@@ -2540,12 +2677,12 @@ def _register_knowledge_tools(mcp: MCPServer) -> None:
         )
 
         try:
-            report = await build_dream_report(app.graph, vault_roots)
+            report = await build_dream_report(app.graph, vault_roots, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
         elapsed = (time.monotonic() - t0) * 1000
-        return {**report_to_dict(report), "query_ms": round(elapsed, 1)}
+        return _with_checkout({**report_to_dict(report), "query_ms": round(elapsed, 1)}, view)
 
 
 def _register_subagent_tools(mcp: MCPServer) -> None:
@@ -2580,7 +2717,9 @@ def _register_subagent_tools(mcp: MCPServer) -> None:
                     )
                 )
             else:
-                explain_issue = await validate_cypher_explain(app.graph, query)
+                # The parameters cypher_query binds, so the schema_info overlay idiom plans.
+                view = await _resolve_view(app)
+                explain_issue = await validate_cypher_explain(app.graph, query, view.params())
                 if explain_issue is not None:
                     issues.append(explain_issue)
         except Exception:
@@ -2771,7 +2910,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2828,7 +2967,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2882,7 +3021,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2927,7 +3066,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -2986,7 +3125,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -3035,7 +3174,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -3096,7 +3235,7 @@ def _register_analysis_tools(mcp: MCPServer) -> None:  # noqa: PLR0915
                 test_patterns=test_patterns,
                 view=view,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), scope=project, view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -3146,7 +3285,7 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
             if isinstance(view, dict):
                 return view
             result = await _trace_path(app.graph, from_uid, to_uid, max_depth=depth, edge_types=types, view=view)
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")
 
@@ -3222,6 +3361,6 @@ def _register_traversal_tools(mcp: MCPServer) -> None:
                 limit=clamped_limit,
                 test_patterns=test_patterns,
             )
-            return _with_checkout(result, view)
+            return await _with_staleness(app, _with_checkout(result, view), view=view)
         except QueryTimeoutError as exc:
             return _error(str(exc), code="QUERY_TIMEOUT")

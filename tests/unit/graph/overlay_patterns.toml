@@ -114,4 +114,5 @@ reason = "A chunk row carries neither its parent's project nor its file, so visi
 # Every function with a `view` parameter whose query does not yet come from the view. The
 # view rules (typed patterns via view_types, T14 query form) skip these. Converting a read
 # means deleting its line. PR4 converted the analyses, the last reads on it, so there is no
-# `[[not_yet_view_aware]]` table any more; a read that needs one adds it back here.
+# `[[not_yet_view_aware]]` table any more, and since PR5 (dream-mode reads, hooks) a test
+# asserts it stays absent: a new view-taking read is written view-aware from the start.
