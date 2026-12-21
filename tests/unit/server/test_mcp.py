@@ -282,32 +282,51 @@ class TestSchemaInfo:
 # ---------------------------------------------------------------------------
 
 
+def _vector_app(settings, graph=None):
+    """An app over a mocked graph: a unit test must never open a real GraphClient (see conftest)."""
+    if graph is None:
+        graph = AsyncMock(spec=GraphClient)
+        graph.vector_search = AsyncMock(return_value=[])
+    graph.get_project_embedding_model = AsyncMock(return_value=None)
+    embed = EmbedClient(settings.embeddings, limiter=unpaced())
+    return AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced()), embed
+
+
 class TestVectorSearchMock:
     async def test_vector_search_embed_error(self, settings):
         """Vector search returns EMBED_ERROR when TEI is unavailable."""
-        async with GraphClient(settings) as graph:
-            graph.get_project_embedding_model = AsyncMock(return_value=None)
-            embed = EmbedClient(settings.embeddings, limiter=unpaced())
-            app_ctx = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
-
-            patch_target = "code_atlas.search.embeddings.litellm.aembedding"
-            with patch(patch_target, new_callable=AsyncMock, side_effect=Exception("down")):
-                result = await _invoke_tool(app_ctx, "vector_search", query="test query")
+        app_ctx, _ = _vector_app(settings)
+        patch_target = "code_atlas.search.embeddings.litellm.aembedding"
+        with patch(patch_target, new_callable=AsyncMock, side_effect=Exception("down")):
+            result = await _invoke_tool(app_ctx, "vector_search", query="test query")
         assert result["code"] == "EMBED_ERROR"
 
     async def test_vector_search_mock_tei(self, settings):
         """Vector search with mocked embedding client."""
         mock_vector = [0.1] * (settings.embeddings.dimension or 768)
-        async with GraphClient(settings) as graph:
-            graph.get_project_embedding_model = AsyncMock(return_value=None)
-            embed = EmbedClient(settings.embeddings, limiter=unpaced())
-            app_ctx = AppContext(bus=AsyncMock(), graph=graph, settings=settings, embed=embed, limiter=unpaced())
+        app_ctx, embed = _vector_app(settings)
+        with patch.object(embed, "embed_one", new_callable=AsyncMock, return_value=mock_vector) as mock_embed:
+            result = await _invoke_tool(app_ctx, "vector_search", query="test query")
+        assert "results" in result
+        mock_embed.assert_called_once_with("test query")
+        assert app_ctx.graph.vector_search.await_args.args[0] == mock_vector
 
-            with patch.object(embed, "embed_one", new_callable=AsyncMock, return_value=mock_vector) as mock_embed:
-                result = await _invoke_tool(app_ctx, "vector_search", query="test query")
-                # Structure is correct even if vector index search fails on Memgraph
-                assert "results" in result or "code" in result
-                mock_embed.assert_called_once_with("test query")
+    async def test_a_vector_of_the_wrong_size_is_refused_by_name(self, settings):
+        """The graph's refusal reaches the caller as DIMENSION_MISMATCH, not as a dead server."""
+        graph = GraphClient(settings, driver=MagicMock())
+        graph.get_vector_index_info = AsyncMock(
+            return_value=[
+                {"index_name": "vec_callable", "dimension": 1536},
+                {"index_name": "vec_embedchunk", "dimension": 1536},
+            ]
+        )
+        graph.execute = AsyncMock(side_effect=AssertionError("the vector must never be sent"))
+        app_ctx, embed = _vector_app(settings, graph)
+        with patch.object(embed, "embed_one", new_callable=AsyncMock, return_value=[0.1] * 768):
+            result = await _invoke_tool(app_ctx, "vector_search", query="q", label="Callable", project="p")
+        assert result["code"] == "DIMENSION_MISMATCH"
+        assert "768" in result["error"]
+        assert "1536" in result["error"]
 
 
 # ---------------------------------------------------------------------------

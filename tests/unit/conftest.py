@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio.proactor_events
+import asyncio.selector_events
+import ipaddress
+
 import pytest
 import pytest_socket
 from tenacity import wait_none
@@ -37,6 +41,47 @@ def _no_off_box_network():
         yield
     finally:
         pytest_socket.enable_socket()
+
+
+#: The production stack's ports (docker-compose.yml). They are loopback, so the host
+#: allowlist above lets them through.
+_PRODUCTION_PORTS = frozenset({7687, 6379, 5432})
+
+
+@pytest.fixture(autouse=True)
+def _no_production_services(monkeypatch):
+    """No unit test may connect to a production service port, or off-box, from asyncio.
+
+    pytest-socket patches `socket.connect`, which asyncio's Windows proactor never calls:
+    it connects through `ConnectEx`. So the neo4j and redis async drivers bypassed the
+    guard above entirely, and `test_vector_search_mock_tei` opened production Memgraph
+    on 7687 with a 768-dimension vector against 1536-dimension indices. Memgraph 3.15
+    segfaults on that, and the agent workflows running the unit gate put it into a crash
+    loop (2026-12-20). `sock_connect` is the one call every asyncio connect goes
+    through, on both loop families.
+    """
+
+    def refuse(address) -> None:
+        host, port = address[0], address[1]
+        if port in _PRODUCTION_PORTS:
+            msg = f"unit test tried to connect to a production service port: {host}:{port}"
+            raise RuntimeError(msg)
+        try:
+            off_box = not ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            off_box = host != "localhost"
+        if off_box:
+            raise RuntimeError(f"unit test tried to connect off-box from asyncio: {host}:{port}")
+
+    for cls in (asyncio.proactor_events.BaseProactorEventLoop, asyncio.selector_events.BaseSelectorEventLoop):
+        original = cls.sock_connect
+
+        async def guarded(self, sock, address, _original=original):
+            if isinstance(address, tuple):
+                refuse(address)
+            return await _original(self, sock, address)
+
+        monkeypatch.setattr(cls, "sock_connect", guarded)
 
 
 @pytest.fixture

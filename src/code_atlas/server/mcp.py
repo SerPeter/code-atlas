@@ -35,7 +35,7 @@ from code_atlas import __version__
 from code_atlas.backends import graph_backend_label, use_backends, use_queue
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.dream import VaultRoot, build_dream_report, report_to_dict
-from code_atlas.graph.client import GraphClient, QueryTimeoutError
+from code_atlas.graph.client import GraphClient, QueryTimeoutError, VectorDimensionError
 from code_atlas.hooks import embeddings_known_ok, main_checkout, read_session_cwd, remember_embeddings_ok
 from code_atlas.indexing.daemon import DaemonManager
 from code_atlas.indexing.orchestrator import StalenessChecker, StalenessInfo, assert_embedding_dimension_matches
@@ -1870,8 +1870,10 @@ def _register_search_tools(mcp: MCPServer) -> None:
             all_results = await app.graph.vector_search(
                 vector, label=label, limit=page_end * 3 + 1, projects=resolved_projects, threshold=threshold
             )
-        except QueryTimeoutError as exc:
-            return _error(str(exc), code="QUERY_TIMEOUT")
+        except (QueryTimeoutError, VectorDimensionError) as exc:
+            return _error(
+                str(exc), code="QUERY_TIMEOUT" if isinstance(exc, QueryTimeoutError) else "DIMENSION_MISMATCH"
+            )
         all_results = filter_raw_records(all_results, app.settings.search)
         elapsed = (time.monotonic() - t0) * 1000
 
