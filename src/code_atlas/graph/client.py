@@ -40,6 +40,7 @@ from code_atlas.schema import (
     GLOBAL_PROJECT,
     IMPORT_ATOMIC_NAME,
     IMPORT_ECOSYSTEM,
+    OVERLAY_PREFIX,
     PROVENANCE_DECLARED,
     PROVENANCE_STDLIB,
     PROVENANCE_UNDECLARED,
@@ -375,6 +376,141 @@ _IMPORT_TARGET_LABELS: tuple[NodeLabel, ...] = tuple(
         key=lambda lbl: lbl.value,
     )
 )
+
+# --- Overlay retargets (ADR-0057, plan PR9) ---------------------------------------------
+# The labels a shadowed file can hold: what a path entering or leaving an overlay's shadow set
+# hides or shows. EnvVar and ResourceFile carry the *referenced* file's path (D4) and are never
+# a shadowed endpoint; the external stubs carry none.
+_SHADOWABLE_LABELS: tuple[NodeLabel, ...] = (
+    NodeLabel.PACKAGE,
+    NodeLabel.MODULE,
+    NodeLabel.TYPE_DEF,
+    NodeLabel.CALLABLE,
+    NodeLabel.VALUE,
+    NodeLabel.DOC_FILE,
+    NodeLabel.DOC_SECTION,
+    NodeLabel.NOTE,
+)
+# Who owns a base edge decides whether an overlay copies it (plan PR9 §1.1). These are owned
+# by their SOURCE's file: a visible base source keeps its edge into a shadowed target, onto the
+# overlay's twin. Citation DOCUMENTS are the exception inside DOCUMENTS (owned by the citing,
+# i.e. target, file) and are re-resolved by key instead (C31). Never: CONTAINS (Hook B and uid
+# routing), READS_ENV / REFERENCES_FILE / DEPENDS_ON (D4 targets, never shadowed),
+# CO_CHANGES_WITH (D13), SIMILAR_TO.
+_RETARGET_IN_TYPES: tuple[RelType, ...] = (
+    RelType.CALLS,
+    RelType.IMPORTS,
+    RelType.USES_TYPE,
+    RelType.INHERITS,
+    RelType.IMPLEMENTS,
+    RelType.OVERRIDES,
+    RelType.TESTS,
+    RelType.EXPORTS,
+    RelType.REFERENCES,
+    RelType.FEEDS,
+    RelType.HANDLES_ROUTE,
+    RelType.HANDLES_EVENT,
+    RelType.HANDLES_COMMAND,
+    RelType.REGISTERED_BY,
+    RelType.DOCUMENTS,
+    RelType.LINKS_TO,
+    RelType.SUPERSEDES,
+    RelType.CONTRADICTS,
+    RelType.DERIVED_FROM,
+)
+# Owned by their TARGET's file: a cross-file DEFINES by the member's parse (the `_recreate_*`
+# carve-out), an INJECTED_INTO by the consumer's detector. A shadowed source keeps its edge
+# into a visible base target, from the overlay's twin (C30).
+_RETARGET_OUT_TYPES: tuple[RelType, ...] = (RelType.DEFINES, RelType.INJECTED_INTO)
+_RETARGET_PLAIN = "|".join((*_RETARGET_IN_TYPES, *_RETARGET_OUT_TYPES))
+_RETARGET_OVL = "|".join(overlay_type(t) for t in (*_RETARGET_IN_TYPES, *_RETARGET_OUT_TYPES))
+# Every relationship type but CONTAINS, plain and overlay: what a re-point (C28 i) moves.
+# CONTAINS is Hook B's and uid routing's (R3), apart from the one revert case it handles itself.
+_REPOINT_TYPES: tuple[RelType, ...] = tuple(t for t in RelType if t is not RelType.CONTAINS)
+_REPOINT_OVL = "|".join(overlay_type(t) for t in _REPOINT_TYPES)
+_ANY_PLAIN = "|".join(RelType)
+# One seek per this many paths or uids.
+_OVERLAY_SEEK_CHUNK = 500
+
+
+@dataclass(frozen=True, slots=True)
+class RetargetStats:
+    """What one :meth:`GraphClient.retarget_overlay_edges` call changed (plan PR9)."""
+
+    created: int = 0
+    deleted: int = 0
+    kept: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _RetargetPlan:
+    """The reads of a retarget sweep: the edges it wants and the retarget edges that exist,
+    each keyed ``(from uid, overlay type, to uid, link_type or '')``."""
+
+    desired: dict[tuple[str, str, str, str], dict[str, Any]]
+    existing: set[tuple[str, str, str, str]]
+
+
+def _repoint_merge_query(rel_type: str) -> str:
+    """A re-pointed edge's write: an overlay type in the row's view ``e.v``, a plain type as is;
+    DOCUMENTS keyed by its link type as well. ``ON CREATE`` only, so an edge the overlay's own
+    resolution already wrote keeps its own (fresher) facts."""
+    keys = ["view: e.v"] if rel_type.startswith(OVERLAY_PREFIX) else []
+    if base_type(rel_type) == RelType.DOCUMENTS:
+        keys.append("link_type: e.lt")
+    body = f" {{{', '.join(keys)}}}" if keys else ""
+    return (
+        f"UNWIND $rels AS e MATCH (a:{NodeLabel.ENTITY} {{uid: e.a}}), (b:{NodeLabel.ENTITY} {{uid: e.b}}) "
+        f"MERGE (a)-[r:{rel_type}{body}]->(b) ON CREATE SET r += e.props"
+    )
+
+
+def _retarget_desired(
+    rows: list[dict[str, Any]],
+    shadow: Mapping[str, bool],
+    twin: Callable[[str], str],
+    twins: Mapping[str, str | None],
+) -> tuple[dict[tuple[str, str, str, str], dict[str, Any]], list[dict[str, Any]]]:
+    """Apply the ownership rule to base edges ``{a, afp, t, b, bfp, props}`` (plan PR9 §1.1).
+
+    Returns the wanted retarget edges, keyed ``(from, overlay type, to, link_type)``, and the
+    citations ``{entity, citation}`` out of a shadowed document into a visible entity, which are
+    re-resolved by key rather than copied. *twins* maps each existing twin uid to its
+    ``content_hash``, which decides whether a retargeted anchor is stale.
+    """
+    desired: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    citations: list[dict[str, Any]] = []
+    for r in rows:
+        props = {k: v for k, v in (r["props"] or {}).items() if k not in ("view", "retarget")}
+        lt = props.get("link_type") or ""
+        a_hidden, b_hidden = r["afp"] in shadow, r["bfp"] in shadow
+        if r["t"] == RelType.DOCUMENTS and lt == "citation":
+            if a_hidden and not b_hidden and props.get("citation"):
+                citations.append({"entity": r["b"], "citation": props["citation"]})
+            continue
+        if r["t"] in _RETARGET_OUT_TYPES:
+            if not (a_hidden and not b_hidden and twin(r["a"]) in twins):
+                continue
+            key = (twin(r["a"]), overlay_type(r["t"]), r["b"], lt)
+        else:
+            if a_hidden or not b_hidden or twin(r["b"]) not in twins:
+                continue
+            key = (r["a"], overlay_type(r["t"]), twin(r["b"]), lt)
+            if lt == "anchor":
+                props["stale"] = props.get("anchor_hash") != twins[twin(r["b"])]
+        desired[key] = props
+    return desired, citations
+
+
+def _retarget_merge_query(rel_type: str) -> str:
+    """A retarget edge's write: ``OVL_<T> {view: $w, retarget: true}`` (DOCUMENTS keyed by its
+    link type too), its facts refreshed from the base edge it copies on every sweep."""
+    lt = ", link_type: e.lt" if base_type(rel_type) == RelType.DOCUMENTS else ""
+    return (
+        f"UNWIND $rels AS e MATCH (a:{NodeLabel.ENTITY} {{uid: e.a}}), (b:{NodeLabel.ENTITY} {{uid: e.b}}) "
+        f"MERGE (a)-[r:{rel_type} {{view: $w, retarget: true{lt}}}]->(b) SET r += e.props"
+    )
+
 
 _POST_BATCH_REL_TYPES: frozenset[RelType] = frozenset(
     {
@@ -971,6 +1107,8 @@ class UpsertResult:
     deleted: list[str] = field(default_factory=list)  # qualified_names removed from file
     unchanged: list[str] = field(default_factory=list)  # qualified_names with matching content_hash
     modified_significance: dict[str, str] = field(default_factory=dict)  # qualified_name → Significance value
+    # Unchanged content at a new position: no delta, but a reader of the file sees it move (plan PR9 C32).
+    shifted: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -1045,6 +1183,7 @@ def _classify_file(
             deleted=[strip_uid(uid) for uid in deleted_uids],
             unchanged=[strip_uid(uid) for uid in unchanged_uids],
             modified_significance=mod_significance,
+            shifted=[strip_uid(e.qualified_name) for e in shifted],
         ),
     )
 
@@ -1558,6 +1697,9 @@ class _CallLookup:
     # An overlay's lookup (ADR-0057, plan PR8a): the uids its rows took from the base. An edge
     # into one is written as OVL_<T> {view}. Empty for a full project.
     base_uids: frozenset[str] = frozenset()
+    # The base uids among them in a file this run is about to parse into the overlay (plan PR9,
+    # C28 ii): a rel whose winner is one is deferred, not linked to a copy about to be hidden.
+    pending_uids: frozenset[str] = frozenset()
 
 
 def _typedef_init_uid(typedef_uid: str, lk: _CallLookup) -> str | None:
@@ -3039,12 +3181,27 @@ class GraphClient:
             {"p": project, "f": file_path},
         )
 
+    async def clear_overlay_gate_hashes(self, project: str) -> None:
+        """Forget *project*'s stored ``file_hash`` and ``rels_hash`` on every file-level node, so
+        its next run re-parses every file it holds and rewrites their relationships (ADR-0057,
+        plan PR9 §7.3): what an overlay resolved into a base that has since moved. One statement
+        per label, inline, as every gate-property write is."""
+        for label in FILE_HASH_LABELS:
+            await self.execute_write(
+                f"MATCH (n:{label} {{project_name: $p}}) SET n.file_hash = NULL, n.rels_hash = NULL",
+                {"p": project},
+            )
+
     def set_overlay(self, project: str, ctx: OverlayContext | None) -> None:
         """Register *project* as an overlay written with *ctx*, or with None as not one (plan D8)."""
         if ctx is None:
             self._overlays.pop(project, None)
         else:
             self._overlays[project] = ctx
+
+    def overlay_context(self, project: str) -> OverlayContext | None:
+        """The overlay context registered for *project* by :meth:`set_overlay`, or None."""
+        return self._overlays.get(project)
 
     async def _overlay_candidates(self, project: str) -> tuple[OverlayContext, Mapping[str, bool]] | None:
         """*project*'s overlay context and current shadow set, or None when it is not an overlay.
@@ -3068,6 +3225,392 @@ class GraphClient:
             return None
         inputs = await self.get_view_inputs(project)
         return ctx, dict.fromkeys((inputs or {}).get("shadow_paths") or (), True)
+
+    # --- Re-pointing and retargeting (ADR-0057, plan PR9) ----------------------------------
+    # Ownership is read from stored rows (project_name, file_path), never parsed out of a uid.
+    # A twin's uid is built from the stored pairing exactly as View.twin_uids does: the same
+    # qualified name under the other project's prefix.
+
+    async def _nodes_in_paths(self, project: str, paths: Collection[str]) -> dict[str, tuple[str, str | None, str]]:
+        """``uid -> (file_path, content_hash, label)`` of *project*'s shadowable nodes in *paths*.
+
+        One statement per label and chunk, each on the label's (project_name, file_path)
+        composite index -- a bare file_path seek would return every worktree's copy of the path.
+        """
+        out: dict[str, tuple[str, str | None, str]] = {}
+        fps = sorted(paths)
+        for label in _SHADOWABLE_LABELS:
+            for chunk in batched(fps, _OVERLAY_SEEK_CHUNK, strict=False):
+                for r in await self.execute(
+                    f"UNWIND $fps AS fp MATCH (n:{label} {{project_name: $p, file_path: fp}}) "
+                    "RETURN n.uid AS uid, n.file_path AS fp, n.content_hash AS h",
+                    {"p": project, "fps": list(chunk)},
+                ):
+                    out[r["uid"]] = (r["fp"], r["h"], label.value)
+        return out
+
+    async def _existing_uids(self, uids: Collection[str]) -> dict[str, str | None]:
+        """``uid -> content_hash`` for the uids in *uids* that exist."""
+        out: dict[str, str | None] = {}
+        for chunk in batched(sorted(uids), _OVERLAY_SEEK_CHUNK, strict=False):
+            for r in await self.execute(
+                f"UNWIND $uids AS u MATCH (n:{NodeLabel.ENTITY} {{uid: u}}) RETURN n.uid AS uid, n.content_hash AS h",
+                {"uids": list(chunk)},
+            ):
+                out[r["uid"]] = r["h"]
+        return out
+
+    async def _edges_at(self, uids: Collection[str], pattern: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """Rows of *pattern* -- a query tail after ``UNWIND $us AS u`` -- over *uids*, chunked."""
+        rows: list[dict[str, Any]] = []
+        for chunk in batched(sorted(uids), _OVERLAY_SEEK_CHUNK, strict=False):
+            rows += await self.execute(f"UNWIND $us AS u {pattern}", {**params, "us": list(chunk)})
+        return rows
+
+    async def _write_edges_by_type(
+        self, rows: list[dict[str, Any]], make_query: Callable[[str], str], **params: Any
+    ) -> None:
+        """Write ``{t, a, b, lt, props}`` rows grouped by relationship type, chunked; *make_query*
+        renders one type's statement over ``UNWIND $rels AS e``."""
+        for rel_type, group in groupby(sorted(rows, key=itemgetter("t")), key=itemgetter("t")):
+            for chunk in batched(list(group), _CALLS_WRITE_CHUNK, strict=False):
+                await self.execute_write(make_query(rel_type), {"rels": list(chunk), **params})
+
+    async def repoint_overlay_edges(
+        self, project: str, *, entered: Collection[str], siblings: Collection[str] = ()
+    ) -> dict[str, list[str]]:
+        """Move *project*'s own overlay edges off the base nodes in *entered*, paths that just
+        entered its shadow set, onto its twins (ADR-0057, plan PR9 C28 i).
+
+        An overlay resolved its unchanged-in-this-flush files against the base copy of a path it
+        later changed -- a later batch of a first index, or a watch-mode edit -- so its ``OVL_``
+        edges still name the copy its view now hides. Each one, in both directions, moves:
+
+        - onto the twin of every endpoint in *entered*; written plain when both new endpoints are
+          the checkout's own, ``OVL_<T>`` in the edge's own view otherwise; ``ON CREATE`` only,
+          so an edge the overlay's own resolution just wrote keeps its fresher facts;
+        - deleted outright when a needed twin does not exist -- the overlay removed or renamed
+          the target, and its view holds nothing for the edge to reach.
+
+        *siblings* are the other overlays of the same checkout -- a monorepo worktree's root and
+        sub-projects. Their edges into what *project* now hides move too: an unchanged sibling's
+        import of the base copy lands on *project*'s twin, as a plain edge between the two, the
+        way a full copy's does. The caller names them; membership of a checkout is never parsed
+        out of a project name here.
+
+        Never a retarget (those are the sweep's), never CONTAINS (Hook B's, R3). A citation is
+        matched by key, not by identity (R4): one whose citing entity is the overlay's is deleted,
+        and its ``citations`` are returned ``{uid: raws}`` for the caller to re-resolve through
+        the overlay's lookup; a sibling's citation is left alone. Anchors moved onto a twin are
+        re-checked for staleness.
+        """
+        ctx = self._overlays.get(project)
+        if ctx is None or not entered:
+            return {}
+        base = ctx.base
+        moved = await self._nodes_in_paths(base, entered)
+        if not moved:
+            return {}
+        views = sorted({project, *siblings})
+        params = {"views": views}
+        filt = "WHERE r.view IN $views AND r.retarget IS NULL"
+        inbound = await self._edges_at(
+            moved,
+            f"MATCH (b:{NodeLabel.ENTITY} {{uid: u}})<-[r:{_REPOINT_OVL}]-(a) {filt} "
+            "RETURN a.uid AS a, a.project_name AS ap, type(r) AS t, u AS b, b.project_name AS bp, "
+            "r.view AS v, properties(r) AS props, a.citations AS cites",
+            params,
+        )
+        outbound = await self._edges_at(
+            moved,
+            f"MATCH (a:{NodeLabel.ENTITY} {{uid: u}})-[r:{_REPOINT_OVL}]->(b) {filt} "
+            "RETURN u AS a, a.project_name AS ap, type(r) AS t, b.uid AS b, b.project_name AS bp, "
+            "r.view AS v, properties(r) AS props, b.citations AS cites",
+            params,
+        )
+        old: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        for r in (*inbound, *outbound):
+            lt = (r["props"] or {}).get("link_type") or ""
+            if lt == "citation" and r["v"] != project:
+                continue  # a sibling's citation: its key is resolved through the sibling's lookup
+            old[(r["a"], r["t"], r["b"], lt, r["v"])] = r
+        if not old:
+            return {}
+
+        def twin(uid: str) -> str:
+            return project + uid[len(base) :]
+
+        twins = await self._existing_uids({twin(u) for u in moved})
+        requeue: dict[str, list[str]] = {}
+        new: list[dict[str, Any]] = []
+        for (a, t, b, lt, v), r in old.items():
+            if lt == "citation" and r["bp"] == project:
+                requeue[b] = list(r["cites"] or [])
+                continue
+            na, nb = (twin(a) if a in moved else a), (twin(b) if b in moved else b)
+            if (a in moved and na not in twins) or (b in moved and nb not in twins):
+                continue  # the overlay removed what the edge reached: nothing to move it onto
+            own = (a in moved or r["ap"] in views) and (b in moved or r["bp"] in views)
+            props = {k: v for k, v in (r["props"] or {}).items() if k not in ("view", "retarget")}
+            new.append({"t": base_type(t) if own else t, "a": na, "b": nb, "lt": lt, "v": v, "props": props})
+
+        await self._write_edges_by_type(new, _repoint_merge_query)
+        await self._write_edges_by_type(
+            [{"t": t, "a": a, "b": b, "lt": lt, "v": v} for a, t, b, lt, v in old],
+            lambda t: (
+                f"UNWIND $rels AS e MATCH (a:{NodeLabel.ENTITY} {{uid: e.a}})-[r:{t}]->"
+                f"(b:{NodeLabel.ENTITY} {{uid: e.b}}) "
+                "WHERE r.view = e.v AND r.retarget IS NULL AND coalesce(r.link_type, '') = e.lt DELETE r"
+            ),
+        )
+        anchored = {e["b"] for e in new if e["lt"] == "anchor" and e["b"] in twins}
+        if anchored:
+            await self.invalidate_stale_anchors(anchored)
+        logger.debug(
+            "Overlay '{}': re-pointed {} edge(s) onto twins, dropped {}, re-resolving {} citing entit(ies)",
+            project,
+            len(new),
+            len(old) - len(new) - len(requeue),
+            len(requeue),
+        )
+        return requeue
+
+    async def repoint_overlay_edges_to_base(
+        self, project: str, *, paths: Collection[str], siblings: Collection[str] = ()
+    ) -> int:
+        """Hand *project*'s own edges into its copies of *paths* -- files reverted to the base's
+        content -- back to the base's copies (ADR-0057, plan PR9 C28 i). Returns how many moved.
+
+        Called between the shadow-set removal and the delete of the overlay's copies. Each plain
+        edge between a reverting node and one of the overlay's other files is deleted; the ones
+        the overlay still owns are re-written onto the base copy as ``OVL_<T> {view}`` (R2):
+
+        - into a reverting node, an edge owned by its source's file (the overlay's, which did not
+          revert); a CONTAINS only from one of its Package twins, as Hook B's bridge (R3);
+        - out of a reverting node, an edge owned by its target's file: a cross-file DEFINES, an
+          INJECTED_INTO, a citation (identical bytes, so identical keys).
+
+        The rest -- owned by the reverted file, now the base's -- are the retarget sweep's to
+        derive. With no plain edge from another file left on it, a twin is deleted outright
+        rather than kept as a zombie beside the base copy (``_batch_delete_entities``).
+
+        *siblings* are the other overlays of the same checkout (see :meth:`repoint_overlay_edges`):
+        a sibling's plain edge into a reverting twin is handed back the same way, as ``OVL_<T>``
+        in the sibling's own view.
+        """
+        ctx = self._overlays.get(project)
+        if ctx is None or not paths:
+            return 0
+        base = ctx.base
+        nodes = await self._nodes_in_paths(project, paths)
+        if not nodes:
+            return 0
+        params = {"w": project, "views": sorted({project, *siblings}), "paths": sorted(paths)}
+        other = "WHERE x.project_name IN $views AND NOT (x.project_name = $w AND coalesce(x.file_path, '') IN $paths)"
+        inbound = await self._edges_at(
+            nodes,
+            f"MATCH (n:{NodeLabel.ENTITY} {{uid: u}})<-[r:{_ANY_PLAIN}]-(x) {other} "
+            f"RETURN x.uid AS a, type(r) AS t, u AS b, x.project_name AS xp, properties(r) AS props, "
+            f"x:{NodeLabel.PACKAGE} AS pkg",
+            params,
+        )
+        outbound = await self._edges_at(
+            nodes,
+            f"MATCH (n:{NodeLabel.ENTITY} {{uid: u}})-[r:{_ANY_PLAIN}]->(x) {other} "
+            "RETURN u AS a, type(r) AS t, x.uid AS b, x.project_name AS xp, properties(r) AS props, false AS pkg",
+            params,
+        )
+        if not inbound and not outbound:
+            return 0
+
+        def base_copy(uid: str) -> str:
+            return base + uid[len(project) :]
+
+        copies = await self._existing_uids({base_copy(u) for u in nodes})
+        out_types = {*_RETARGET_OUT_TYPES, RelType.DOCUMENTS}
+        new: list[dict[str, Any]] = []
+        old: list[dict[str, Any]] = []
+        for into, rows in ((True, inbound), (False, outbound)):
+            for r in rows:
+                props = dict(r["props"] or {})
+                lt = props.get("link_type") or ""
+                old.append({"t": r["t"], "a": r["a"], "b": r["b"], "lt": lt})
+                citation = r["t"] == RelType.DOCUMENTS and lt == "citation"
+                if into:
+                    keep = (r["t"] == RelType.CONTAINS and r["pkg"]) or (
+                        r["t"] not in (*_RETARGET_OUT_TYPES, RelType.CONTAINS) and not citation
+                    )
+                else:
+                    keep = r["t"] in out_types and (r["t"] != RelType.DOCUMENTS or citation)
+                end = r["b"] if into else r["a"]
+                if not keep or base_copy(end) not in copies:
+                    continue
+                a, b = (r["a"], base_copy(end)) if into else (base_copy(end), r["b"])
+                new.append({"t": overlay_type(r["t"]), "a": a, "b": b, "lt": lt, "v": r["xp"], "props": props})
+
+        await self._write_edges_by_type(new, _repoint_merge_query)
+        await self._write_edges_by_type(
+            old,
+            lambda t: (
+                f"UNWIND $rels AS e MATCH (a:{NodeLabel.ENTITY} {{uid: e.a}})-[r:{t}]->"
+                f"(b:{NodeLabel.ENTITY} {{uid: e.b}}) WHERE coalesce(r.link_type, '') = e.lt DELETE r"
+            ),
+        )
+        logger.debug("Overlay '{}': handed {} edge(s) back to the base's copies", project, len(new))
+        return len(new)
+
+    async def retarget_overlay_edges(self, project: str, *, paths: Collection[str] | None = None) -> RetargetStats:
+        """Make *project*'s retarget edges over *paths* (None: its whole shadow set) what the
+        ownership rule says they are (ADR-0057, plan PR9 §1).
+
+        A base edge whose owning file is visible in the overlay, with its other end in a shadowed
+        file, is copied onto the overlay's twin of that end as ``OVL_<T> {view, retarget: true}``:
+
+        - owned by its source (``_RETARGET_IN_TYPES``): a visible base source, a shadowed target
+          with a twin -> ``(source)-[OVL_T]->(twin)``. Inferred IMPLEMENTS is never copied: it is
+          derived from the Protocol's methods, which live in the shadowed file (R6);
+        - owned by its target (``_RETARGET_OUT_TYPES``): a shadowed source with a twin, a visible
+          target -> ``(twin)-[OVL_T]->(target)`` (C30);
+        - a citation out of a shadowed document into a visible citing entity is re-resolved by its
+          key through the overlay's citation lookup (C31, option b; R5): a retitled document
+          answers to a different key, so a copy by identity would be a false citation. A target
+          the base holds is left alone -- that would be a base-to-base overlay edge (Phase 2).
+
+        Nothing owned by a shadowed file is ever copied out of it (C1): the overlay re-parsed
+        that file and owns its edges. The existing retarget edges are read at every node of both
+        projects in *paths*, in both directions -- a base endpoint that has just become shadowed
+        included (R1) -- and diffed against the wanted set: what is no longer wanted is deleted,
+        the rest merged with fresh facts. Never delete-all-then-rebuild, which would leave a window
+        with no retarget at all.
+        """
+        overlay = await self._overlay_candidates(project)
+        if overlay is None:
+            return RetargetStats()
+        plan = await self._retarget_plan(project, overlay, paths)
+        return await self._retarget_apply(project, plan)
+
+    async def _retarget_plan(
+        self,
+        project: str,
+        overlay: tuple[OverlayContext, Mapping[str, bool]],
+        paths: Collection[str] | None,
+    ) -> _RetargetPlan:
+        """The reads of :meth:`retarget_overlay_edges`: what it wants, and what exists."""
+        ctx, shadow = overlay
+        base = ctx.base
+        scope = set(shadow) if paths is None else set(paths)
+        if not scope:
+            return _RetargetPlan({}, set())
+        base_nodes = await self._nodes_in_paths(base, scope)
+        own_nodes = await self._nodes_in_paths(project, scope)
+
+        def twin(uid: str) -> str:
+            return project + uid[len(base) :]
+
+        hidden = {u for u, (fp, _, _) in base_nodes.items() if fp in shadow}
+        visible = base_nodes.keys() - hidden
+        wanted_twins = {twin(u) for u in hidden}
+        twins: dict[str, str | None] = {u: h for u, (_, h, _) in own_nodes.items() if u in wanted_twins}
+        if missing := wanted_twins - twins.keys():
+            twins.update(await self._existing_uids(missing))
+        with_twin = {u for u in hidden if twin(u) in twins}
+        doc_labels = {NodeLabel.DOC_FILE.value, NodeLabel.DOC_SECTION.value, NodeLabel.NOTE.value}
+        hidden_docs = {u for u in hidden if base_nodes[u][2] in doc_labels}
+
+        params = {"b": base}
+        filt = "WHERE x.project_name = $b AND coalesce(r.inferred, false) = false"
+        rows = await self._edges_at(
+            with_twin | visible,
+            f"MATCH (y:{NodeLabel.ENTITY} {{uid: u}})<-[r:{_RETARGET_PLAIN}]-(x) {filt} "
+            "RETURN x.uid AS a, x.file_path AS afp, type(r) AS t, u AS b, y.file_path AS bfp, "
+            "properties(r) AS props",
+            params,
+        )
+        rows += await self._edges_at(
+            with_twin | hidden_docs | visible,
+            f"MATCH (y:{NodeLabel.ENTITY} {{uid: u}})-[r:{_RETARGET_PLAIN}]->(x) {filt} "
+            "RETURN u AS a, y.file_path AS afp, type(r) AS t, x.uid AS b, x.file_path AS bfp, "
+            "properties(r) AS props",
+            params,
+        )
+        # Every twin a row may land on that the seek above did not see (a twin outside *paths*).
+        if paths is not None:
+            ends = {r["a"] for r in rows if r["afp"] in shadow} | {r["b"] for r in rows if r["bfp"] in shadow}
+            if extra := {twin(u) for u in ends} - twins.keys():
+                twins.update(await self._existing_uids(extra))
+
+        desired, citations = _retarget_desired(rows, shadow, twin, twins)
+        if citations:
+            desired.update(await self._retarget_citations(project, citations))
+
+        existing: set[tuple[str, str, str, str]] = set()
+        anchors = base_nodes.keys() | own_nodes.keys()
+        ret = "r.view = $w AND r.retarget = true"
+        for pattern in (
+            (
+                f"MATCH (n:{NodeLabel.ENTITY} {{uid: u}})<-[r:{_RETARGET_OVL}]-(o) WHERE {ret} "
+                "RETURN o.uid AS a, type(r) AS t, u AS b, r.link_type AS lt"
+            ),
+            (
+                f"MATCH (n:{NodeLabel.ENTITY} {{uid: u}})-[r:{_RETARGET_OVL}]->(o) WHERE {ret} "
+                "RETURN u AS a, type(r) AS t, o.uid AS b, r.link_type AS lt"
+            ),
+        ):
+            found = await self._edges_at(anchors, pattern, {"w": project})
+            existing |= {(r["a"], r["t"], r["b"], r["lt"] or "") for r in found}
+        return _RetargetPlan(desired, existing)
+
+    async def _retarget_citations(
+        self, project: str, citations: list[dict[str, Any]]
+    ) -> dict[tuple[str, str, str, str], dict[str, Any]]:
+        """Re-resolve the base's citations out of documents *project* shadows through its own
+        citation lookup (C31, option b): ``{entity, citation}`` rows, keyed by the rendered key
+        the base edge carries (R5) -- never every citation of the citing entity."""
+        lookup = await self.build_citation_lookup(project)
+        out: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+        for c in citations:
+            key = _citation_key(c["citation"])
+            if key is None:
+                continue
+            target = _pick_citation_target(key, lookup)
+            if target is None or target[0] in lookup.base_uids or target[0] == c["entity"]:
+                continue
+            out[(target[0], overlay_type(RelType.DOCUMENTS), c["entity"], "citation")] = {
+                "link_type": "citation",
+                "citation": _render_citation_key(key),
+                "confidence": target[1],
+            }
+        return out
+
+    async def _retarget_apply(self, project: str, plan: _RetargetPlan) -> RetargetStats:
+        """The writes of :meth:`retarget_overlay_edges`: delete what is no longer wanted, merge
+        the rest -- one statement per type and chunk, MERGE keyed so a rerun adds nothing."""
+        stale = plan.existing - plan.desired.keys()
+        await self._write_edges_by_type(
+            [{"t": t, "a": a, "b": b, "lt": lt} for a, t, b, lt in stale],
+            lambda t: (
+                f"UNWIND $rels AS e MATCH (a:{NodeLabel.ENTITY} {{uid: e.a}})-[r:{t}]->"
+                f"(b:{NodeLabel.ENTITY} {{uid: e.b}}) "
+                "WHERE r.view = $w AND r.retarget = true AND coalesce(r.link_type, '') = e.lt DELETE r"
+            ),
+            w=project,
+        )
+        await self._write_edges_by_type(
+            [{"t": t, "a": a, "b": b, "lt": lt, "props": props} for (a, t, b, lt), props in plan.desired.items()],
+            _retarget_merge_query,
+            w=project,
+        )
+        kept = len(plan.desired.keys() & plan.existing)
+        stats = RetargetStats(created=len(plan.desired) - kept, deleted=len(stale), kept=kept)
+        if stats.created or stats.deleted:
+            logger.debug(
+                "Overlay '{}': {} retarget edge(s) created, {} deleted, {} kept",
+                project,
+                stats.created,
+                stats.deleted,
+                stats.kept,
+            )
+        return stats
 
     async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]:
         """*base*'s shadow keys (ADR-0057): ``{file_path: raw_hash}`` from its file-level nodes and
@@ -3395,6 +3938,8 @@ class GraphClient:
             records.extend({**r, "lbl": label.value} for r in rows)
         overlay = await self._overlay_candidates(project_name)
         base_uids: set[str] = set()
+        # Base targets in a file this run is about to parse into the overlay (C28 ii).
+        pending_uids: set[str] = set()
         if overlay is not None:
             # The base's targets after the overlay's own, outside the shadow set, and never one
             # whose qualified name the overlay holds itself (ADR-0057, plan PR8a).
@@ -3408,6 +3953,7 @@ class GraphClient:
                 kept = [r for r in rows if r["fp"] not in overlay[1] and r["qn"] not in own_qns]
                 records.extend({**r, "lbl": label.value} for r in kept)
                 base_uids.update(r["uid"] for r in kept)
+                pending_uids.update(r["uid"] for r in kept if r["fp"] in overlay[0].pending)
         internal_map: dict[str, str] = {}
         py_importers: set[str] = set()  # uids of Python-file entities (prefix fallback is Python-only)
         # uid -> label, so the IMPORTS write can match on a label-property index
@@ -3440,6 +3986,7 @@ class GraphClient:
         ext_packages: dict[tuple[str, str], dict[str, str]] = {}  # (ecosystem, top_level) → node props
         ext_symbols: dict[tuple[str, str], dict[str, str]] = {}  # (ecosystem, dotted_path) → node props
         inexact: list[ParsedRelationship] = []
+        deferred: list[ParsedRelationship] = []
 
         for rel in import_rels:
             to_name = rel.to_name
@@ -3471,6 +4018,14 @@ class GraphClient:
                     while target_uid is None and "." in prefix:
                         prefix = prefix.rsplit(".", 1)[0]
                         target_uid = internal_map.get(prefix)
+            if target_uid is not None and target_uid in pending_uids:
+                # An overlay's base target this run is about to replace (C28 ii): retried at the
+                # next flush rather than linked -- and never by the prefix fallback, whose guess
+                # a later, better answer would not remove (ATL-204).
+                if inexact and inexact[-1] is rel:
+                    inexact.pop()
+                deferred.append(rel)
+                continue
             if target_uid is not None:
                 edge: dict[str, Any] = {"from_uid": from_uid, "to_uid": target_uid}
                 if is_type_only:
@@ -3624,7 +4179,7 @@ class GraphClient:
             len(ext_symbols),
             len(inexact),
         )
-        return ReplayableRels(stale_candidates=inexact)
+        return ReplayableRels(unresolved=deferred, stale_candidates=inexact)
 
     async def _reuse_base_stubs(
         self,
@@ -3891,6 +4446,11 @@ class GraphClient:
                 replay.unresolved.append(rel)
                 continue
             candidate_uids, strategy = result
+            if lookup.pending_uids and not lookup.pending_uids.isdisjoint(candidate_uids):
+                # An overlay's base candidate this run is about to replace (C28 ii): retried at
+                # the next flush, by which time its own copy exists and the base's is hidden.
+                replay.unresolved.append(rel)
+                continue
             if strategy not in _FILE_LOCAL_STRATEGIES:
                 replay.stale_candidates.append(rel)
             # A lone candidate is not enough on its own: an unverified receiver yields
@@ -4950,7 +5510,7 @@ class GraphClient:
             f"MATCH (c:{NodeLabel.TYPE_DEF} {{project_name: $project}}) "
             "WHERE c.kind = 'class' AND c.uid <> p.uid "
             f"AND NOT (c)-[:{inherits}]->({{name: 'Protocol'}}) "
-            f"MATCH (c)-[:{defines}]->(cm:{NodeLabel.CALLABLE}) "
+            f"MATCH (c)-[cd:{defines}]->(cm:{NodeLabel.CALLABLE}) WHERE {own_view.format('cd')} "
             "WITH p, pms, c, collect(DISTINCT cm.name) AS cms "
             "WHERE all(x IN pms WHERE x IN cms) "
             "RETURN DISTINCT c.uid AS f, p.uid AS t, p.project_name = $b AS into_base",
@@ -4966,8 +5526,8 @@ class GraphClient:
             f"WHERE {visible.format('p')} "
             f"MATCH (p)-[d:{defines}]->(pm:{NodeLabel.CALLABLE}) "
             f"WHERE {own_view.format('d')} AND {visible.format('pm')} "
-            f"MATCH (c)-[:{defines}]->(cm:{NodeLabel.CALLABLE}) "
-            "WHERE cm.name = pm.name AND NOT pm.name STARTS WITH '__' "
+            f"MATCH (c)-[cd:{defines}]->(cm:{NodeLabel.CALLABLE}) "
+            f"WHERE {own_view.format('cd')} AND cm.name = pm.name AND NOT pm.name STARTS WITH '__' "
             "RETURN DISTINCT cm.uid AS f, pm.uid AS t, (cm.project_name = $b OR pm.project_name = $b) AS into_base",
             params,
         )
@@ -5064,7 +5624,8 @@ class GraphClient:
                     target_uid = candidates[0][0]
                     strategy = "project_unique"
 
-            if target_uid is None:
+            if target_uid is None or target_uid in lookup.pending_uids:
+                # Nothing, or an overlay's base candidate this run is about to replace (C28 ii).
                 replay.unresolved.append(rel)
             else:
                 key = (from_uid, target_uid)
@@ -5264,6 +5825,7 @@ class GraphClient:
         typedef_names = {r["name"] for r in typedef_records if r["name"]}
 
         base_uids: set[str] = set()
+        uid_fp: dict[str, str] = {}
         if overlay is not None:
             await self._union_base_call_lookup(
                 project_name,
@@ -5276,7 +5838,9 @@ class GraphClient:
                 stub_callables=stub_callables,
                 typedef_names=typedef_names,
                 base_uids=base_uids,
+                base_fps=uid_fp,
             )
+        pending = overlay[0].pending if overlay is not None else frozenset()
 
         return _CallLookup(
             name_to_callables=name_to_callables,
@@ -5287,6 +5851,7 @@ class GraphClient:
             stub_callables=frozenset(stub_callables),
             typedef_names=frozenset(typedef_names),
             base_uids=frozenset(base_uids),
+            pending_uids=frozenset(u for u in base_uids if uid_fp.get(u) in pending) if pending else frozenset(),
         )
 
     async def _union_base_call_lookup(
@@ -5302,6 +5867,7 @@ class GraphClient:
         stub_callables: set[str],
         typedef_names: set[str],
         base_uids: set[str],
+        base_fps: dict[str, str],
     ) -> None:
         """Add an overlay's base rows to its call lookup, in place (ADR-0057, plan PR8a).
 
@@ -5328,6 +5894,7 @@ class GraphClient:
             name_to_callables.setdefault(r["name"], []).append((r["uid"], r["fp"] or "", r["vis"] or "public"))
             uid_to_info[r["uid"]] = (r["name"], r["fp"] or "")
             base_uids.add(r["uid"])
+            base_fps[r["uid"]] = r["fp"] or ""
 
         for r in await self.execute(
             f"MATCH (n:{NodeLabel.TYPE_DEF} {{project_name: $p}}) "
@@ -5339,6 +5906,7 @@ class GraphClient:
             if r["name"]:
                 typedef_names.add(r["name"])
             base_uids.add(r["uid"])
+            base_fps[r["uid"]] = r["fp"] or ""
 
         ovl_imports = overlay_type(RelType.IMPORTS)
         for lbl in (NodeLabel.MODULE, NodeLabel.PACKAGE):

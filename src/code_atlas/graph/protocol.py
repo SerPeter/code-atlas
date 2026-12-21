@@ -228,10 +228,17 @@ class OverlayContext:
     overlay reads through. A monorepo sub-project is a project of its own here, registered
     with its paired base sub-project, so no sub pairing is carried: everything a writer needs
     is one Project node's ``base_project``, which is also all the AST consumer reads.
-    The shadow set is not held here: it changes per flush, so its readers re-read it.
+    The shadow set is not held here: it changes per batch, so its readers re-read it.
+
+    *pending* is in-process run state, never stored (plan PR9, C28 ii): the paths this run is
+    about to parse into the overlay that the shadow set does not hold yet. A resolver defers a
+    rel whose winner is a base node in one of them, rather than link it to a copy the run is
+    about to hide. The AST stage drops a path once its batch has settled it, and drops them all
+    before the final flush, so a path that never arrives cannot hold an edge back for good.
     """
 
     base: str
+    pending: frozenset[str] = frozenset()
 
 
 if TYPE_CHECKING:
@@ -239,6 +246,7 @@ if TYPE_CHECKING:
         CallStats,
         EmbedChunkWrite,
         ReplayableRels,
+        RetargetStats,
         UpsertResult,
         _AnchorLookup,
         _CallLookup,
@@ -352,9 +360,33 @@ if TYPE_CHECKING:
         # __init__.py.
         def set_overlay(self, project: str, ctx: OverlayContext | None) -> None: ...
 
+        def overlay_context(self, project: str) -> OverlayContext | None: ...
+
+        # Keeping an overlay's edges where its view needs them (ADR-0057, plan PR9). A path
+        # entering the shadow set takes the overlay's own edges on its base copies along to the
+        # twins (repoint_overlay_edges returns the citing entities whose citation it dropped, for
+        # the caller to re-resolve); a reverted path hands them back to the base's copies
+        # (repoint_overlay_edges_to_base); retarget_overlay_edges re-derives the base's edges into
+        # the overlay's twins over *paths*, or its whole shadow set. No-ops without an overlay
+        # context, so the embedded backend, which holds none, does nothing.
+        async def repoint_overlay_edges(
+            self, project: str, *, entered: Collection[str], siblings: Collection[str] = ()
+        ) -> dict[str, list[str]]: ...
+
+        async def repoint_overlay_edges_to_base(
+            self, project: str, *, paths: Collection[str], siblings: Collection[str] = ()
+        ) -> int: ...
+
+        async def retarget_overlay_edges(
+            self, project: str, *, paths: Collection[str] | None = None
+        ) -> RetargetStats: ...
+
         async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]: ...
 
         async def delete_overlay_package(self, project: str, file_path: str) -> None: ...
+
+        # An overlay whose base moved re-parses every file it holds (plan PR9 §7.3).
+        async def clear_overlay_gate_hashes(self, project: str) -> None: ...
 
         async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]: ...
 

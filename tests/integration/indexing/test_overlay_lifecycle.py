@@ -599,7 +599,7 @@ class TestOverlayStorage:
             mp.setattr(graph_client, "set_overlay_state", failing)
             consumer = ASTConsumer(event_bus, graph_client, world["settings"], project_root=lane)
             event = FileChanged(path="app.py", change_type="modified", project_name=w, project_root=str(lane))
-            with pytest.raises(RuntimeError, match="injected"):  # at the batch's flush, after its upsert
+            with pytest.raises(RuntimeError, match="injected"):  # right after the batch's upsert
                 await consumer.process_batch([event], "crash")
 
         assert "app.py" in await graph_client.get_project_file_paths(w), "the upsert landed"
@@ -1210,12 +1210,6 @@ class TestOverlayResolution:
         assert await _edge_props(graph_client, w) == before
         await _assert_isolated(graph_client, w)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="gap: nothing re-resolves W's unchanged files when a path enters the shadow set, so "
-        "their OVL_ edges keep pointing at the base copy the view now hides (also hits a first "
-        "index spanning several flushes)",
-    )
     async def test_a_base_file_w_starts_changing_later_takes_its_callers_along(self, resolved, graph_client, event_bus):
         """app.py (unchanged this run) calls the base's helper(); W then edits lib/base_mod.py,
         keeping helper(). In W's view run() still calls helper() -- now W's twin."""
@@ -1229,11 +1223,6 @@ class TestOverlayResolution:
         assert "lib/base_mod.py" in await _shadow(graph_client, w)
         assert (f"{w}:app.run", "CALLS", f"{w}:lib.base_mod.helper", None) in await _w_edges(graph_client, w)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="gap: a revert deletes W's twin through the zombie-preserving delete, so W's own plain "
-        "in-edges keep it alive beside the base copy, and nothing re-points them at the base",
-    )
     async def test_a_reverted_file_hands_its_importers_back_to_the_base(self, resolved, graph_client, event_bus):
         b, w = resolved["base"], resolved["own"]
         commit(resolved["lane"], "revert shadowed", {"lib/shadowed.py": _RES_BASE["lib/shadowed.py"]})
@@ -1243,6 +1232,15 @@ class TestOverlayResolution:
         assert "lib/shadowed.py" not in await _shadow(graph_client, w)
         assert await graph_client.get_project_file_paths(w) & {"lib/shadowed.py"} == set()
         assert (f"{w}:app", "OVL_IMPORTS", f"{b}:lib.shadowed", w) in await _w_edges(graph_client, w)
+        # The twin is deleted outright, not kept alive as a zombie by W's own edges into it.
+        assert (
+            await _one(
+                graph_client,
+                "MATCH (n) WHERE n.project_name = $w AND n.file_path = 'lib/shadowed.py' RETURN count(n) AS n",
+                w=w,
+            )
+            == 0
+        )
 
     async def test_the_view_reads_through_the_overlay_edges(self, resolved, graph_client):
         """End to end: get_context, blast_radius and trace_path from W's run() reach the base's
@@ -1687,13 +1685,6 @@ async def test_a_full_worktree_resolves_the_rest_within_its_own_copy(tmp_path, g
 
 
 @pytest.mark.usefixtures("overlay_enabled")
-@pytest.mark.xfail(
-    strict=True,
-    reason="Detectors run in the AST batch, after the upsert but before the flush writes that batch's "
-    "paths into the shadow set, so a base fallback still sees the base's copy of a file the same run "
-    "changed: W's Square.area gets OVL_OVERRIDES to the hidden base Shape.area, which W's next run "
-    "removes again",
-)
 async def test_an_override_of_a_method_w_removed_in_the_same_run_links_nothing(tmp_path, graph_client, event_bus):
     repo = make_repo(
         tmp_path / "proj",
@@ -1721,11 +1712,6 @@ async def test_an_override_of_a_method_w_removed_in_the_same_run_links_nothing(t
 
 
 @pytest.mark.usefixtures("overlay_enabled")
-@pytest.mark.xfail(
-    strict=True,
-    reason="C1: no generic out-edge retarget -- a TypeDef W changed gets no edge to its members in the "
-    "base's unchanged files (Go methods in another file), so in W's view they hang off nothing",
-)
 async def test_a_typedef_w_changed_keeps_its_members_in_unchanged_base_files(tmp_path, graph_client, event_bus):
     repo = make_repo(
         tmp_path / "proj",

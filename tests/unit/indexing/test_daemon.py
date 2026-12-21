@@ -1037,3 +1037,50 @@ class TestCheckpointFollowsHead:
         assert stamps, "no last_used_at stamp while the session indexed"
         assert {s["name"] for s in stamps} == {holder["manager"]._settings.project_root.resolve().name}
         assert all(s["last_used_at"] > 0 for s in stamps)
+
+
+# ---------------------------------------------------------------------------
+# The overlay base poll's hysteresis (ADR-0057, plan D17/D18)
+# ---------------------------------------------------------------------------
+
+
+def _inputs(current: int | None, seen: int | None, generation: str = "g") -> dict[str, Any]:
+    return {
+        "base_project": "b",
+        "base_content_epoch": current,
+        "base_generation": generation,
+        "base_epoch_seen": seen,
+        "base_generation_seen": "g",
+    }
+
+
+def test_base_poll_reconciles_once_the_base_holds_still() -> None:
+    state = daemon_module._BaseState(last_reconcile_at=0.0)
+    poll = daemon_module._base_poll
+
+    assert poll(state, _inputs(3, 3), base_present=True, now=1.0) == "idle"
+    assert poll(state, _inputs(4, 3), base_present=True, now=31.0) == "wait"
+    assert poll(state, _inputs(4, 3), base_present=True, now=61.0) == "reconcile"
+    # Still behind at the state it just reconciled against (the catch-up could not settle it):
+    # retried on the interval, not on every poll.
+    assert poll(state, _inputs(4, 3), base_present=True, now=91.0) == "wait"
+    assert poll(state, _inputs(4, 3), base_present=True, now=61.0 + 300.0) == "reconcile"
+
+
+def test_base_poll_still_reconciles_a_base_that_never_holds_still() -> None:
+    state = daemon_module._BaseState(last_reconcile_at=0.0)
+    poll = daemon_module._base_poll
+    verdicts = [poll(state, _inputs(10 + i, 3), base_present=True, now=30.0 * (i + 1)) for i in range(10)]
+
+    assert verdicts[:9] == ["wait"] * 9  # up to 270 s
+    assert verdicts[9] == "reconcile"  # 300 s since the last catch-up
+
+
+def test_base_poll_reads_a_new_generation_as_a_move_and_a_missing_base_as_gone() -> None:
+    state = daemon_module._BaseState(last_reconcile_at=0.0)
+    poll = daemon_module._base_poll
+
+    assert poll(state, _inputs(3, 3), base_present=False, now=1.0) == "gone"
+    assert poll(state, _inputs(3, 3, generation="h"), base_present=True, now=31.0) == "wait"
+    assert poll(state, _inputs(3, 3, generation="h"), base_present=True, now=61.0) == "reconcile"
+    assert poll(state, None, base_present=True, now=91.0) == "idle"

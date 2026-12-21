@@ -1253,12 +1253,29 @@ class TestRawHashAndEpochWrites:
         graph = StubGraph()
         consumer = _reindex_consumer(tmp_path, graph)
 
+        async def delete_file_entities(project_name: str, file_path: str) -> list[str]:
+            graph.deleted.append((project_name, file_path))
+            return ["gone.g"]
+
+        graph.delete_file_entities = delete_file_entities  # ty: ignore[invalid-assignment]
         await consumer.process_batch([], "warmup")
         await consumer.process_batch([_event("gone.py", "proj", str(tmp_path), change_type="deleted")], "b1")
         await consumer._flush_deferred_resolution()
         await consumer._flush_deferred_resolution()
 
         assert graph.epoch_bumps == [["proj"]], "once for the flush that wrote it, not again for an empty one"
+
+    async def test_deleting_a_file_that_held_nothing_moves_no_epoch(self, tmp_path: Path) -> None:
+        """Plan PR9 C32: nothing a reader could see changed, so no overlay is told it is behind."""
+        graph = StubGraph()
+        consumer = _reindex_consumer(tmp_path, graph)
+
+        await consumer.process_batch([], "warmup")
+        await consumer.process_batch([_event("gone.py", "proj", str(tmp_path), change_type="deleted")], "b1")
+        await consumer._flush_deferred_resolution()
+
+        assert graph.deleted == [("proj", "gone.py")]
+        assert graph.epoch_bumps == []
 
 
 class TestAdaptiveResolveCadence:
@@ -1610,3 +1627,21 @@ def test_a_body_only_change_is_rated_trivial() -> None:
     assert _classify_file(old, [entity("return 2", sig="def f(y)")], strip).result.modified_significance == {
         "m.f": "HIGH"
     }
+
+
+def test_a_worktree_nested_in_a_checkout_is_not_part_of_it(tmp_path: Path) -> None:
+    """``within`` decides which overlays are one checkout's siblings (plan PR9, C28 i): its
+    monorepo sub-projects are, a linked worktree created inside its directory is not."""
+    from code_atlas.indexing.consumers import within
+
+    root = tmp_path / "lane"
+    (root / "packages" / "api").mkdir(parents=True)
+    nested = root / ".claude" / "worktrees" / "x"
+    (nested / "sub").mkdir(parents=True)
+    (nested / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+
+    assert within(str(root), root)
+    assert within(str(root / "packages" / "api"), root)
+    assert not within(str(nested), root)
+    assert not within(str(nested / "sub"), root)
+    assert not within(str(tmp_path / "lane2"), root)

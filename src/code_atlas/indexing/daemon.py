@@ -13,7 +13,7 @@ import random
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from loguru import logger
 
@@ -29,6 +29,8 @@ from code_atlas.indexing.orchestrator import (
     gc_worktree_projects,
     index_monorepo,
     index_project,
+    overlay_behind,
+    overlay_pairs,
     publish_project_changes,
     queue_opener,
 )
@@ -84,6 +86,51 @@ _LAST_USED_STAMP_S = 3600.0
 # worktree in Memgraph for as long as the main checkout's session stayed open.
 _GC_INTERVAL_S = 3600.0
 
+# An overlay's base moving is caught up with once its epoch has held still for two checkpoint
+# polls, so a base mid-way through a long index is not chased batch by batch -- or, when it
+# never holds still, at most this often (ADR-0057, plan D18).
+_BASE_POLL_MIN_INTERVAL_S = 300.0
+
+
+@dataclass
+class _BaseState:
+    """What the base poll remembers about one overlay's base between ticks (plan D18)."""
+
+    # The base's (epoch, generation) at the last poll, and at the last catch-up it started.
+    last_seen: tuple[Any, Any] | None = None
+    reconciled_at_state: tuple[Any, Any] | None = None
+    last_reconcile_at: float = 0.0
+
+
+def _base_poll(
+    state: _BaseState, inputs: dict[str, Any] | None, *, base_present: bool, now: float
+) -> Literal["idle", "wait", "reconcile", "gone"]:
+    """One base-poll verdict for an overlay, updating *state* (ADR-0057, plan D17/D18).
+
+    - ``gone``: the base's Project node is absent. Nothing to reconcile against; the overlay
+      waits for it rather than growing into a full copy.
+    - ``idle``: caught up.
+    - ``reconcile``: behind, and the base's state has held still since the last poll and was
+      not already reconciled against -- or the last catch-up is ``_BASE_POLL_MIN_INTERVAL_S``
+      old, so a base that never holds still is still caught up with, and one a catch-up could
+      not settle (the base mid ``--reset``) is retried on that interval rather than every poll.
+    - ``wait``: behind, and none of the above yet.
+    """
+    if not base_present:
+        state.last_seen = None
+        return "gone"
+    if not overlay_behind(inputs):
+        state.last_seen = None
+        return "idle"
+    assert inputs is not None
+    current = (inputs.get("base_content_epoch"), inputs.get("base_generation"))
+    settled = current == state.last_seen and current != state.reconciled_at_state
+    state.last_seen = current
+    if settled or now - state.last_reconcile_at >= _BASE_POLL_MIN_INTERVAL_S:
+        state.reconciled_at_state, state.last_reconcile_at = current, now
+        return "reconcile"
+    return "wait"
+
 
 async def _sweep_orphaned_queues(graph: GraphClient, bus: EventBus) -> None:
     """Delete the Valkey queues of projects the graph no longer has (``EventBus.sweep_orphaned_queues``).
@@ -138,6 +185,12 @@ class DaemonManager:
     _consumer_tasks: list[asyncio.Task[None]] = field(default_factory=list, repr=False)
     _checkpointer: asyncio.Task[None] | None = field(default=None, repr=False)
     _collector: asyncio.Task[None] | None = field(default=None, repr=False)
+    # The checkout's overlays and their bases ({overlay: base}), re-read after every catch-up;
+    # None until then. Empty for a main checkout, which then sends nothing for them (plan D18).
+    _overlay_pairs: dict[str, str] | None = field(default=None, repr=False)
+    _base_states: dict[str, _BaseState] = field(default_factory=dict, repr=False)
+    # The disabled_reason the base poll set, so it clears only its own (plan D17).
+    _base_gone_reason: str = field(default="", repr=False)
 
     @property
     def standby(self) -> bool:
@@ -444,6 +497,10 @@ class DaemonManager:
                 if time.monotonic() - stamped >= _LAST_USED_STAMP_S:
                     await graph.update_project_metadata(checker.project_name, last_used_at=time.time())
                     stamped = time.monotonic()
+                # Before HEAD: a catch-up for a moved base also re-checks HEAD.
+                if await self._poll_bases(graph):
+                    seen, wait = None, _CHECKPOINT_POLL_S
+                    continue
                 head = checker.current_head()
                 stored = await graph.get_project_git_hash(checker.project_name)
                 if head is None or head == stored:
@@ -467,6 +524,50 @@ class DaemonManager:
                 logger.exception("Index checkpoint refresh failed — retrying")
                 wait = min(wait * 2, _CHECKPOINT_BACKOFF_MAX_S)
 
+    async def _poll_bases(self, graph: GraphClient) -> bool:
+        """Catch the checkout's overlays up with bases that moved (ADR-0057, plan D17/D18); True
+        when it ran a catch-up.
+
+        Every overlay of the checkout is polled -- a change confined to one base sub-project moves
+        only that sub's epoch. A base that is gone disables indexing for its overlay, said in
+        ``disabled_reason``; the consumers drop its changes meanwhile, and the base's return
+        reads as moved, which catches the overlay up.
+        """
+        assert self._settings is not None
+        if self._overlay_pairs is None:
+            self._overlay_pairs = await overlay_pairs(graph, Path(self._settings.project_root))
+        if not self._overlay_pairs:
+            return False
+        now = time.monotonic()
+        gone: list[str] = []
+        reconcile = False
+        for overlay, base in self._overlay_pairs.items():
+            inputs = await graph.get_view_inputs(overlay)
+            present = (
+                inputs is None
+                or inputs.get("base_content_epoch") is not None
+                or inputs.get("base_generation") is not None
+                or bool(await graph.get_project_status(base))
+            )
+            state = self._base_states.setdefault(overlay, _BaseState(last_reconcile_at=now))
+            verdict = _base_poll(state, inputs, base_present=present, now=now)
+            if verdict == "gone":
+                gone.append(f"base '{base}' of '{overlay}' is gone")
+            reconcile = reconcile or verdict == "reconcile"
+        reason = "; ".join(gone)
+        if reason != self._base_gone_reason:
+            if reason:
+                logger.warning("{} — not indexing it until the base is back", reason)
+                self.disabled_reason = reason
+            elif self.disabled_reason == self._base_gone_reason:
+                self.disabled_reason = ""
+            self._base_gone_reason = reason
+        if not reconcile:
+            return False
+        logger.info("An overlay's base moved — running a catch-up pass")
+        await self._refresh_checkpoint()
+        return True
+
     async def _refresh_checkpoint(self) -> None:
         """Pause the consumers, run the catch-up, resume them: the order activation uses.
 
@@ -486,6 +587,8 @@ class DaemonManager:
         try:
             await self._catchup(settings, graph, bus, limiter)
         finally:
+            # What the catch-up decided is what the base poll follows next.
+            self._overlay_pairs = None
             self._consumers = self._build_consumers()
             self._start_consumers()
 

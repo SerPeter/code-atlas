@@ -46,7 +46,12 @@ from code_atlas.graph.client import (
 from code_atlas.graph.protocol import View
 from code_atlas.hooks import embeddings_known_ok, main_checkout, read_session_cwd, remember_embeddings_ok
 from code_atlas.indexing.daemon import DaemonManager
-from code_atlas.indexing.orchestrator import StalenessChecker, StalenessInfo, assert_embedding_dimension_matches
+from code_atlas.indexing.orchestrator import (
+    StalenessChecker,
+    StalenessInfo,
+    assert_embedding_dimension_matches,
+    overlay_behind,
+)
 from code_atlas.schema import (
     _CODE_LABELS,
     _DOC_LABELS,
@@ -904,12 +909,16 @@ async def _base_staleness(app: AppContext, view: View) -> list[dict[str, Any]]:
         except Exception as exc:  # a warning that cannot be computed is left out
             logger.debug("Could not read the base epochs of {}: {}", name, exc)
             continue
-        if not inputs or not inputs.get("base_project"):
-            continue
-        seen = (inputs.get("base_epoch_seen"), inputs.get("base_generation_seen"))
-        current = (inputs.get("base_content_epoch"), inputs.get("base_generation"))
-        if seen != current:
-            out.append({"checkout": name, "base": inputs["base_project"], "seen": seen[0], "current": current[0]})
+        if overlay_behind(inputs):
+            assert inputs is not None
+            out.append(
+                {
+                    "checkout": name,
+                    "base": inputs["base_project"],
+                    "seen": inputs.get("base_epoch_seen"),
+                    "current": inputs.get("base_content_epoch"),
+                }
+            )
     return out
 
 
