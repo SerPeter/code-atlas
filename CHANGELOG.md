@@ -2,6 +2,99 @@
 
 <!-- version list -->
 
+## v0.17.0 (2026-12-21)
+
+### Bug Fixes
+
+- **backends**: SQLite answers a base view that hides checkouts
+  ([#57](https://github.com/SerPeter/code-atlas/pull/57),
+  [`7a899c4`](https://github.com/SerPeter/code-atlas/commit/7a899c495f1172468d7f0da2aeb89a3d8a604e8b))
+
+- **graph**: Keep overlay edges out of base deletes and rewrites
+  ([#60](https://github.com/SerPeter/code-atlas/pull/60),
+  [`b9ae92f`](https://github.com/SerPeter/code-atlas/commit/b9ae92f681afcd4033eba9c365dd9a6acd382b31))
+
+- **graph**: Refuse a query vector whose size is not the index's
+  ([#61](https://github.com/SerPeter/code-atlas/pull/61),
+  [`4bc8275`](https://github.com/SerPeter/code-atlas/commit/4bc8275f05db58c1f3d4fe967d21290107b1e24c))
+
+- **search**: Keep monorepo sub-projects when the root has no Project node
+  ([#57](https://github.com/SerPeter/code-atlas/pull/57),
+  [`7a899c4`](https://github.com/SerPeter/code-atlas/commit/7a899c495f1172468d7f0da2aeb89a3d8a604e8b))
+
+### Documentation
+
+- **server**: Say that checkout "all" does not merge copies
+  ([#57](https://github.com/SerPeter/code-atlas/pull/57),
+  [`7a899c4`](https://github.com/SerPeter/code-atlas/commit/7a899c495f1172468d7f0da2aeb89a3d8a604e8b))
+
+### Features
+
+- **analysis**: Answer every analysis for the asking checkout
+  ([#58](https://github.com/SerPeter/code-atlas/pull/58),
+  [`c82068f`](https://github.com/SerPeter/code-atlas/commit/c82068fdeb5c7b31504a897af48a88da13f48cae))
+
+- **analysis**: Cover a directory, sub-projects included
+  ([#58](https://github.com/SerPeter/code-atlas/pull/58),
+  [`c82068f`](https://github.com/SerPeter/code-atlas/commit/c82068fdeb5c7b31504a897af48a88da13f48cae))
+
+- **graph**: Answer search, get_node and context reads in an overlay view
+  ([#55](https://github.com/SerPeter/code-atlas/pull/55),
+  [`b724961`](https://github.com/SerPeter/code-atlas/commit/b72496122cc408fe7cbfe5f1e092ef8959297fb9))
+
+- **graph**: Resolve overlay calls, imports, types and inheritance across the base
+  ([#62](https://github.com/SerPeter/code-atlas/pull/62),
+  [`aea27e2`](https://github.com/SerPeter/code-atlas/commit/aea27e295e49745eaf18b708e6cd616caff0fae7))
+
+- **graph**: Resolve overlay docs, detectors, conformance and monorepo passes across the base
+  ([#63](https://github.com/SerPeter/code-atlas/pull/63),
+  [`ce26cb6`](https://github.com/SerPeter/code-atlas/commit/ce26cb6bbafbda89969eefdbd8ed362f0f58be10))
+
+- **graph**: Trace_path and blast_radius inside an overlay view
+  ([#56](https://github.com/SerPeter/code-atlas/pull/56),
+  [`6d49dcc`](https://github.com/SerPeter/code-atlas/commit/6d49dcc2ebf90825f85daab58b5d75be7e41828c))
+
+- **indexing**: Record raw_hash, content epochs and overlay eligibility
+  ([#54](https://github.com/SerPeter/code-atlas/pull/54),
+  [`8f9daa4`](https://github.com/SerPeter/code-atlas/commit/8f9daa4aa249120bb222c2d45f06a00deb817e90))
+
+- **indexing**: Store a worktree overlay (ADR-0057 PR7)
+  ([#60](https://github.com/SerPeter/code-atlas/pull/60),
+  [`b9ae92f`](https://github.com/SerPeter/code-atlas/commit/b9ae92f681afcd4033eba9c365dd9a6acd382b31))
+
+- **indexing**: Store an overlay: diff, shadow set, tombstones and revert
+  ([#60](https://github.com/SerPeter/code-atlas/pull/60),
+  [`b9ae92f`](https://github.com/SerPeter/code-atlas/commit/b9ae92f681afcd4033eba9c365dd9a6acd382b31))
+
+- **search**: Answer for the session's checkout, with a checkout override
+  ([#57](https://github.com/SerPeter/code-atlas/pull/57),
+  [`7a899c4`](https://github.com/SerPeter/code-atlas/commit/7a899c495f1172468d7f0da2aeb89a3d8a604e8b))
+
+- **search**: Make checkout "all" every checkout combined
+  ([#57](https://github.com/SerPeter/code-atlas/pull/57),
+  [`7a899c4`](https://github.com/SerPeter/code-atlas/commit/7a899c495f1172468d7f0da2aeb89a3d8a604e8b))
+
+- **server**: View parameters for cypher, hooks and knowledge health
+  ([#59](https://github.com/SerPeter/code-atlas/pull/59),
+  [`c8fa88f`](https://github.com/SerPeter/code-atlas/commit/c8fa88fc8b203ee70a21c447ef863d4e96499d8d))
+
+### Refactoring
+
+- **graph**: Thread a required View through every graph read
+  ([#52](https://github.com/SerPeter/code-atlas/pull/52),
+  [`86c94f5`](https://github.com/SerPeter/code-atlas/commit/86c94f5acb54574dd76fe0b43dbfd598d953e365))
+
+### Testing
+
+- **graph**: Guard that overlay-aware reads go through the view
+  ([#53](https://github.com/SerPeter/code-atlas/pull/53),
+  [`2fab5ab`](https://github.com/SerPeter/code-atlas/commit/2fab5abcde8d5d5f209a434f9eb45e83ad41af27))
+
+- **unit**: Block the production ports and asyncio connects
+  ([#61](https://github.com/SerPeter/code-atlas/pull/61),
+  [`4bc8275`](https://github.com/SerPeter/code-atlas/commit/4bc8275f05db58c1f3d4fe967d21290107b1e24c))
+
+
 ## v0.16.1 (2026-12-17)
 
 ### Bug Fixes
