@@ -18,12 +18,6 @@ reason = "Physical preflight: counts exactly what DETACH DELETE removes, OVL_ ed
 
 [[untyped]]
 file = "graph/client.py"
-function = "GraphClient.gc_orphaned_reference_nodes"
-pattern = "()-[]->(n)"
-reason = "Reference-count GC of the reference-counted labels, global by design. Plan C14 (amending D7) keeps counting OVL_ in-edges for reference/stub labels, so a leaf an overlay still references stays alive rather than vanishing from W (U2)."
-
-[[untyped]]
-file = "graph/client.py"
 function = "GraphClient._batch_delete_entities"
 pattern = "(other)-[r]->(n)"
 requires = "AND NOT type(r) STARTS WITH 'OVL_'"

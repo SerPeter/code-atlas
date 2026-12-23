@@ -56,6 +56,26 @@ from code_atlas.schema import CallableKind, RelType, TypeDefKind
 from code_atlas.settings import AtlasSettings
 
 
+class TestOrphanSweep:
+    async def test_the_sweep_counts_edges_instead_of_matching_a_pattern(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """An edge pattern here may be planned as one scan of the whole graph per node (28s per
+        flush in production). The plan depends on graph size, so a small integration graph
+        cannot catch it; the query text can."""
+        client = GraphClient(AtlasSettings(project_root=tmp_path), driver=MagicMock())
+        execute = AsyncMock(return_value=[])
+        monkeypatch.setattr(client, "execute", execute)
+
+        assert await client.gc_orphaned_reference_nodes() == 0
+
+        queries = [call.args[0] for call in execute.await_args_list]
+        assert len(queries) == 2  # EnvVar and ResourceFile
+        for query in queries:
+            assert "inDegree(n) = 0" in query
+            assert "]-" not in query
+
+
 class TestRelationshipRouting:
     """Every RelType must be routed by exactly one of GraphClient's routing
     mechanisms — the guard against the silent-drop failure class (a new
