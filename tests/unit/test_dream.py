@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -312,12 +313,8 @@ def test_render_home_md_includes_counts() -> None:
 
 
 def test_report_to_dict_is_json_safe() -> None:
-    import orjson
-
     payload = report_to_dict(_sample_report())
-    # Round-trips through orjson (the same serializer the CLI/MCP tool use)
-    encoded = orjson.dumps(payload)
-    decoded = orjson.loads(encoded)
+    decoded = json.loads(json.dumps(payload))
     assert decoded["inbox_count"] == 1
     assert decoded["duplicate_ids"][0]["qualified_name"] == "p:note:dup"
     assert decoded["broken_anchors"][0]["uid"] == "p:note:x"

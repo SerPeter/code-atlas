@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from contextlib import AsyncExitStack
 from dataclasses import asdict, dataclass
@@ -143,9 +144,7 @@ def _warn_partial_index(result: IndexResult) -> None:
 
 def _json_output(payload: dict[str, Any]) -> None:
     """Write a JSON object to stdout."""
-    import orjson
-
-    print(orjson.dumps(payload, option=orjson.OPT_INDENT_2 | orjson.OPT_NON_STR_KEYS, default=str).decode())
+    print(json.dumps(payload, indent=2, ensure_ascii=False, default=str))
 
 
 @app.callback()
