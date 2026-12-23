@@ -21,7 +21,7 @@ from loguru import logger
 
 from code_atlas.graph.protocol import View
 from code_atlas.schema import NodeLabel
-from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN
+from code_atlas.settings import IMPORTANCE_FACTOR_MAX, IMPORTANCE_FACTOR_MIN, matches_test_pattern
 from code_atlas.telemetry import get_meter, get_metrics, get_tracer
 
 if TYPE_CHECKING:
@@ -1056,29 +1056,6 @@ def _build_provenance(ranked_lists: dict[str, list[str]]) -> dict[str, dict[str,
 def _normalize_path(path: str) -> str:
     """Normalize a file path to forward slashes and lowercase for cross-platform matching."""
     return path.replace("\\", "/").lower()
-
-
-def matches_test_pattern(file_path: str, name: str, patterns: list[str]) -> bool:
-    """Return True if *file_path*/*name* matches configured test file/entity patterns.
-
-    Primitive-typed so callers that don't have a full ``SearchResult`` (e.g. raw
-    graph.text_search()/vector_search() records) can reuse the same rule.
-    """
-    fp = _normalize_path(file_path)
-    basename = fp.rsplit("/", 1)[-1] if "/" in fp else fp
-
-    for pat in patterns:
-        pat_lower = pat.lower()
-        if pat_lower.endswith("/"):
-            # Directory pattern — check if any path segment matches
-            if f"/{pat_lower}" in f"/{fp}/" or fp.startswith(pat_lower):
-                return True
-        elif fnmatch.fnmatch(basename, pat_lower):
-            return True
-
-    # Also check entity name for test_* / *_test patterns
-    name_lower = name.lower()
-    return name_lower.startswith("test_") or name_lower.endswith("_test")
 
 
 def _is_test_result(result: SearchResult, patterns: list[str]) -> bool:

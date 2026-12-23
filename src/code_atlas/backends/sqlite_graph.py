@@ -120,7 +120,7 @@ from code_atlas.schema import (
     build_vector_index_specs,
     external_qualified_name,
 )
-from code_atlas.search.engine import matches_test_pattern
+from code_atlas.settings import matches_test_pattern
 
 if TYPE_CHECKING:
     import sqlite3
