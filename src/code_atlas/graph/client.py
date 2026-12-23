@@ -3809,11 +3809,17 @@ class GraphClient:
         (schema.EXISTENCE_CONSTRAINTS), so the predicate is a tautology no committed
         node can fail, but it lets the planner use the ``(project_name)`` index. This
         docstring previously claimed the scan was already label-indexed; it was not.
+
+        ``inDegree(n) = 0`` rather than ``NOT ()-[]->(n)``, which means the same thing:
+        depending on the graph's size and indices, Memgraph may plan the pattern from its
+        anonymous end, a ``ScanAll`` per candidate. On a 572k-node graph that was 86M node
+        visits and 28s per flush, against about 1ms for the degree lookup. A small test graph
+        gets the good plan, so the cost does not show there.
         """
         total = 0
         for label in sorted(_REFERENCE_COUNTED_LABELS, key=lambda lbl: lbl.value):
             records = await self.execute(
-                f"MATCH (n:{label}) WHERE n.project_name IS NOT NULL AND NOT ()-[]->(n) RETURN n.uid AS uid"
+                f"MATCH (n:{label}) WHERE n.project_name IS NOT NULL AND inDegree(n) = 0 RETURN n.uid AS uid"
             )
             uids = [r["uid"] for r in records if r["uid"]]
             if not uids:
