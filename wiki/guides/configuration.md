@@ -126,8 +126,15 @@ extraction and embedding settings; a worktree that does not qualify keeps a full
 configuration, so set it in the committed `atlas.toml` or the environment: a gitignored `atlas.local.toml` does not
 reach new worktrees. Changing it rebuilds the worktree's project on its next index.
 
-It has known gaps. Callers a worktree did not change are not re-pointed at functions it did change, and a worktree does
-not follow the main checkout when that moves on.
+While an indexing session is open on the worktree, it catches up when the main checkout's index moves on.
+
+What an overlay does not see yet, all of it about code or notes the worktree itself did not change:
+
+- in a monorepo, a call from one sub-project into another still points at main's copy of a function the worktree changed
+- a call or doc mention that becomes ambiguous because the worktree adds a second match keeps its single target
+- a class is not re-checked against a protocol the worktree changed
+- a citation of an ADR the worktree adds stays unresolved, and a note is not marked as superseded, contradicted or
+  broken by the worktree's changes
 
 ## Choosing an Embedding Model
 

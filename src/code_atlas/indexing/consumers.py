@@ -54,10 +54,10 @@ from code_atlas.settings import EmbeddingSettings, derive_project_name, extracti
 from code_atlas.telemetry import get_metrics, get_tracer, timed_phase
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     from code_atlas.chunking import SplitResult
-    from code_atlas.graph.client import GraphClient
+    from code_atlas.graph.client import GraphClient, UpsertResult
     from code_atlas.search.embeddings import EmbedClient
     from code_atlas.settings import AtlasSettings
 
@@ -949,15 +949,49 @@ class _ParsedFileData:
     citations: dict[str, list[str]]
 
 
+def _observable_upsert(result: UpsertResult, pfd: _ParsedFileData, *, rels_changed: bool, gated: bool) -> bool:
+    """Whether one file's upsert changed something a reader of its project could see (plan PR9
+    C32, R7): an entity added, changed, removed or merely moved, or relationships rewritten for
+    a file that has entities.
+
+    A Package is structural and never read back by the delta classification, so every
+    ``__init__.py`` reports it ``added`` on every parse. Under the hash gate that still counts --
+    a file the gate let through changed its bytes, and a docstring-only edit of an
+    ``__init__.py`` changes nothing else -- while without the gate (``--full``) it is noise.
+    """
+    added = set(result.added)
+    if not gated:
+        added -= {e.qualified_name.split(":", 1)[-1] for e in pfd.entities if e.label is NodeLabel.PACKAGE}
+    return bool(added or result.modified or result.deleted or result.shifted or (rels_changed and pfd.entities))
+
+
+def within(path: str, root: Path) -> bool:
+    """Whether the stored *path* (a Project's ``root_path``) belongs to the checkout at *root*:
+    *root* itself, or a directory under it -- a monorepo sub-project -- that no other checkout
+    claims first. A linked worktree created inside *root*'s directory (a session in a worktree
+    puts its own under ``.claude/worktrees/``) is another checkout with its own view, and so is
+    anything under one: a ``.git`` between *root* and *path* says so."""
+    raw, raw_root = path.replace("\\", "/").rstrip("/"), str(root).replace("\\", "/").rstrip("/")
+    p, r = (raw.casefold(), raw_root.casefold()) if os.name == "nt" else (raw, raw_root)
+    if p == r:
+        return True
+    if not p.startswith(r + "/"):
+        return False
+    rest = raw[len(raw_root) + 1 :].split("/")
+    return not any((root.joinpath(*rest[: i + 1]) / ".git").exists() for i in range(len(rest)))
+
+
 @dataclass(frozen=True)
 class _OverlayGroup:
-    """A batch group written as an overlay (ADR-0057): the base it reads through, the shadow
-    set as this consumer sees it -- the stored set with this flush's not-yet-written changes
-    applied -- and the stored ``mode_reason``, which the shadow-set write carries over."""
+    """A batch group written as an overlay (ADR-0057): the base it reads through, the stored
+    shadow set as the batch starts, and the stored ``mode_reason``, which the shadow-set write
+    carries over."""
 
     base: str
     shadow: frozenset[str]
     reason: str
+    # The base's Project node is gone (plan D17): the group is dropped, not written.
+    base_gone: bool = False
 
 
 @dataclass(frozen=True)
@@ -1004,6 +1038,7 @@ class ASTConsumer(TierConsumer):
         lease_owner: str | None = None,
         abandoned_min_idle_ms: int = _ABANDONED_MIN_IDLE_MS,
         force_reparse: bool = False,
+        replay_stale_candidates: bool = False,
     ) -> None:
         super().__init__(
             bus=bus,
@@ -1045,6 +1080,9 @@ class ASTConsumer(TierConsumer):
         # In reindex mode (time_window_s=0, block_ms=50) use larger intervals to skip
         # redundant resolution; daemon mode (default policy) resolves every batch.
         is_reindex = self.policy.time_window_s == 0
+        # The flush cadence and the retry deferral key on this; whether stale candidates are
+        # collected and replayed at the final flush is `_stale_candidate_rels is not None`.
+        self._reindexing = is_reindex
         self._resolve_batch_interval: int = 5 if is_reindex else 1
         self._resolve_time_interval_s: float = 30.0 if is_reindex else 5.0
         self._batches_since_resolve: int = 0
@@ -1101,9 +1139,13 @@ class ASTConsumer(TierConsumer):
         # call into), and the only one that reliably reaches a final flush to
         # spend the buffer on. A daemon resolves against an already-complete
         # graph, so retaining this there would be megabytes held for nothing.
+        # *replay_stale_candidates* turns the replay on for an overlay's run (ADR-0057, plan
+        # PR9 §3.3): it is a delta run, yet it builds the overlay's whole content from nothing
+        # on its first index, so a project-wide answer read against an incomplete overlay is
+        # exactly as stale as a full index's. Only the replay; the flush cadence is the delta's.
         self._retry_rels: dict[str, dict[tuple[str, str, str, str, str], ParsedRelationship]] = {}
         self._stale_candidate_rels: dict[str, dict[tuple[str, str, str, str, str], ParsedRelationship]] | None = (
-            {} if is_reindex else None
+            {} if is_reindex or replay_stale_candidates else None
         )
         # Every project that has ever contributed a citation in this consumer's
         # lifetime — NOT cleared per flush. The end-of-run retry sweep needs it
@@ -1149,10 +1191,19 @@ class ASTConsumer(TierConsumer):
         # Which projects are overlays is read from the graph per batch (plan C5), never only
         # told by the orchestrator, so a daemon's and a watcher's consumers decide the same way.
         self._overlay_capable = main_checkout(Path(settings.project_root).resolve()) is not None
-        # The shadow-set changes this flush owes the graph: project -> {path: in the set after}.
-        # Written once per flush, AFTER the upserts they describe -- a path enters the set only
-        # once the overlay's own nodes for it exist (a duplicate window, never a hole).
-        self._pending_shadow: dict[str, dict[str, bool]] = {}
+        # Per overlay project, cleared per flush (plan PR9): the paths this flush's shadow-set
+        # writes added (their base nodes' overlay edges move onto the twins, C28 i), and every
+        # path whose retarget edges may have changed (C6) -- the incremental sweep's scope.
+        self._shadow_entered: dict[str, set[str]] = {}
+        self._retarget_scope: dict[str, set[str]] = {}
+        # Citing entities whose overlay citation a re-point dropped (R4): re-resolved by key,
+        # through the overlay's lookup, in the same flush.
+        self._requeued_citations: dict[str, dict[str, list[str]]] = {}
+        # Every project this consumer wrote as an overlay: the final flush clears their pending
+        # paths (C28 ii, R11) before it resolves.
+        self._overlay_projects: set[str] = set()
+        # Overlays whose base is gone, warned about once each until it is back (plan D17).
+        self._base_gone_warned: set[str] = set()
 
     async def run(self) -> None:
         try:
@@ -1213,14 +1264,17 @@ class ASTConsumer(TierConsumer):
         flush_started = asyncio.get_event_loop().time()
         pending_before = self._pending_rel_count()
 
-        # The overlays' shadow sets, once per flush and after every upsert they describe
-        # (ADR-0057): a path enters the set only once the overlay's own nodes for it exist.
-        # BEFORE resolution: an overlay's resolvers take the base's rows outside the stored
-        # set (plan PR8a), so a path this flush parsed must already hide the base's copy, or
-        # its entities would be candidates twice -- the overlay's and the base's.
-        for project_name, changes in self._pending_shadow.items():
-            await self._write_shadow(project_name, changes)
-        self._pending_shadow.clear()
+        # An overlay's shadow set is written per batch, right after the upsert it describes
+        # (plan PR9, C29), so by now it already hides the base's copy of everything this
+        # flush parsed. The last flush of a run resolves with nothing pending (C28 ii, R11): a
+        # path the run meant to parse and never did -- unreadable, declined, timed out --
+        # would otherwise hold back the edges deferred onto it after their callers' file
+        # hashes were written, and the hash gate would never give them another chance.
+        if final:
+            for project_name in self._overlay_projects:
+                ctx = self.graph.overlay_context(project_name)
+                if ctx is not None and ctx.pending:
+                    self.graph.set_overlay(project_name, OverlayContext(ctx.base))
 
         if self._pending_anchor_rels:
             # Anchors may target code in any project (uid/project-prefixed/
@@ -1236,9 +1290,8 @@ class ASTConsumer(TierConsumer):
             logger.debug("Stamped supersession/contradiction on {} note(s)", stamped)
             self.note_progress()
 
-        # `_stale_candidate_rels is not None` is the reindex flag (set to {} only when
-        # is_reindex, see __init__), which the `final and ...` guard below already keys
-        # on. During a reindex the *retry* backlog is deferred to the final flush too.
+        # During a reindex the *retry* backlog is deferred to the final flush, like the
+        # stale-candidate replay below (which an overlay's delta run also collects).
         #
         # _retry_rels[p] is dominated by rels that never resolve -- builtins,
         # third-party attribute calls, anything the receiver-type gate rejects -- so
@@ -1258,13 +1311,24 @@ class ASTConsumer(TierConsumer):
         # untouched project would otherwise leave its backlog unresolved until then.
         # Watch-mode flushes carry few projects and small buffers, so per-flush replay
         # costs little there — the amplification is a full-index problem.
-        reindexing = self._stale_candidate_rels is not None
         backlog: set[str] = set()
-        if final or not reindexing:
+        if final or not self._reindexing:
             backlog |= {p for p, r in self._retry_rels.items() if r}
         if final and self._stale_candidate_rels is not None:
             backlog |= {p for p, r in self._stale_candidate_rels.items() if r}
         for project_name in self._pending_project_names | backlog:
+            # An overlay's own edges onto the base copies this flush's shadow-set writes hid
+            # move onto its twins first (ADR-0057, plan PR9 C28 i) -- before resolution, so a
+            # citation the move had to drop is re-resolved by this flush's resolve_citations.
+            entered = self._shadow_entered.pop(project_name, None)
+            if entered:
+                requeue = await self.graph.repoint_overlay_edges(
+                    project_name, entered=entered, siblings=await self._checkout_siblings(project_name)
+                )
+                if requeue:
+                    self._requeued_citations.setdefault(project_name, {}).update(requeue)
+                self.note_progress()
+
             proj_imports = [
                 r for r in self._pending_import_rels if r.from_qualified_name.startswith(project_name + ":")
             ]
@@ -1381,6 +1445,8 @@ class ASTConsumer(TierConsumer):
                         stale[_retry_key(rel)] = rel
 
             proj_citations = self._pending_citations.pop(project_name, None)
+            if requeued := self._requeued_citations.pop(project_name, None):
+                proj_citations = {**requeued, **(proj_citations or {})}
             citation_files = self._pending_citation_files.pop(project_name, None)
             retry_citations = project_name in self._citation_retry_projects
             if proj_citations or citation_files or retry_citations:
@@ -1390,6 +1456,14 @@ class ASTConsumer(TierConsumer):
                     file_paths=citation_files,
                     retry_unresolved=retry_citations,
                 )
+
+            # The base's edges into what this flush changed in the overlay, re-derived for the
+            # paths it touched (ADR-0057, plan PR9 C6). After resolution, so the twins they land
+            # on exist; before the file hashes, so a crash re-parses -- and re-scopes -- them.
+            scope = self._retarget_scope.pop(project_name, None)
+            if scope:
+                await self.graph.retarget_overlay_edges(project_name, paths=scope)
+                self.note_progress()
 
             # Only now — after this project's deferred rels are actually
             # resolved — persist the file hashes withheld in process_batch.
@@ -1470,6 +1544,9 @@ class ASTConsumer(TierConsumer):
         self._pending_citation_files.clear()
         self._citation_retry_projects.clear()
         self._pending_project_names.clear()
+        self._shadow_entered.clear()
+        self._retarget_scope.clear()
+        self._requeued_citations.clear()
         self._batches_since_resolve = 0
         self._last_resolve_time = asyncio.get_event_loop().time()
 
@@ -1660,11 +1737,22 @@ class ASTConsumer(TierConsumer):
         if not base or inputs is None:
             self.graph.set_overlay(project_name, None)
             return None
-        self.graph.set_overlay(project_name, OverlayContext(base))
-        pending = self._pending_shadow.get(project_name, {})
-        stored: set[str] = set(inputs.get("shadow_paths") or ())
-        shadow = {p for p in stored if pending.get(p, True)} | {p for p, kept in pending.items() if kept}
-        return _OverlayGroup(base=base, shadow=frozenset(shadow), reason=inputs.get("mode_reason") or "")
+        # A base with no epoch and no generation may be one created before either existed, or
+        # one that is gone: only then is its node looked up (plan D17, PR9 R8).
+        if (
+            inputs.get("base_content_epoch") is None
+            and inputs.get("base_generation") is None
+            and not await self.graph.get_project_status(base)
+        ):
+            return _OverlayGroup(base=base, shadow=frozenset(), reason="", base_gone=True)
+        self._base_gone_warned.discard(project_name)
+        # The run's pending paths (C28 ii) belong to the base they were diffed against.
+        prev = self.graph.overlay_context(project_name)
+        pending = prev.pending if prev is not None and prev.base == base else frozenset()
+        self.graph.set_overlay(project_name, OverlayContext(base, pending=pending))
+        self._overlay_projects.add(project_name)
+        shadow = frozenset(inputs.get("shadow_paths") or ())
+        return _OverlayGroup(base=base, shadow=shadow, reason=inputs.get("mode_reason") or "")
 
     async def _overlay_gate(
         self,
@@ -1711,11 +1799,17 @@ class ASTConsumer(TierConsumer):
         In that order a crash in between leaves both copies visible (a duplicate) rather than
         neither (a hole). An ``__init__.py``'s Package twin goes too: the overlay reads the base's
         package again, and ``delete_file_entities`` keeps a Package on purpose.
+
+        Between the two, the overlay's own edges into its reverted copies move onto the base's
+        (plan PR9, C28 i): with no plain edge from another of its files left on a twin, the
+        delete removes it outright rather than keeping it alive as a zombie beside the base copy.
         """
-        await self._write_shadow(project_name, dict.fromkeys(reverts, False))
-        pending = self._pending_shadow.get(project_name, {})
+        _, left = await self._write_shadow(project_name, dict.fromkeys(reverts, False))
+        await self.graph.repoint_overlay_edges_to_base(
+            project_name, paths=reverts, siblings=await self._checkout_siblings(project_name)
+        )
+        self._retarget_scope.setdefault(project_name, set()).update(reverts, left)
         for fp in reverts:
-            pending.pop(fp, None)
             deleted = await self.graph.delete_file_entities(project_name, fp)
             if fp.rsplit("/", 1)[-1] == "__init__.py":
                 await self.graph.delete_overlay_package(project_name, fp)
@@ -1723,8 +1817,9 @@ class ASTConsumer(TierConsumer):
             self.stats.entities_deleted += len(deleted)
         logger.debug("Overlay '{}': {} file(s) reverted to the base", project_name, len(reverts))
 
-    async def _write_shadow(self, project_name: str, changes: Mapping[str, bool]) -> None:
-        """Apply *changes* (path -> in the set) to *project_name*'s stored shadow set.
+    async def _write_shadow(self, project_name: str, changes: Mapping[str, bool]) -> tuple[set[str], set[str]]:
+        """Apply *changes* (path -> in the set) to *project_name*'s stored shadow set; return the
+        paths that actually entered it and the ones that actually left.
 
         Re-read rather than cached: the set is the Project node's, and an orchestrator run may
         have written it since this consumer last looked. A project no longer an overlay gets
@@ -1732,17 +1827,59 @@ class ASTConsumer(TierConsumer):
         """
         inputs = await self.graph.get_view_inputs(project_name)
         if not inputs or inputs.get("mode") != "overlay":
-            return
-        shadow: set[str] = set(inputs.get("shadow_paths") or ())
-        shadow |= {p for p, kept in changes.items() if kept}
-        shadow -= {p for p, kept in changes.items() if not kept}
+            return set(), set()
+        stored: set[str] = set(inputs.get("shadow_paths") or ())
+        entered = {p for p, kept in changes.items() if kept} - stored
+        left = {p for p, kept in changes.items() if not kept} & stored
+        if not entered and not left:
+            return entered, left
         await self.graph.set_overlay_state(
             project_name,
             mode="overlay",
             mode_reason=inputs.get("mode_reason") or "",
             base_project=inputs.get("base_project"),
-            shadow_paths=sorted(shadow),
+            shadow_paths=sorted((stored | entered) - left),
         )
+        return entered, left
+
+    async def _checkout_siblings(self, project_name: str) -> list[str]:
+        """The other overlays of this consumer's checkout -- a monorepo worktree's root and
+        sub-projects -- whose edges into a path *project_name* starts or stops shadowing move
+        with it (plan PR9, C28 i across sub-projects). Read from the Project rows by
+        ``root_path`` under this consumer's root, never parsed out of a name; only ever read for
+        an overlay whose shadow set just changed."""
+        root = self._project_root.resolve()
+        return sorted(
+            n["project_name"]
+            for r in await self.graph.get_project_status()
+            if (n := r.get("n"))
+            and n.get("mode") == "overlay"
+            and n.get("project_name") != project_name
+            and within(n.get("root_path") or "", root)
+        )
+
+    def _settle_pending(self, project_name: str, settled: set[str]) -> None:
+        """Drop *settled* from *project_name*'s pending paths (C28 ii)."""
+        ctx = self.graph.overlay_context(project_name)
+        if ctx is not None and ctx.pending & settled:
+            self.graph.set_overlay(project_name, OverlayContext(ctx.base, pending=ctx.pending - settled))
+
+    async def _record_overlay_batch(
+        self, project_name: str, gate: _OverlayGate, parsed: Collection[str], deleted: Collection[str]
+    ) -> None:
+        """Write one overlay batch group's shadow-set changes, right after its upsert (plan PR9, C29).
+
+        A path enters the set only once the overlay's own nodes for it exist (a duplicate window,
+        never a hole); a deleted path the base still holds is a tombstone, one the base lacks has
+        nothing left to hide. Written here rather than at the flush, so the detectors and the
+        resolution that follow already see the base's copy hidden. What it changed feeds the
+        flush's re-point (C28 i) and incremental retarget sweep (C6).
+        """
+        changes = {fp: fp in gate.base_paths for fp in deleted} | dict.fromkeys(parsed, True)
+        entered, left = await self._write_shadow(project_name, changes) if changes else (set(), set())
+        if entered:
+            self._shadow_entered.setdefault(project_name, set()).update(entered)
+        self._retarget_scope.setdefault(project_name, set()).update(parsed, deleted, entered, left)
 
     async def process_batch(self, events: list[Event], batch_id: str) -> set[str]:  # noqa: PLR0912, PLR0915
         deferred_keys: set[str] = set()
@@ -1848,6 +1985,19 @@ class ASTConsumer(TierConsumer):
                 # file equal to the base again is reverted -- before anything below writes.
                 overlay = await self._overlay_group(project_name)
                 gate: _OverlayGate | None = None
+                if overlay is not None and overlay.base_gone:
+                    # Written without its base, every file would read as differing and the
+                    # overlay would grow into a full copy one event at a time -- the memory-worst
+                    # outcome D17 exists to prevent. Dropped (acknowledged): once the base is
+                    # back, the catch-up re-diffs everything by content anyway.
+                    if project_name not in self._base_gone_warned:
+                        self._base_gone_warned.add(project_name)
+                        logger.warning(
+                            "Base '{}' of overlay '{}' is gone; dropping its changes until the base is back",
+                            overlay.base,
+                            project_name,
+                        )
+                    continue
                 if overlay is not None:
                     gate = await self._overlay_gate(
                         project_name,
@@ -1908,17 +2058,20 @@ class ASTConsumer(TierConsumer):
                         elif pfd is not None:
                             parsed_files[file_path] = pfd
 
+                # Whether this group changed anything a reader of the project could see -- what
+                # advances its content epoch at step 6 (plan PR9, C32).
+                observable = gate is not None and bool(gate.reverts)
+
                 # 2. Handle deleted files
                 for fp in deleted_files:
                     logger.debug("AST: file deleted, removing entities for {}", fp)
                     deleted = await self.graph.delete_file_entities(project_name, fp)
                     self.stats.files_deleted += 1
                     self.stats.entities_deleted += len(deleted)
-                if gate is not None and deleted_files:
-                    # A file the base still holds stays hidden: deleted in this checkout, it is a
-                    # tombstone. One the base lacks has nothing left to hide.
-                    shadow = self._pending_shadow.setdefault(project_name, {})
-                    shadow.update({fp: fp in gate.base_paths for fp in deleted_files})
+                    observable = observable or bool(deleted)
+                if gate is not None and deleted_files and not parsed_files:
+                    # Nothing to upsert: this group's shadow-set changes are its tombstones alone.
+                    await self._record_overlay_batch(project_name, gate, (), deleted_files)
 
                 # Relationship fingerprints of what step 3 (and step 4b) actually write,
                 # keyed by file. Persisted with the file hashes at step 6, on the same
@@ -1959,8 +2112,9 @@ class ASTConsumer(TierConsumer):
                             project_name, file_data, rels_unchanged=rels_unchanged
                         )
                     if gate is not None:
-                        # The overlay's own nodes for these paths exist now, so they may hide the base's.
-                        self._pending_shadow.setdefault(project_name, {}).update(dict.fromkeys(parsed_files, True))
+                        # The overlay's own nodes for these paths exist now, so they may hide the
+                        # base's -- before the detectors below look the base up through the set.
+                        await self._record_overlay_batch(project_name, gate, parsed_files, deleted_files)
 
                     # 3.5. Graph-querying detectors, now that this batch's entities exist.
                     det_results: dict[str, DetectorResult] = {}
@@ -2013,6 +2167,49 @@ class ASTConsumer(TierConsumer):
                         # them once step 3 stopped deleting.
                         for fp, rels in det_rel_files.items():
                             new_rels_hashes[fp] = _rels_hash(parsed_files[fp].non_import_rels + rels)
+
+                    # An entity added, changed, removed or moved, or a file with entities whose
+                    # relationships changed: a re-parse that only confirms what is stored (a
+                    # no-op --full, a nodeless file) moves nothing an overlay reads. Compared on
+                    # what was WRITTEN, detector rels included -- the pre-detector `rels_unchanged`
+                    # never holds for a file with detector rels, so it would move the epoch on
+                    # every no-op --full of any project with tests or overrides.
+                    #
+                    # A vault note has no FILE_HASH_LABELS node, so no stored rels_hash: compared
+                    # on that, every parse of one read as a rels change and moved the epoch. Its
+                    # Note carries the raw_hash of the bytes it was last written from instead --
+                    # the same evidence, since a note's relationships come from its bytes alone
+                    # (unless a detector added some this run). Read only when nothing else in
+                    # the group already moved the epoch.
+                    notes = {
+                        fp
+                        for fp, pfd in parsed_files.items()
+                        if stored_rels_hashes.get(fp) is None
+                        and fp not in det_rel_files
+                        and any(e.label is NodeLabel.NOTE for e in pfd.entities)
+                    }
+                    observable = observable or any(
+                        _observable_upsert(
+                            r,
+                            parsed_files[fp],
+                            rels_changed=new_rels_hashes.get(fp) != stored_rels_hashes.get(fp),
+                            gated=use_hash_gate,
+                        )
+                        for fp, r in results.items()
+                        if fp in parsed_files and fp not in notes
+                    )
+                    if notes and not observable:
+                        stored_raw = await self.graph.get_base_raw_hashes(project_name, sorted(notes))
+                        observable = any(
+                            _observable_upsert(
+                                r,
+                                parsed_files[fp],
+                                rels_changed=stored_raw.get(fp) != new_raw_hashes.get(fp),
+                                gated=use_hash_gate,
+                            )
+                            for fp, r in results.items()
+                            if fp in notes
+                        )
 
                     # 5. Accumulate stats + entity refs from per-file results
                     for fp, pfd in parsed_files.items():
@@ -2112,7 +2309,10 @@ class ASTConsumer(TierConsumer):
                     fill = self._pending_raw_fill.setdefault(project_name, set())
                     fill.difference_update(passed_gate)
                     fill.update(new_raw_hashes.keys() - passed_gate)
-                if parsed_files or deleted_files or (gate is not None and gate.reverts):
+                # Only a change a reader could see moves the epoch: it is what tells every overlay
+                # of this project that it is behind (ADR-0057 §4, plan PR9 C32). Bumping on
+                # every re-parse marked each worktree behind after a no-op re-index of main.
+                if observable:
                     self._pending_epoch_projects.add(project_name)
                 if new_rels_hashes:
                     self._pending_rels_hashes.setdefault(project_name, {}).update(new_rels_hashes)
@@ -2160,6 +2360,12 @@ class ASTConsumer(TierConsumer):
                 if group_citations:
                     self._pending_citations.setdefault(project_name, {}).update(group_citations)
                     self._citation_projects.add(project_name)
+
+                # An overlay path this group settled -- parsed, skipped, reverted, declined or
+                # deleted -- is no longer pending (C28 ii, R11): only one still on its way, here
+                # the unreadable ones the PEL redelivers, holds a resolution back.
+                if gate is not None:
+                    self._settle_pending(project_name, set(unique_paths) - set(unreadable_paths))
 
                 # 8. Set per-file cooldown for processed files
                 if self._cooldown_s > 0:

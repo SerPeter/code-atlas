@@ -39,7 +39,14 @@ from code_atlas.events import (
 )
 from code_atlas.graph.protocol import OverlayContext
 from code_atlas.hooks import main_checkout
-from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, BatchPolicy, EmbedConsumer, _compute_raw_hash
+from code_atlas.indexing.consumers import (
+    RAW_HASH_EPOCH,
+    ASTConsumer,
+    BatchPolicy,
+    EmbedConsumer,
+    _compute_raw_hash,
+    within,
+)
 from code_atlas.indexing.stubs import read_package_stubs
 from code_atlas.parsing.ast import get_language_for_file
 from code_atlas.parsing.languages.python import module_qualified_name
@@ -2033,6 +2040,7 @@ async def _run_pipeline(
     on_drain_progress: Callable[[int, int, int], None] | None = None,
     reindex_mode: bool = False,
     force_reparse: bool = False,
+    replay_stale_candidates: bool = False,
 ) -> tuple[ASTConsumer, bool]:
     """Start inline consumers and wait for the pipeline to drain.
 
@@ -2042,7 +2050,8 @@ async def _run_pipeline(
     faster polling. *force_reparse* is a different question and deliberately a
     different flag: reindex_mode is throughput tuning and is also true for a
     naturally escalated delta, while force_reparse tells the AST stage to distrust
-    the ``file_hash`` gate (ADR-0042 axis B).
+    the ``file_hash`` gate (ADR-0042 axis B). *replay_stale_candidates* is an overlay run's
+    (ADR-0057, plan PR9 §3.3): the AST stage replays its project-wide answers at the final flush.
 
     *reconcile_projects* defaults to *project_filter* and widens only the
     unembedded-entity sweep. ``clear_embeddings`` matches name-or-prefix, so a
@@ -2071,6 +2080,7 @@ async def _run_pipeline(
         project_filter=project_filter,
         policy=ast_policy,
         force_reparse=force_reparse,
+        replay_stale_candidates=replay_stale_candidates,
     )
     ast_task = asyncio.create_task(ast_consumer.run())
 
@@ -2126,6 +2136,29 @@ async def _run_pipeline(
             drained = False
 
     return ast_consumer, drained
+
+
+async def _sweep_overlay(graph: GraphClient, project_name: str, *, siblings: Collection[str] = ()) -> None:
+    """The end-of-run overlay sweep (ADR-0057, plan PR9 §1.5): drop the run's pending paths, move
+    every own overlay edge still on a base copy the shadow set hides onto its twin (C28 i, the
+    safety net -- it also covers the tombstones ``_prepare_overlay`` wrote outside any batch),
+    then re-derive the retarget edges over the whole shadow set.
+
+    Once per drained-or-not overlay run, published files or none: a base re-parse that dropped a
+    call leaves a retarget only this sweep removes (C18). Last, after every pass that rewrites the
+    overlay's edges, the monorepo's cross-project ones included (R12). *siblings* are the
+    checkout's other overlays (a monorepo's root and sub-projects), whose edges into what
+    *project_name* hides move onto its twins too.
+    """
+    ctx = graph.overlay_context(project_name)
+    if ctx is None:
+        return
+    graph.set_overlay(project_name, OverlayContext(ctx.base))
+    inputs = await graph.get_view_inputs(project_name)
+    shadow = set((inputs or {}).get("shadow_paths") or ())
+    if requeue := await graph.repoint_overlay_edges(project_name, entered=shadow, siblings=siblings):
+        await graph.resolve_citations(project_name, requeue)
+    await graph.retarget_overlay_edges(project_name)
 
 
 @dataclass
@@ -2582,6 +2615,21 @@ async def _prepare_overlay(
             )
         await graph.delete_project_data(project_name)
         inputs, held_paths = None, set()
+    elif inputs is not None and overlay_behind(inputs):
+        # The base moved since this overlay last reconciled (plan PR9 §7.1, §7.3): what its own
+        # files resolved into the base may name what the base no longer has, or miss a closer
+        # candidate it gained. Every held file re-parses and re-resolves; a new base generation
+        # (a --reset base, whose rebuild DETACHed every overlay edge into it) is the same repair,
+        # and keeps the overlay's vectors where a rebuild would buy them again.
+        reconciled = inputs.get("base_epoch_seen") is not None or inputs.get("base_generation_seen") is not None
+        if reconciled and inputs.get("base_generation") != inputs.get("base_generation_seen"):
+            logger.warning(
+                "Base '{}' was rebuilt since '{}' last reconciled; re-resolving its {} held file(s)",
+                base,
+                project_name,
+                len(held_paths),
+            )
+        await graph.clear_overlay_gate_hashes(project_name)
     old_shadow = set(inputs["shadow_paths"]) if inputs is not None and inputs.get("mode") == "overlay" else set()
 
     if not files:
@@ -2632,6 +2680,9 @@ async def _prepare_overlay(
     await graph.set_overlay_state(
         project_name, mode="overlay", mode_reason=reason, base_project=base, shadow_paths=sorted(shadow)
     )
+    # What this run will parse that the set does not hide yet: until each one's batch lands, a
+    # resolver defers rather than link to the base copy it is about to hide (plan PR9, C28 ii).
+    graph.set_overlay(project_name, OverlayContext(base, pending=frozenset(diff.overlay - shadow)))
     logger.debug(
         "Overlay '{}' on '{}': {} differing, {} tombstone(s), {} unchanged; publishing {}",
         project_name,
@@ -2644,17 +2695,20 @@ async def _prepare_overlay(
     return _OverlayPlan(decision, packages, seen)
 
 
-async def _drop_overlay_copy(graph: GraphBackend, project_name: str) -> None:
-    """Delete *project_name* if it was last indexed as an overlay, so this run rebuilds it in full.
+async def _rebuild_former_overlay(graph: GraphClient, project_name: str, eligibility: Eligibility) -> bool:
+    """Delete *project_name* when it was stored as an overlay and no longer indexes as one (the
+    overlay -> full half of plan D19, PR9 §7.2); True when it did, so the run indexes it in full.
 
-    An overlay holds only what differs from its base. Recorded as full without the rest, it
-    would answer for those few files alone. The mirror of the rebuild in :func:`_prepare_overlay`.
+    An overlay holds only the files that differ from its base, so a delta run over it would
+    leave a full project missing everything else -- and still carrying the overlay's edges and
+    shadow set. Only a configuration difference gets here: a base that is gone or not yet
+    re-indexed makes ``overlay_eligibility`` answer ``wait`` instead (R9).
     """
-    inputs = await graph.get_view_inputs(project_name)
-    if inputs is None or inputs.get("mode") != "overlay":
-        return
-    logger.warning("'{}' was indexed as an overlay; rebuilding it in full", project_name)
+    if project_name not in eligibility.overlays_before:
+        return False
+    logger.warning("'{}' was an overlay; rebuilding it in full ({})", project_name, eligibility.reason)
     await graph.delete_project_data(project_name)
+    return True
 
 
 def _waiting(eligibility: Eligibility, project_name: str, files: int, started: float) -> IndexResult:
@@ -2881,8 +2935,8 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
         decision, pkg_count = overlay.decision, overlay.packages
     else:
         graph.set_overlay(project_name, None)
-        await _drop_overlay_copy(graph, project_name)
-        if full_reindex or reset:
+        rebuilt = await _rebuild_former_overlay(graph, project_name, eligibility)
+        if full_reindex or reset or rebuilt:
             decision = _DeltaDecision("full", set(), set(), set())
         else:
             decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
@@ -2925,8 +2979,11 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
             on_drain_progress=on_drain_progress,
             reindex_mode=reindex_mode,
             force_reparse=full_reindex or reset,
+            replay_stale_candidates=overlay is not None,
         )
         ast_stats = ast_consumer.stats
+    if overlay is not None:
+        await _sweep_overlay(graph, project_name)
 
     # 7. Restate the manifest as Project -[DEPENDS_ON {version}]-> ExternalPackage edges
     dep_versions = _parse_dependency_versions(project_root)
@@ -3078,6 +3135,7 @@ async def publish_project_changes(
     overlay_base: str | None = None,
     overlay_reason: str = "",
     scope_paths: list[str] | None = None,
+    eligibility: Eligibility | None = None,
 ) -> _ProjectPublishResult:
     """Scan, decide delta/full, create packages, and publish events for one project.
 
@@ -3088,7 +3146,8 @@ async def publish_project_changes(
     *overlay_base* makes the project an overlay on that base project (ADR-0057), recorded
     with *overlay_reason*: its decision and packages come from :func:`_prepare_overlay`.
     *scope_paths* are the prefixes *files* was narrowed by, relative to *project_root*; an
-    overlay decides nothing outside them.
+    overlay decides nothing outside them. *eligibility* is the checkout's verdict, which names
+    the projects stored as overlays before this run (plan PR9 §7.2).
 
     Does NOT create consumers or wait for drain — callers manage the shared pipeline.
     """
@@ -3116,9 +3175,9 @@ async def publish_project_changes(
         decision, pkg_count = overlay.decision, overlay.packages
     else:
         graph.set_overlay(project_name, None)
-        await _drop_overlay_copy(graph, project_name)
+        rebuilt = eligibility is not None and await _rebuild_former_overlay(graph, project_name, eligibility)
         # Decide full vs. delta mode
-        if full_reindex or reset:
+        if full_reindex or reset or rebuilt:
             decision = _DeltaDecision("full", set(), set(), set())
         else:
             decision = await _decide_delta_mode(settings, graph, project_name, project_root, set(files))
@@ -3222,7 +3281,7 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
 
     # One verdict for the checkout (ADR-0057): its sub-projects pair with the base's by path.
     eligibility = await overlay_eligibility(
-        graph, settings, sub_paths={f"{root_name}/{sp.name}": sp.path for sp in sub_projects}
+        graph, settings, sub_paths={f"{root_name}/{sp.name}": sp.path for sp in sub_projects}, rebuilding=reset
     )
     if eligibility.mode == "wait":
         return [_waiting(eligibility, root_name, 0, time.monotonic())]
@@ -3277,7 +3336,14 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
     embedding_policy = EmbedPolicy.from_settings(settings.embeddings)
 
     ast_consumer = ASTConsumer(
-        bus, graph, settings, project_root=project_root, policy=ast_policy, force_reparse=full_reindex or reset
+        bus,
+        graph,
+        settings,
+        project_root=project_root,
+        policy=ast_policy,
+        force_reparse=full_reindex or reset,
+        # One verdict for the checkout, known before any sub-project publishes (S1).
+        replay_stale_candidates=eligibility.mode == "overlay",
     )
 
     consumer_tasks: list[asyncio.Task[None]] = []
@@ -3315,6 +3381,7 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
                 overlay_base=overlay_base(prefixed_name),
                 overlay_reason=eligibility.reason,
                 scope_paths=sub_scope_paths,
+                eligibility=eligibility,
             )
             publish_results.append(pr)
 
@@ -3344,6 +3411,7 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
                 overlay_reason=eligibility.reason,
                 # root_scope narrowed by these; the root's paths are the repo's own.
                 scope_paths=settings.scope.paths,
+                eligibility=eligibility,
             )
             publish_results.append(root_pr)
 
@@ -3462,6 +3530,10 @@ async def _index_monorepo_inner(  # noqa: PLR0912, PLR0915
         # define is already gone rather than being matched twice.
         fed = await graph.resolve_warehouse_objects(all_project_names)
         logger.debug("Warehouse resolution: {} FEEDS edge(s)", fed)
+    # After the cross-project passes, which rewrite the overlays' cross-project edges (R12).
+    overlays = [pr.project_name for pr in publish_results if pr.overlay is not None]
+    for name in overlays:
+        await _sweep_overlay(graph, name, siblings=[o for o in overlays if o != name])
 
     logger.debug("Monorepo indexing completed in {:.1f}s", time.monotonic() - start)
 
@@ -4084,6 +4156,42 @@ class Eligibility:
     reason: str
     base: str | None = None
     base_subs: Mapping[str, str] = field(default_factory=dict)  # W/sub -> B/sub
+    # This checkout's projects stored as overlays before this run (plan PR9 §7.2): one the
+    # verdict no longer makes an overlay is rebuilt in full rather than kept half-built.
+    overlays_before: frozenset[str] = frozenset()
+
+
+def overlay_behind(inputs: Mapping[str, Any] | None) -> bool:
+    """Whether an overlay's base moved since it last reconciled (ADR-0057 §4, plan D11/D18).
+
+    *inputs* is ``get_view_inputs``'s row. Moved means the base's ``(content_epoch,
+    base_generation)`` differs from the pair the overlay stored, a None on either side included:
+    a base created before generations existed gains one at its first ``--reset``. False for
+    anything that is not an overlay.
+    """
+    if not inputs or not inputs.get("base_project"):
+        return False
+    seen = (inputs.get("base_epoch_seen"), inputs.get("base_generation_seen"))
+    current = (inputs.get("base_content_epoch"), inputs.get("base_generation"))
+    return seen != current
+
+
+async def overlay_pairs(graph: GraphBackend, project_root: Path) -> dict[str, str]:
+    """``{overlay: base}`` for every project of the checkout at *project_root* stored as an
+    overlay -- its root project and its sub-projects. Empty, with no query, outside a linked
+    worktree: a main checkout never holds one. Not conditional on ``[worktrees] overlay``: what
+    was stored while it was on is still there after it is turned off."""
+    root = project_root.resolve()
+    if main_checkout(root) is None:
+        return {}
+    return {
+        n["project_name"]: n["base_project"]
+        for r in await graph.get_project_status()
+        if (n := r.get("n"))
+        and n.get("mode") == "overlay"
+        and n.get("base_project")
+        and within(n.get("root_path") or "", root)
+    }
 
 
 async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check, in order
@@ -4092,6 +4200,7 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
     *,
     sub_paths: Mapping[str, str] | None = None,
     open_bus: OpenBus | None = None,
+    rebuilding: bool = False,
 ) -> Eligibility:
     """Whether the checkout at ``settings.project_root`` indexes as an overlay.
 
@@ -4112,9 +4221,12 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
        by ``root_path`` and never by name.
 
     *open_bus* opens a project's queue to read its lease; it defaults to the configured queue.
+    *rebuilding* says the caller deletes this checkout's projects before indexing (a monorepo
+    ``--reset``), so none of them counts as an overlay already.
     """
     if not settings.worktrees.overlay:
-        return Eligibility("full", "overlay indexing is off ([worktrees] overlay)")
+        stored = {} if rebuilding else await overlay_pairs(graph, Path(settings.project_root))
+        return Eligibility("full", "overlay indexing is off ([worktrees] overlay)", overlays_before=frozenset(stored))
     if isinstance(graph, SqliteGraphClient):
         return Eligibility("full", "the embedded SQLite backend stores no overlays")
     root = Path(settings.project_root).resolve()
@@ -4127,21 +4239,44 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
     def project_at(path: Path) -> dict[str, Any] | None:
         return next((n for n in nodes if _same_path(n["root_path"], str(path))), None)
 
+    # Already overlays: a reason that only lasts until the base is back or re-indexed keeps them
+    # waiting, never rebuilds them in full (plan PR9 R9, D17). Only a configuration difference
+    # does, and then all of them (§7.2).
+    before = frozenset(
+        n["project_name"]
+        for n in nodes
+        if not rebuilding and n.get("mode") == "overlay" and within(n["root_path"], root)
+    )
+    own = project_at(root)
+    held_base = own.get("base_project") if own is not None and own["project_name"] in before else None
+
+    def full(reason: str) -> Eligibility:
+        return Eligibility("full", reason, overlays_before=before)
+
+    def transient(reason: str, base_name: str | None) -> Eligibility:
+        if before:
+            return Eligibility(
+                "wait", f"{reason}; kept as an overlay until it is (--reset indexes it in full)", base=base_name
+            )
+        return full(reason)
+
     base = project_at(main_root)
     if base is None:
-        return Eligibility("full", f"its main checkout {main_root} is not indexed")
+        if before:
+            return transient(f"base '{held_base or main_root}' is gone", held_base)
+        return full(f"its main checkout {main_root} is not indexed")
     b = base["project_name"]
     if (base.get("mode") or "full") != "full":
-        return Eligibility("full", f"base '{b}' is not a full index")
+        return full(f"base '{b}' is not a full index")
     try:
         base_settings = AtlasSettings(project_root=main_root)
     except ValueError as exc:
-        return Eligibility("full", f"cannot read the settings of base '{b}': {exc}")
+        return transient(f"cannot read the settings of base '{b}': {exc}", b)
 
     own_key = extraction_key(settings)
     if base.get("extraction_key") != own_key:
         if extraction_key(base_settings) != own_key:
-            return Eligibility("full", f"extraction settings differ from base '{b}'")
+            return full(f"extraction settings differ from base '{b}'")
         pending = (
             f"base '{b}' has not finished an index"
             if base.get("extraction_key") is None
@@ -4149,23 +4284,23 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
         )
         holder = await _base_lease_holder(b, open_bus or queue_opener(settings))
         if holder is None:
-            return Eligibility("full", f"{pending}, and nothing is indexing it")
+            return transient(f"{pending}, and nothing is indexing it", b)
         return Eligibility("wait", f"{pending}; waiting while {holder} indexes it", base=b)
 
     own_model = settings.embeddings.model if settings.embeddings.enabled else None
     if own_model != base.get("embedding_model"):
         base_model = base.get("embedding_model") or "none"
-        return Eligibility("full", f"embedding model {own_model or 'none'} differs from base '{b}' ({base_model})")
+        return full(f"embedding model {own_model or 'none'} differs from base '{b}' ({base_model})")
     if sorted(settings.search.test_patterns) != sorted(base_settings.search.test_patterns):
-        return Eligibility("full", f"search.test_patterns differ from base '{b}'")
+        return full(f"search.test_patterns differ from base '{b}'")
 
     base_subs: dict[str, str] = {}
     for sub_name, sub_path in (sub_paths or {}).items():
         sub = project_at(main_root / sub_path)
         if sub is None or (sub.get("mode") or "full") != "full":
-            return Eligibility("full", f"base '{b}' has no full sub-project at {sub_path}")
+            return full(f"base '{b}' has no full sub-project at {sub_path}")
         base_subs[sub_name] = sub["project_name"]
-    return Eligibility("overlay", f"overlay on '{b}'", base=b, base_subs=base_subs)
+    return Eligibility("overlay", f"overlay on '{b}'", base=b, base_subs=base_subs, overlays_before=before)
 
 
 async def _base_lease_holder(base: str, open_bus: OpenBus) -> str | None:

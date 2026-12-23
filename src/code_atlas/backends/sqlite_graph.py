@@ -73,6 +73,7 @@ from code_atlas.graph.client import (
     EmbedChunkWrite,
     EntityHashData,
     ReplayableRels,
+    RetargetStats,
     UpsertResult,
     _AnchorLookup,
     _BatchClassification,
@@ -1770,6 +1771,29 @@ class SqliteGraphClient:
             msg = f"the embedded SQLite backend stores no overlays (asked to write '{project}' as one)"
             raise ValueError(msg)
 
+    def overlay_context(self, project: str) -> OverlayContext | None:
+        """Always None: this backend holds no overlay."""
+        del project
+
+    async def repoint_overlay_edges(
+        self, project: str, *, entered: Collection[str], siblings: Collection[str] = ()
+    ) -> dict[str, list[str]]:
+        """No-op: this backend holds no overlay, so no overlay edge to move."""
+        del project, entered, siblings
+        return {}
+
+    async def repoint_overlay_edges_to_base(
+        self, project: str, *, paths: Collection[str], siblings: Collection[str] = ()
+    ) -> int:
+        """No-op: this backend holds no overlay."""
+        del project, paths, siblings
+        return 0
+
+    async def retarget_overlay_edges(self, project: str, *, paths: Collection[str] | None = None) -> RetargetStats:
+        """No-op: this backend holds no overlay, so no retarget."""
+        del project, paths
+        return RetargetStats()
+
     async def get_base_raw_hashes(self, base: str, paths: Sequence[str] | None = None) -> dict[str, str | None]:
         """Always empty: nothing overlays a project on this backend, so nothing reads a base's keys."""
         del base, paths
@@ -1778,6 +1802,10 @@ class SqliteGraphClient:
     async def delete_overlay_package(self, project: str, file_path: str) -> None:
         """No-op: this backend holds no overlay, so no package twin."""
         del project, file_path
+
+    async def clear_overlay_gate_hashes(self, project: str) -> None:
+        """No-op: this backend holds no overlay, so no base to fall behind."""
+        del project
 
     async def get_project_status(self, project_name: str | None = None) -> list[dict[str, Any]]:
         conn = await self._get_conn()

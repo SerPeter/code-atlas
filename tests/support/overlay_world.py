@@ -119,3 +119,21 @@ async def assert_isolated(graph_client: Any, *projects: str) -> None:
         {"ws": list(projects)},
     )
     assert rows == [], rows
+
+
+async def assert_no_overlay_edge_into_shadow(graph_client: Any, w: str) -> None:
+    """Plan PR9 (C28): no ``OVL_`` edge of *w*'s view has a base endpoint whose file *w*'s shadow
+    set hides -- its view would show an edge into nothing. Retarget edges included (R1): by
+    construction a retarget's base endpoint is a visible one, so exempting them would only hide
+    a stale one. EnvVar and ResourceFile are exempt: their ``file_path`` names the referenced
+    file, not one that holds them (D4)."""
+    inputs = await graph_client.get_view_inputs(w)
+    assert inputs is not None
+    rows = await graph_client.execute(
+        "MATCH (a)-[r]->(c) WHERE type(r) STARTS WITH 'OVL_' AND r.view = $w "
+        "UNWIND [a, c] AS n WITH a, r, c, n "
+        "WHERE n.project_name = $b AND n.file_path IN $shadow AND NOT n:EnvVar AND NOT n:ResourceFile "
+        "RETURN a.uid AS a, type(r) AS t, c.uid AS c, r.retarget AS retarget",
+        {"w": w, "b": inputs["base_project"], "shadow": list(inputs["shadow_paths"] or ())},
+    )
+    assert rows == [], rows

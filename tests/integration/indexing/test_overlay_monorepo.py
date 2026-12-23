@@ -334,3 +334,160 @@ async def test_a_table_the_overlay_changed_is_fed_by_an_unchanged_base_model(tmp
     before = await _edge_list(graph_client, ws)
     await _index(lane, graph_client, event_bus)
     assert await _edge_list(graph_client, ws) == before
+
+
+# ---------------------------------------------------------------------------
+# Plan PR9: catching a monorepo overlay up with its base's sub-projects
+# ---------------------------------------------------------------------------
+
+
+async def _epoch(graph_client, project: str) -> Any:
+    rows = await graph_client.execute("MATCH (n:Project {uid: $p}) RETURN n.content_epoch AS e", {"p": project})
+    return rows[0]["e"]
+
+
+_AUTH_EDIT = "# edited in W\ndef login():\n    return 1\n"
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_change_confined_to_a_base_sub_moves_its_epoch_alone_and_the_poll_catches_it_up(
+    mono, graph_client, event_bus
+):
+    """A change to main's auth alone moves only auth's content epoch, so only W/auth is behind.
+    The daemon's base poll covers every overlay of the checkout -- the sub-projects included --
+    and catches the checkout up once main holds still. W then holds its own copy of the file
+    main changed (W never merged it), and W/api's import of login lands on that copy."""
+    from code_atlas.indexing.daemon import DaemonManager
+    from code_atlas.indexing.orchestrator import overlay_behind
+
+    b, w, lane = mono["b"], mono["w"], mono["lane"]
+    subs = (b, f"{b}/auth", f"{b}/api")
+    epochs = {p: await _epoch(graph_client, p) for p in subs}
+    commit(mono["repo"], "auth edit", {"services/auth/auth/service.py": "def login():\n    return 2\n"})
+    await _index(mono["repo"], graph_client, event_bus)
+
+    assert {p for p in subs if await _epoch(graph_client, p) != epochs[p]} == {f"{b}/auth"}
+    behind = {p for p in mono["ws"] if overlay_behind(await graph_client.get_view_inputs(p))}
+    assert behind == {f"{w}/auth"}
+
+    manager = DaemonManager()
+    manager._settings = AtlasSettings(project_root=lane, embeddings=NO_EMBED)
+    manager._graph = graph_client
+    caught_up: list[str] = []
+
+    async def refresh() -> None:
+        await _index(lane, graph_client, event_bus)
+        caught_up.append("refresh")
+        manager._overlay_pairs = None
+
+    manager._refresh_checkpoint = refresh  # ty: ignore[invalid-assignment]
+    assert not await manager._poll_bases(graph_client), "first sight of the move: wait"
+    assert set(manager._overlay_pairs or {}) == set(mono["ws"])
+    assert await manager._poll_bases(graph_client), "held still: catch up"
+
+    assert caught_up == ["refresh"]
+    assert not {p for p in mono["ws"] if overlay_behind(await graph_client.get_view_inputs(p))}
+    inputs = await graph_client.get_view_inputs(f"{w}/auth")
+    assert inputs is not None
+    assert inputs["shadow_paths"] == ["auth/service.py"]
+    edges = await _edges(graph_client, mono["ws"])
+    assert (f"{w}/api:api.handler", "IMPORTS", f"{w}/auth:auth.service.login", None) in edges, sorted(
+        e for e in edges if "login" in e[2]
+    )
+    assert not [e for e in edges if e[2] == f"{b}/auth:auth.service.login"], sorted(edges)
+    await assert_isolated(graph_client, *mono["ws"])
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+@pytest.mark.xfail(
+    strict=True,
+    reason="Plan PR9 §1.7 (A7, skipped): the retarget sweep reads base edges within the sub-project's own "
+    "base only (`x.project_name = $b`), so an unchanged base sibling's call into a sub W changed keeps "
+    "pointing at the base copy W hides",
+)
+async def test_an_unchanged_base_sibling_s_call_reaches_a_sub_project_twin(tmp_path, graph_client, event_bus):
+    repo = make_repo(tmp_path / "mono", _MONO)
+    lane = add_worktree(repo, tmp_path / "lane", "lane")
+    commit(lane, "auth edit", {"services/auth/auth/service.py": _AUTH_EDIT})
+    await graph_client.ensure_schema()
+    await _index(repo, graph_client, event_bus)
+    await _index(lane, graph_client, event_bus)
+    b, w = repo.name, derive_project_name(lane)
+    ws = [w, f"{w}/auth", f"{w}/api"]
+    assert (f"{b}/api:api.util.u", "CALLS", f"{b}/auth:auth.service.login", None) in await _edges(
+        graph_client, [f"{b}/api"]
+    ), "the control: the base's own call"
+
+    calls = {(a, t, c) for a, t, c, _ in await _edges(graph_client, ws) if t == "OVL_CALLS"}
+    assert (f"{b}/api:api.util.u", "OVL_CALLS", f"{w}/auth:auth.service.login") in calls
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_sub_w_starts_changing_later_takes_its_sibling_s_imports_along(mono, graph_client, event_bus):
+    """C28 i across sub-projects: W/api's handler imports the base's login (W left auth alone).
+    W then edits auth/service.py, keeping login: in W's checkout the import reaches W/auth's
+    copy, as a full copy's does -- never the base copy W/auth now hides. W reverting the file
+    hands the import back to the base's copy."""
+    b, w, lane = mono["b"], mono["w"], mono["lane"]
+    assert (f"{w}/api:api.handler", "OVL_IMPORTS", f"{b}/auth:auth.service.login", f"{w}/api") in await _edges(
+        graph_client, mono["ws"]
+    ), "the control"
+    commit(lane, "auth edit", {"services/auth/auth/service.py": _AUTH_EDIT})
+
+    await _index(lane, graph_client, event_bus)
+
+    edges = await _edges(graph_client, mono["ws"])
+    assert (f"{w}/api:api.handler", "IMPORTS", f"{w}/auth:auth.service.login", None) in edges, sorted(
+        e for e in edges if "login" in e[2]
+    )
+    assert not [e for e in edges if e[2] == f"{b}/auth:auth.service.login"]
+    await assert_isolated(graph_client, *mono["ws"])
+
+    # Reverted, W/auth's copy goes outright, and the sibling's import is handed back to the base.
+    commit(lane, "auth revert", {"services/auth/auth/service.py": _MONO["services/auth/auth/service.py"]})
+    await _index(lane, graph_client, event_bus)
+
+    edges = await _edges(graph_client, mono["ws"])
+    assert (f"{w}/api:api.handler", "OVL_IMPORTS", f"{b}/auth:auth.service.login", f"{w}/api") in edges, sorted(
+        e for e in edges if "login" in e[2]
+    )
+    assert not [e for e in edges if e[2] == f"{w}/auth:auth.service.login"]
+    await assert_isolated(graph_client, *mono["ws"])
+
+
+@pytest.mark.usefixtures("overlay_enabled")
+async def test_a_watched_edit_of_a_sub_takes_its_sibling_s_imports_along_in_the_same_flush(
+    mono, graph_client, event_bus
+):
+    """The consumer's half of the cross-sub re-point: a daemon's or watcher's flush, with no
+    orchestrator run (and so no end-of-run sweep) after it. The consumer finds the checkout's
+    other overlays by their Project rows' root_path under its own root."""
+    from code_atlas.events import FileChanged
+    from code_atlas.indexing.consumers import ASTConsumer
+
+    b, w, lane = mono["b"], mono["w"], mono["lane"]
+    write_files(lane, {"services/auth/auth/service.py": _AUTH_EDIT})
+    for project in mono["ws"]:
+        graph_client.set_overlay(project, None)  # nothing the orchestrator registered survives (plan C5)
+    consumer = ASTConsumer(
+        event_bus, graph_client, AtlasSettings(project_root=lane, embeddings=NO_EMBED), project_root=lane
+    )
+
+    await consumer.process_batch(
+        [
+            FileChanged(
+                path="auth/service.py",
+                change_type="modified",
+                project_name=f"{w}/auth",
+                project_root=str(lane / "services" / "auth"),
+            )
+        ],
+        "watch",
+    )
+
+    edges = await _edges(graph_client, mono["ws"])
+    assert (f"{w}/api:api.handler", "IMPORTS", f"{w}/auth:auth.service.login", None) in edges, sorted(
+        e for e in edges if "login" in e[2]
+    )
+    assert not [e for e in edges if e[2] == f"{b}/auth:auth.service.login"]
+    await assert_isolated(graph_client, *mono["ws"])
