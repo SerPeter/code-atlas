@@ -903,3 +903,15 @@ def test_a_worktree_keeps_its_name_while_a_bisect_detaches_its_head(tmp_path):
     assert derive_project_name(lane) == "lane@lane"
     git(lane, "bisect", "start", "HEAD", "HEAD~3")
     assert derive_project_name(lane) == "lane@lane", "it did not start on a branch"
+
+
+class TestWorktreeOverlaySetting:
+    def test_off_by_default_and_settable_from_file_or_environment(self, tmp_path, monkeypatch):
+        (tmp_path / ".git").mkdir()
+        assert AtlasSettings(project_root=tmp_path).worktrees.overlay is False
+
+        (tmp_path / "atlas.toml").write_text("[worktrees]\noverlay = true\n", encoding="utf-8")
+        assert AtlasSettings(project_root=tmp_path).worktrees.overlay is True
+
+        monkeypatch.setenv("ATLAS_WORKTREES__OVERLAY", "false")
+        assert AtlasSettings(project_root=tmp_path).worktrees.overlay is False

@@ -16,7 +16,6 @@ from loguru import logger
 from code_atlas import hooks
 from code_atlas.backends.sqlite_graph import SqliteGraphClient
 from code_atlas.events import Event, FileChanged
-from code_atlas.indexing import orchestrator
 from code_atlas.indexing.consumers import RAW_HASH_EPOCH, ASTConsumer, _compute_raw_hash
 from code_atlas.indexing.orchestrator import (
     Eligibility,
@@ -211,7 +210,7 @@ class TestEpochAndGeneration:
 
 
 class TestRecordedMode:
-    async def test_the_closed_gate_records_every_project_as_full(self, repo, graph_client, event_bus):
+    async def test_every_project_is_recorded_as_full_by_default(self, repo, graph_client, event_bus):
         settings = AtlasSettings(project_root=repo, embeddings=NO_EMBED)
         await graph_client.ensure_schema()
 
@@ -219,7 +218,7 @@ class TestRecordedMode:
 
         node = await _project(graph_client, repo.name)
         assert node["mode"] == "full"
-        assert node["mode_reason"] == "overlay indexing not enabled (ADR-0057 rollout)"
+        assert node["mode_reason"] == "overlay indexing is off ([worktrees] overlay)"
         assert node.get("base_project") is None
 
     async def test_overlay_generation_moves_only_when_the_shadow_set_changes(self, repo, graph_client):
@@ -264,12 +263,12 @@ async def _indexing(settings: AtlasSettings, project: str) -> AsyncIterator[None
 class TestEligibility:
     """T10 against a real worktree, a real index of its main checkout and the real lease.
 
-    Every verdict but the first needs the rollout gate open: closed, nothing reaches them."""
+    Every verdict but the first needs ``[worktrees] overlay`` on: off, nothing reaches them."""
 
-    async def test_the_closed_gate_answers_full(self, lane, base, graph_client):
+    async def test_overlay_off_answers_full(self, lane, base, graph_client):
         verdict = await overlay_eligibility(graph_client, AtlasSettings(project_root=lane, embeddings=NO_EMBED))
 
-        assert verdict == Eligibility("full", "overlay indexing not enabled (ADR-0057 rollout)")
+        assert verdict == Eligibility("full", "overlay indexing is off ([worktrees] overlay)")
 
     @pytest.mark.usefixtures("overlay_enabled")
     async def test_a_worktree_of_an_indexed_main_checkout_overlays_it(self, lane, base, graph_client):
@@ -772,6 +771,26 @@ class TestOverlayStorage:
         assert await graph_client.get_project_file_paths(w) == _OWN
         assert await _holes(graph_client, w, lane) == []
 
+    async def test_turning_the_setting_off_rebuilds_the_full_copy(self, world, graph_client, event_bus, monkeypatch):
+        """An overlay holds only what differs, so one recorded as full without the rest would
+        silently answer for a handful of files."""
+        w = world["own"]
+        await _index_base(world, graph_client, event_bus)
+        await _index(world["settings"], graph_client, event_bus)
+        assert await graph_client.get_project_file_paths(w) == _OWN
+        monkeypatch.setenv("ATLAS_WORKTREES__OVERLAY", "false")
+        settings = AtlasSettings(project_root=world["lane"], embeddings=NO_EMBED)
+
+        await _index(settings, graph_client, event_bus)
+
+        node = await _project(graph_client, w)
+        assert (node["mode"], node.get("base_project")) == ("full", None)
+        in_base = await graph_client.get_project_file_paths(world["base"])
+        assert await graph_client.get_project_file_paths(w) == (in_base - {"gone.py", "old.py"}) | _OWN
+        assert not (await resolve_view(graph_client, w)).shadow
+        overlay_edges = "MATCH (n {project_name: $w})-[r]-() WHERE type(r) STARTS WITH 'OVL_' RETURN count(r) AS c"
+        assert await _one(graph_client, overlay_edges, w=w) == 0
+
     @pytest.mark.parametrize("scope", [["pkg"], None], ids=["scoped", "unscoped"])
     async def test_a_scoped_rebuild_of_a_full_copy_says_what_it_left_to_the_base(
         self, world, graph_client, event_bus, monkeypatch, scope
@@ -782,8 +801,9 @@ class TestOverlayStorage:
         b, w = world["base"], world["own"]
         await _index_base(world, graph_client, event_bus)
         with monkeypatch.context() as mp:
-            mp.setattr(orchestrator, "_OVERLAY_ENABLED", False)
-            await _index(world["settings"], graph_client, event_bus)
+            mp.setenv("ATLAS_WORKTREES__OVERLAY", "false")
+            settings = AtlasSettings(project_root=world["lane"], embeddings=NO_EMBED)
+            await _index(settings, graph_client, event_bus)
         assert (await _project(graph_client, w))["mode"] == "full"
         warnings: list[str] = []
         sink = logger.add(lambda msg: warnings.append(str(msg)), level="WARNING", format="{message}")

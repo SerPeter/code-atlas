@@ -1,9 +1,8 @@
 """Shared helpers for the ADR-0057 overlay tests.
 
-``overlay_enabled`` opens the rollout gate (``orchestrator._OVERLAY_ENABLED``) for one test.
-It is the only way a test reaches an ``overlay`` or ``wait`` verdict, and it goes when the
-gate does (plan §1: PR12 deletes the constant, the conjunct and this fixture). A
-module-scoped world cannot take a function-scoped fixture: apply the same ``setattr``
+``overlay_enabled`` turns ``[worktrees] overlay`` on for one test, through the environment, so
+it reaches every ``AtlasSettings`` built after it, the ones Atlas builds itself included. A
+module-scoped world cannot take a function-scoped fixture: apply the same ``setenv``
 inside its own ``pytest.MonkeyPatch.context()``, together with :func:`apply_test_patches`.
 
 Import the fixture into the test module that uses it: ``from tests.support.overlay_world
@@ -24,8 +23,6 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from code_atlas.indexing import orchestrator
-
 if TYPE_CHECKING:
     from collections.abc import Mapping
     from pathlib import Path
@@ -33,7 +30,7 @@ if TYPE_CHECKING:
 
 @pytest.fixture
 def overlay_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(orchestrator, "_OVERLAY_ENABLED", True)
+    monkeypatch.setenv("ATLAS_WORKTREES__OVERLAY", "true")
 
 
 def apply_test_patches(mp: pytest.MonkeyPatch, hook_state: Path) -> None:

@@ -1939,12 +1939,12 @@ class TestOverlayEligibility:
 
         return open_bus
 
-    async def test_the_closed_gate_answers_full_before_anything_else(self, tmp_path: Path):
+    async def test_overlay_is_off_by_default(self, tmp_path: Path):
         settings, graph, _ = self._world(tmp_path)
 
         verdict = await overlay_eligibility(graph, settings)  # ty: ignore[invalid-argument-type]
 
-        assert verdict == Eligibility("full", "overlay indexing not enabled (ADR-0057 rollout)")
+        assert verdict == Eligibility("full", "overlay indexing is off ([worktrees] overlay)")
 
     @pytest.mark.usefixtures("overlay_enabled")
     async def test_an_eligible_worktree_overlays_its_main_checkout(self, tmp_path: Path):

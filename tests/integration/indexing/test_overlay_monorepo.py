@@ -111,6 +111,20 @@ class TestMonorepoOverlay:
             assert inputs is not None
             assert (inputs["mode"], inputs["base_project"], inputs["shadow_paths"]) == ("overlay", base, shadow), own
 
+    async def test_turning_the_setting_off_rebuilds_every_sub_project_in_full(
+        self, mono, graph_client, event_bus, monkeypatch
+    ):
+        monkeypatch.setenv("ATLAS_WORKTREES__OVERLAY", "false")
+
+        await _index(mono["lane"], graph_client, event_bus)
+
+        for own in mono["ws"]:
+            inputs = await graph_client.get_view_inputs(own)
+            assert inputs is not None
+            assert (inputs["mode"], inputs["base_project"]) == ("full", None), own
+            base = mono["b"] + own.removeprefix(mono["w"])
+            assert await graph_client.get_project_file_paths(own) == await graph_client.get_project_file_paths(base)
+
     async def test_an_import_of_an_unchanged_sibling_is_an_overlay_import_and_dependency(self, mono, graph_client):
         b, w = mono["b"], mono["w"]
         api = f"{w}/api"
