@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import random
 import socket
@@ -14,7 +15,6 @@ from dataclasses import asdict, dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypedDict
 
-import orjson
 import redis.asyncio as aioredis
 from loguru import logger
 
@@ -100,12 +100,12 @@ _TOPIC_EVENT_MAP: dict[Topic, type[Event]] = {
 
 def encode_event(event: Event) -> dict[bytes, bytes]:
     """Serialize an event for XADD. Returns ``{b"data": <json_bytes>}``."""
-    return {b"data": orjson.dumps(asdict(event))}
+    return {b"data": json.dumps(asdict(event), separators=(",", ":")).encode()}
 
 
 def decode_event(topic: Topic, data: dict[bytes, bytes]) -> Event:
     """Deserialize a Redis Stream message back into a typed event."""
-    raw = orjson.loads(data[b"data"])
+    raw = json.loads(data[b"data"])
     cls = _TOPIC_EVENT_MAP[topic]
 
     # Reconstruct nested dataclasses that json.loads flattens to dicts

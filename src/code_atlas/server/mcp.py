@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import json
 import re
 import time
 import urllib.parse
@@ -20,7 +21,6 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-import orjson
 from loguru import logger
 from mcp import MCPDeprecationWarning, MCPError
 from mcp.server.mcpserver import Context, MCPServer
@@ -2204,8 +2204,8 @@ def _parse_weights(weights: str) -> tuple[dict[str, float] | None, dict[str, Any
     if not weights:
         return None, None
     try:
-        parsed = orjson.loads(weights)
-    except orjson.JSONDecodeError:
+        parsed = json.loads(weights)
+    except json.JSONDecodeError, RecursionError:
         return None, _error("Invalid weights JSON", code="INVALID_WEIGHTS")
     if not isinstance(parsed, dict):
         return None, _error('weights must be a JSON object, e.g. {"graph": 2.0}', code="INVALID_WEIGHTS")
