@@ -70,8 +70,7 @@ from code_atlas.schema import (
     view_type_is,
     view_types,
 )
-from code_atlas.search.engine import matches_test_pattern
-from code_atlas.settings import SearchSettings
+from code_atlas.settings import SearchSettings, matches_test_pattern
 from code_atlas.telemetry import caller_name, get_metrics, get_tracer
 from code_atlas.telemetry import is_enabled as telemetry_enabled
 

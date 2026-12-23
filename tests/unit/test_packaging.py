@@ -13,13 +13,17 @@ build the real artifacts and read them.
 
 from __future__ import annotations
 
+import pkgutil
 import shutil
 import subprocess
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
 import pytest
+
+import code_atlas
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -123,3 +127,14 @@ class TestWheelContents:
 
         with zipfile.ZipFile(archive) as wheel:
             assert any(n.endswith("py.typed") for n in wheel.namelist())
+
+
+@pytest.mark.parametrize(
+    "package", [m.name for m in pkgutil.iter_modules(code_atlas.__path__, "code_atlas.") if m.ispkg]
+)
+def test_each_package_imports_on_its_own(package: str) -> None:
+    """0.17.0 shipped ``import code_atlas.search`` as a circular import. The CLI and the rest of
+    the suite import ``graph`` first, which hides it, so each package gets a fresh interpreter."""
+    result = subprocess.run([sys.executable, "-c", f"import {package}"], capture_output=True, text=True, check=False)
+
+    assert result.returncode == 0, result.stderr

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -566,6 +567,31 @@ class ImportanceSettings(StrictSection):
     def is_empty(self) -> bool:
         """True when no rules are configured -- lets the ranker skip matching entirely."""
         return not self.paths and not self.frontmatter
+
+
+def matches_test_pattern(file_path: str, name: str, patterns: list[str]) -> bool:
+    """Return True if *file_path*/*name* matches configured test file/entity patterns.
+
+    Primitive-typed so callers that don't have a full ``SearchResult`` (e.g. raw
+    graph.text_search()/vector_search() records) can reuse the same rule. It lives here,
+    beside the patterns it reads, because the graph clients need it too: importing it from
+    ``search.engine`` made ``import code_atlas.search`` a circular import.
+    """
+    fp = file_path.replace("\\", "/").lower()
+    basename = fp.rsplit("/", 1)[-1] if "/" in fp else fp
+
+    for pat in patterns:
+        pat_lower = pat.lower()
+        if pat_lower.endswith("/"):
+            # Directory pattern — check if any path segment matches
+            if f"/{pat_lower}" in f"/{fp}/" or fp.startswith(pat_lower):
+                return True
+        elif fnmatch.fnmatch(basename, pat_lower):
+            return True
+
+    # Also check entity name for test_* / *_test patterns
+    name_lower = name.lower()
+    return name_lower.startswith("test_") or name_lower.endswith("_test")
 
 
 class SearchSettings(StrictSection):
