@@ -761,10 +761,9 @@ class WorktreeSettings(StrictSection):
         description="Experimental: store only the files that differ from the main checkout and read the "
         "rest through its index, instead of keeping a full copy per worktree (ADR-0057). Needs Memgraph and "
         "an indexed main checkout with the same extraction and embedding settings; otherwise the worktree "
-        "falls back to a full copy. Known gaps: callers the worktree did not change are not re-pointed at "
-        "functions it did, and a worktree does not follow the main checkout when that moves on. Read from "
-        "the worktree's own configuration, so set it in the committed atlas.toml or as "
-        "ATLAS_WORKTREES__OVERLAY; a gitignored atlas.local.toml does not reach new worktrees.",
+        "falls back to a full copy. Read from the worktree's own configuration, so set it in the "
+        "committed atlas.toml or as ATLAS_WORKTREES__OVERLAY; a gitignored atlas.local.toml does not reach "
+        "new worktrees.",
     )
     max_projects: int = Field(
         default=8,

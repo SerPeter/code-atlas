@@ -126,8 +126,7 @@ extraction and embedding settings; a worktree that does not qualify keeps a full
 configuration, so set it in the committed `atlas.toml` or the environment: a gitignored `atlas.local.toml` does not
 reach new worktrees. Changing it rebuilds the worktree's project on its next index.
 
-It has known gaps. Callers a worktree did not change are not re-pointed at functions it did change, and a worktree does
-not follow the main checkout when that moves on.
+While an indexing session is open on the worktree, it catches up when the main checkout's index moves on.
 
 ## Choosing an Embedding Model
 
