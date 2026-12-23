@@ -2,6 +2,33 @@
 
 <!-- version list -->
 
+## v0.17.1 (2026-12-23)
+
+### Bug Fixes
+
+- **deps**: Drop orjson and bump filelock to clear the security audit
+  ([#67](https://github.com/SerPeter/code-atlas/pull/67),
+  [`64c3841`](https://github.com/SerPeter/code-atlas/commit/64c38413a455ad1a93998de1ede33571e91168f9))
+
+- **search**: Importing code_atlas.search first is no longer circular
+  ([`c7060e1`](https://github.com/SerPeter/code-atlas/commit/c7060e100c87029010524e926b54c602cb01addc))
+
+### Features
+
+- **config**: Make worktree overlays a setting instead of a constant
+  ([#66](https://github.com/SerPeter/code-atlas/pull/66),
+  [`586a4f3`](https://github.com/SerPeter/code-atlas/commit/586a4f31b05a2978f16664f11bc858a7c6e77be2))
+
+- **indexing**: Retarget base callers into overlays and catch up when main moves
+  ([#64](https://github.com/SerPeter/code-atlas/pull/64),
+  [`62fa6ec`](https://github.com/SerPeter/code-atlas/commit/62fa6ecf4e99a8c877384bf878b1cc299ab4448e))
+
+### Performance Improvements
+
+- **graph**: Count edges in the orphan sweep instead of scanning the graph
+  ([`d4e72bb`](https://github.com/SerPeter/code-atlas/commit/d4e72bb99e22cb9d02e6a1f63d7acc83ca6089c6))
+
+
 ## v0.17.0 (2026-12-21)
 
 ### Bug Fixes
