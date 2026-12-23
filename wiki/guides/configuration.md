@@ -128,6 +128,14 @@ reach new worktrees. Changing it rebuilds the worktree's project on its next ind
 
 While an indexing session is open on the worktree, it catches up when the main checkout's index moves on.
 
+What an overlay does not see yet, all of it about code or notes the worktree itself did not change:
+
+- in a monorepo, a call from one sub-project into another still points at main's copy of a function the worktree changed
+- a call or doc mention that becomes ambiguous because the worktree adds a second match keeps its single target
+- a class is not re-checked against a protocol the worktree changed
+- a citation of an ADR the worktree adds stays unresolved, and a note is not marked as superseded, contradicted or
+  broken by the worktree's changes
+
 ## Choosing an Embedding Model
 
 Code Atlas generates embeddings locally via [TEI](https://github.com/huggingface/text-embeddings-inference) (Text
