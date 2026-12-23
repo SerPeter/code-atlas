@@ -749,12 +749,23 @@ class IndexSettings(StrictSection):
 
 
 class WorktreeSettings(StrictSection):
-    """Limits on the projects linked git worktrees create.
+    """How linked git worktrees are indexed, and how many projects they may create.
 
-    Each worktree indexes as its own ``<dir>@<branch>`` project, a full copy of the graph
-    and its vectors. Thirty of them accumulated unnoticed and put Memgraph out of memory.
+    Each worktree indexes as its own ``<dir>@<branch>`` project: by default a full copy of the
+    graph and its vectors, with ``overlay`` only what differs from the main checkout. Thirty
+    full copies accumulated unnoticed and put Memgraph out of memory.
     """
 
+    overlay: bool = Field(
+        default=False,
+        description="Experimental: store only the files that differ from the main checkout and read the "
+        "rest through its index, instead of keeping a full copy per worktree (ADR-0057). Needs Memgraph and "
+        "an indexed main checkout with the same extraction and embedding settings; otherwise the worktree "
+        "falls back to a full copy. Known gaps: callers the worktree did not change are not re-pointed at "
+        "functions it did, and a worktree does not follow the main checkout when that moves on. Read from "
+        "the worktree's own configuration, so set it in the committed atlas.toml or as "
+        "ATLAS_WORKTREES__OVERLAY; a gitignored atlas.local.toml does not reach new worktrees.",
+    )
     max_projects: int = Field(
         default=8,
         ge=1,

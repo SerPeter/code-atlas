@@ -109,6 +109,26 @@ ATLAS_EMBEDDINGS__BASE_URL=http://localhost:8080
 ATLAS_SEARCH__DEFAULT_TOKEN_BUDGET=8000
 ```
 
+## Worktrees
+
+Each linked git worktree is indexed as its own project. By default that is a full copy of the graph.
+
+```toml
+[worktrees]
+overlay = false      # experimental: store only what differs from the main checkout
+max_projects = 8     # worktree projects one repository may hold
+idle_days = 7        # remove one nothing has used for this long
+on_limit = "error"   # or "evict": drop the least recently used one instead
+```
+
+`overlay = true` (or `ATLAS_WORKTREES__OVERLAY=true`) needs Memgraph and an indexed main checkout with the same
+extraction and embedding settings; a worktree that does not qualify keeps a full copy. A worktree reads its own
+configuration, so set it in the committed `atlas.toml` or the environment: a gitignored `atlas.local.toml` does not
+reach new worktrees. Changing it rebuilds the worktree's project on its next index.
+
+It has known gaps. Callers a worktree did not change are not re-pointed at functions it did change, and a worktree does
+not follow the main checkout when that moves on.
+
 ## Choosing an Embedding Model
 
 Code Atlas generates embeddings locally via [TEI](https://github.com/huggingface/text-embeddings-inference) (Text

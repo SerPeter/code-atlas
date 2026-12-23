@@ -64,7 +64,7 @@ from code_atlas.telemetry import get_metrics, get_tracer
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Iterable, Mapping, Sequence
     from contextlib import AbstractAsyncContextManager
-    from typing import Final, Literal, Protocol
+    from typing import Literal, Protocol
 
     from code_atlas.graph.protocol import GraphBackend
 
@@ -2644,6 +2644,19 @@ async def _prepare_overlay(
     return _OverlayPlan(decision, packages, seen)
 
 
+async def _drop_overlay_copy(graph: GraphBackend, project_name: str) -> None:
+    """Delete *project_name* if it was last indexed as an overlay, so this run rebuilds it in full.
+
+    An overlay holds only what differs from its base. Recorded as full without the rest, it
+    would answer for those few files alone. The mirror of the rebuild in :func:`_prepare_overlay`.
+    """
+    inputs = await graph.get_view_inputs(project_name)
+    if inputs is None or inputs.get("mode") != "overlay":
+        return
+    logger.warning("'{}' was indexed as an overlay; rebuilding it in full", project_name)
+    await graph.delete_project_data(project_name)
+
+
 def _waiting(eligibility: Eligibility, project_name: str, files: int, started: float) -> IndexResult:
     """A run that indexes nothing because its base is being rebuilt (plan D12): the checkout
     stays as it was, and stale, until a run finds the base drained."""
@@ -2868,6 +2881,7 @@ async def _index_project_inner(  # noqa: PLR0912, PLR0915
         decision, pkg_count = overlay.decision, overlay.packages
     else:
         graph.set_overlay(project_name, None)
+        await _drop_overlay_copy(graph, project_name)
         if full_reindex or reset:
             decision = _DeltaDecision("full", set(), set(), set())
         else:
@@ -3102,6 +3116,7 @@ async def publish_project_changes(
         decision, pkg_count = overlay.decision, overlay.packages
     else:
         graph.set_overlay(project_name, None)
+        await _drop_overlay_copy(graph, project_name)
         # Decide full vs. delta mode
         if full_reindex or reset:
             decision = _DeltaDecision("full", set(), set(), set())
@@ -4057,10 +4072,6 @@ async def gc_worktree_projects(
     return removed
 
 
-# ADR-0057 rollout gate. Deleted (not flipped) by the PR that ships the oracle (PR12); never configurable.
-_OVERLAY_ENABLED: Final = False
-
-
 @dataclass(frozen=True, slots=True)
 class Eligibility:
     """How a project indexes this run (ADR-0057): as an overlay on its main checkout's project, or not.
@@ -4086,7 +4097,7 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
 
     The only code that can answer ``overlay``; every check must pass, in this order:
 
-    1. the rollout gate, ``_OVERLAY_ENABLED``;
+    1. ``[worktrees] overlay`` is on;
     2. a Memgraph graph -- the embedded backend stores no overlays;
     3. a linked worktree, whose main checkout is indexed as a ``full`` project (the base);
     4. the same ``extraction_key``. A stored key that differs only because the base has not
@@ -4102,8 +4113,8 @@ async def overlay_eligibility(  # noqa: PLR0911, PLR0912 -- one return per check
 
     *open_bus* opens a project's queue to read its lease; it defaults to the configured queue.
     """
-    if not _OVERLAY_ENABLED:
-        return Eligibility("full", "overlay indexing not enabled (ADR-0057 rollout)")
+    if not settings.worktrees.overlay:
+        return Eligibility("full", "overlay indexing is off ([worktrees] overlay)")
     if isinstance(graph, SqliteGraphClient):
         return Eligibility("full", "the embedded SQLite backend stores no overlays")
     root = Path(settings.project_root).resolve()
